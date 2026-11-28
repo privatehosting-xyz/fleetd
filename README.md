@@ -66,6 +66,20 @@ fingerprint to compare in Fleet, and starts the service (a systemd unit, or the 
 enrollment finishes, running it again carries on. It refuses a machine that is already enrolled,
 or that Fleet removed: run `fleetd uninstall` first, then install with a new code.
 
+Any directory missing on the way to those paths (such as `/usr/local/libexec` on a new Mac) is
+made root-owned and mode 755 whatever the umask, and listed in `/etc/fleetd/created-dirs`. A
+directory that is already there is left as it is: install stops, naming it, if it is not owned by
+root, can be written by another user, or cannot be passed through by the daemon user. The one
+exception is a directory an earlier fleetd install left at 700 with nothing under it, all the way
+down, but fleetd's own entries, which is opened to 755. Links are followed one name at a
+time, as the kernel does, at most 32 deep: every link met, however deep, must be root's, and every
+directory a name is read from on the way must be root's, not writable by others, and passable. Just before
+enrolling, install checks that the daemon user can reach and run the binary and use its state
+directory, and names the directory that stops it if not. Only mode bits are read: extended ACLs
+on macOS parent directories are not inspected, and the reach check does not count supplementary
+groups (the daemon runs without them, so a directory passable only through one fails at
+enrollment).
+
 The binary installs itself instead of shipping as .deb, .pkg or AUR packages. One file then works
 the same way on every supported system without assuming a package manager, and the paths, user,
 unit and policy come from the same code that the tests check.
@@ -78,8 +92,8 @@ fleetd version
 ```
 
 `--dry-run` prints every file and command without changing anything, and never prints the code.
-`uninstall` stops the service and removes the binary, service file, policy, state and logs, and
-the user if install created it. The machine stays listed in Fleet until it is removed there.
+`uninstall` stops the service and removes the binary, service file, policy, state and logs, the
+directories listed in `created-dirs` that are empty by then, and the user if install created it. The machine stays listed in Fleet until it is removed there.
 
 | | Linux | macOS |
 |---|---|---|
