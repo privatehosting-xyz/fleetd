@@ -29,17 +29,13 @@ var (
 	errStatus    = errors.New("status")
 )
 
-// modelServer asks the local Ollama server for its version and models. It never fails: any
-// problem is a not-up result with a fixed reason.
-func (c *Collector) modelServer(ctx context.Context) *proto.ModelServer {
-	ms := &proto.ModelServer{Kind: "ollama"}
-	defer func() { ms.CheckedMS = time.Now().UnixMilli() }()
-	ctx, cancel := context.WithTimeout(ctx, ModelServerTimeout)
-	defer cancel()
-	client := &http.Client{
+// newModelClient is the one client of the check: no proxy, no redirects, no compression, short
+// timeouts and small headers.
+func newModelClient() *http.Client {
+	return &http.Client{
 		Timeout: ModelServerTimeout,
 		Transport: &http.Transport{
-			Proxy:                  nil, // never from the environment
+			Proxy:                  nil, // never from the environment; a test asserts it
 			DialContext:            (&net.Dialer{Timeout: ModelServerTimeout}).DialContext,
 			DisableKeepAlives:      true,
 			DisableCompression:     true,
@@ -47,6 +43,16 @@ func (c *Collector) modelServer(ctx context.Context) *proto.ModelServer {
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+// modelServer asks the local Ollama server for its version and models. It never fails: any
+// problem is a not-up result with a fixed reason.
+func (c *Collector) modelServer(ctx context.Context) *proto.ModelServer {
+	ms := &proto.ModelServer{Kind: "ollama"}
+	defer func() { ms.CheckedMS = time.Now().UnixMilli() }()
+	ctx, cancel := context.WithTimeout(ctx, ModelServerTimeout)
+	defer cancel()
+	client := newModelClient()
 	defer client.CloseIdleConnections()
 
 	fail := func(err error) *proto.ModelServer {
@@ -85,11 +91,6 @@ func (c *Collector) modelServer(ctx context.Context) *proto.ModelServer {
 		return fail(err)
 	}
 	ms.Up, ms.Version, ms.Models, ms.Truncated = true, ver.Version, models, truncated
-	// Backstop: whatever the answer held, this part never makes the facts or an enrollment too
-	// large. It is judged by its encoded size.
-	if enc, err := json.Marshal(ms); err != nil || len(enc) > proto.MaxModelServerBytes {
-		return fail(errOversize)
-	}
 	return ms
 }
 
@@ -129,12 +130,16 @@ func parseTags(body []byte) (models []proto.Model, truncated bool, err error) {
 			return nil, false, errBadAnswer
 		}
 		for n := 0; dec.More(); n++ {
-			if n > proto.MaxModels {
-				// Entries beyond the limit are not read at all.
+			if n >= proto.MaxModels+1 {
+				// Only the existence of an entry past the limit matters, it is not read.
 				return models, true, nil
 			}
 			var m tagModel
 			if dec.Decode(&m) != nil || m.Name == "" || m.Size < 0 {
+				if n == proto.MaxModels {
+					// Read only to see that more follow: a bad 65th entry is just truncation.
+					return models, true, nil
+				}
 				return nil, false, errBadAnswer
 			}
 			d := m.Details
@@ -157,7 +162,8 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-// modelGet does one GET with no headers of ours beyond the Go defaults (Host, User-Agent) and reads at most MaxModelBody bytes of a 200.
+// modelGet does one GET with no headers of ours beyond the Go defaults (Host, User-Agent)
+// and reads at most MaxModelBody bytes of a 200.
 func modelGet(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

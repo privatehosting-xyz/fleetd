@@ -60,10 +60,12 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   string is limited to letters, digits and `. _ - : / +`, which JSON never escapes, so its
   encoded size is its length: a name is at most 128 bytes, any other string and the version 64.
   A version outside the set is `bad_answer`; a model with a string outside the set or over its
-  limit is dropped and `truncated` is set, as it is when more than 64 models are held (only the
-  first 65 entries are read). The encoded `model_server` part is at most 40 KiB (about 33 KiB in
-  the worst case that passes the limits); a larger one is reported as down with `oversize`, so it
-  can never make the facts or an enrollment too large for the 64 KiB message limit.
+  limit is dropped and `truncated` is set, as it is when more than 64 models are held (the 65th
+  entry is only checked for, nothing after it is read). After all the facts are collected they
+  are encoded, and when they take more than an enrollment allows (`MaxFactsBytes`, 61 KiB, less
+  than a result may carry) the `model_server` part is replaced by `up: false` with reason
+  `oversize`. So this part is never why the facts are too large; the other facts are bounded by
+  their own limits, not by this check.
   Any local user could answer on that port when no model server runs, so Fleet must treat
   `model_server` as display-only, self-reported data and never as proof of what runs there.
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only

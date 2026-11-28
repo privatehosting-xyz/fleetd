@@ -164,7 +164,7 @@ func TestModelServerDripAndSecondRequestStall(t *testing.T) {
 	defer drip.Close()
 	start := time.Now()
 	ms := msCollector(drip.URL).modelServer(context.Background())
-	if ms.Up || time.Since(start) > ModelServerTimeout+time.Second {
+	if ms.Up || ms.Reason != proto.ModelServerTimeout || time.Since(start) > ModelServerTimeout+time.Second {
 		t.Fatalf("%+v after %v", ms, time.Since(start))
 	}
 	// The second request stalls; the whole check still ends in time.
@@ -186,25 +186,12 @@ func TestModelServerDripAndSecondRequestStall(t *testing.T) {
 	}
 }
 
-func TestModelServerIgnoresProxyEnvironment(t *testing.T) {
-	hit := make(chan string, 4)
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit <- r.URL.String() }))
-	defer proxy.Close()
-	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"} {
-		t.Setenv(k, proxy.URL)
-	}
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
-	// Not loopback by name, so a proxy-aware client would use the proxy for it.
-	srv := ollama(t, `{"version":"1"}`, `{"models":[]}`)
-	ms := msCollector(strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)).modelServer(context.Background())
-	select {
-	case u := <-hit:
-		t.Fatalf("proxy used for %s", u)
-	default:
-	}
-	if !ms.Up {
-		t.Fatalf("%+v", ms)
+func TestModelServerTransportHasNoProxy(t *testing.T) {
+	// The property lives in the transport: no proxy, whatever the environment says.
+	c := newModelClient()
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil || c.CheckRedirect == nil {
+		t.Fatalf("%+v", c)
 	}
 }
 
@@ -213,7 +200,7 @@ func TestModelServerStopsReadingAfterTooMany(t *testing.T) {
 	for i := 0; i < proto.MaxModels+1; i++ {
 		parts = append(parts, modelJSON(fmt.Sprintf("m%d", i)))
 	}
-	// Garbage after the limit is never read.
+	// Garbage after the limit is never read, and a bad 65th entry is only truncation.
 	tags := `{"models":[` + strings.Join(parts, ",") + `,{"name":<<<`
 	ms := msCollector(ollama(t, `{"version":"1"}`, tags).URL).modelServer(context.Background())
 	if !ms.Up || len(ms.Models) != proto.MaxModels || !ms.Truncated {
@@ -238,7 +225,7 @@ func TestModelServerWorstCaseEncodedSize(t *testing.T) {
 		t.Fatalf("%+v", ms)
 	}
 	b, err := json.Marshal(ms)
-	if err != nil || len(b) > proto.MaxModelServerBytes {
+	if err != nil || len(b) > MaxFactsBytes {
 		t.Fatalf("model server part takes %d bytes: %v", len(b), err)
 	}
 	if all, _ := JSON(f); len(all) > proto.MaxMessageBytes-4096 {
@@ -301,5 +288,52 @@ func TestCollectCarriesModelServer(t *testing.T) {
 	f := c.Collect(context.Background(), Request{})
 	if f.ModelServer == nil || !f.ModelServer.Up {
 		t.Fatalf("%+v", f.ModelServer)
+	}
+}
+
+func worstTags() (version, tags string) {
+	text := strings.Repeat("/", proto.MaxModelTextBytes)
+	name := strings.Repeat("/", proto.MaxModelNameBytes)
+	var parts []string
+	for i := 0; i < proto.MaxModels; i++ {
+		parts = append(parts, fmt.Sprintf(`{"name":%q,"digest":%q,"size":9223372036854775807,"details":{"family":%q,"parameter_size":%q,"quantization_level":%q}}`, name, text, text, text, text))
+	}
+	return `{"version":"` + strings.Repeat("/", proto.MaxModelVersion) + `"}`, `{"models":[` + strings.Join(parts, ",") + `]}`
+}
+
+func TestModelServerNeverMakesFactsTooLarge(t *testing.T) {
+	ver, tags := worstTags()
+	srv := ollama(t, ver, tags)
+	// The other facts at their caps: many disks with long mounts and a long hostname-sized OS.
+	filler := func(n int) func(context.Context, []string) []proto.Disk {
+		return func(context.Context, []string) []proto.Disk {
+			var d []proto.Disk
+			for i := 0; i < n; i++ {
+				d = append(d, proto.Disk{Mount: "/" + strings.Repeat("m", 200), Total: 1 << 40, Free: 1 << 39, Error: strings.Repeat("e", 40)})
+			}
+			return d
+		}
+	}
+	c := fakeCollector(srv.URL)
+	// With room, the worst-case model part is carried.
+	c.Disks = filler(10)
+	f := c.Collect(context.Background(), Request{Mounts: []string{"/x"}})
+	if all, _ := JSON(f); !f.ModelServer.Up || len(all) > MaxFactsBytes {
+		t.Fatalf("%+v %d", f.ModelServer, len(all))
+	}
+	// With the rest of the facts at their caps, the model part is replaced and the whole fits.
+	c.Disks = filler(160)
+	f = c.Collect(context.Background(), Request{Mounts: []string{"/x"}})
+	all, err := JSON(f)
+	if err != nil || len(all) > MaxFactsBytes || len(all) > proto.MaxMessageBytes-1024 {
+		t.Fatalf("facts take %d bytes: %v", len(all), err)
+	}
+	if f.ModelServer == nil || f.ModelServer.Up || f.ModelServer.Reason != proto.ModelServerOversize || len(f.ModelServer.Models) != 0 {
+		t.Fatalf("%+v", f.ModelServer)
+	}
+	// Without the model part the same facts do fit, so it was the cause.
+	f.ModelServer = nil
+	if rest, _ := JSON(f); len(rest) > MaxFactsBytes || len(rest)+31000 < MaxFactsBytes {
+		t.Fatalf("filler takes %d bytes", len(rest))
 	}
 }

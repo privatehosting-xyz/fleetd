@@ -65,7 +65,7 @@ func Enroll(ctx context.Context, cfg EnrollConfig) (*state.Enrollment, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(factsJSON) > proto.MaxEnrollBytes-2048 {
+	if len(factsJSON) > facts.MaxFactsBytes {
 		return nil, errors.New("enroll: facts too large")
 	}
 

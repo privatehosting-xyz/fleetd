@@ -63,6 +63,10 @@ type Collector struct {
 // MeasureDisk sizes the file system mounted at mount, as seen from this process.
 func MeasureDisk(mount string) proto.Disk { return (&Collector{}).disk(mount) }
 
+// MaxFactsBytes is the most the encoded facts may take: the room an enrollment leaves for them,
+// which is less than a result has (see internal/agent).
+const MaxFactsBytes = proto.MaxEnrollBytes - 2048
+
 // MaxOutput caps what is read from any one program.
 const MaxOutput = 1 << 20
 
@@ -193,6 +197,11 @@ func (c *Collector) Collect(ctx context.Context, req Request) proto.Facts {
 	}
 	if c.modelBase != "" {
 		f.ModelServer = c.modelServer(ctx)
+		// The model part must never be why the facts do not fit a result or an enrollment: when
+		// the whole is over MaxFactsBytes, it is replaced by a down marker.
+		if b, err := json.Marshal(f); err != nil || len(b) > MaxFactsBytes {
+			f.ModelServer = &proto.ModelServer{Kind: "ollama", Reason: proto.ModelServerOversize, CheckedMS: f.ModelServer.CheckedMS}
+		}
 	}
 	sort.Strings(errs)
 	f.Errors = errs
