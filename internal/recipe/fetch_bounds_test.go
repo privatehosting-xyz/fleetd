@@ -4,15 +4,19 @@ package recipe
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/proto"
+	"golang.org/x/sys/unix"
 )
 
 func TestFetchStepTimeout(t *testing.T) {
@@ -50,6 +54,7 @@ func TestFetchStall(t *testing.T) {
 	r := newRig(t)
 	e := r.fetchEngine(b, nil)
 	e.cfg.fetchStall = 200 * time.Millisecond
+	e.cfg.fetchFloor = 1 // the slow download below is not under test for its rate
 	start := time.Now()
 	res, _ := r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/stall"), blob, nil)))
 	if statuses(res) != "failed:timeout" {
@@ -188,10 +193,11 @@ func TestApplyBound(t *testing.T) {
 	r := newRig(t)
 	pause := func(p string) {
 		if p == "saved" {
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(time.Second)
 		}
 	}
-	res, rerr := r.applyWithin(r.fetchEngine(b, pause), fetchRecipe(1, a, c), 20*time.Millisecond)
+	// The bound counts from the first step, so setup under load does not use it up.
+	res, rerr := r.applyWithin(r.fetchEngine(b, pause), fetchRecipe(1, a, c), 500*time.Millisecond)
 	if rerr == nil || rerr.Message != proto.RecipeInterrupted || statuses(res) != "changed" {
 		t.Fatalf("no fetch: %v %s", rerr, statuses(res))
 	}
@@ -200,7 +206,7 @@ func TestApplyBound(t *testing.T) {
 	r = newRig(t)
 	e := r.fetchEngine(b, pause)
 	e.cfg.fetchRate = int64(len(blob)) / 3
-	res, rerr = r.applyWithin(e, fetchRecipe(1, a, fetchStep(b.url("/slow"), blob, nil), c), 20*time.Millisecond)
+	res, rerr = r.applyWithin(e, fetchRecipe(1, a, fetchStep(b.url("/slow"), blob, nil), c), 500*time.Millisecond)
 	if rerr != nil || !res.Done || statuses(res) != "changed changed changed" {
 		t.Fatalf("with fetch: %v %s", rerr, statuses(res))
 	}
@@ -324,5 +330,212 @@ func TestCleanupSweep(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, ".o.fleet-fetch")); err != nil {
 		t.Fatal("followed the link")
+	}
+}
+
+// TestApplyBoundDefault: an apply given no bound gets the default one, never none.
+func TestApplyBoundDefault(t *testing.T) {
+	e := NewEngine(Config{StepTimeout: time.Minute})
+	put := file("/opt/fleet/web/a", "0644", "root", TemplateNone, "x")
+	rec := fetchRecipe(1, put)
+	for _, d := range []time.Duration{0, -time.Second} {
+		if got := e.applyBound(rec, d); got != applyDefaultTimeout {
+			t.Fatalf("timeout %v: bound %v", d, got)
+		}
+	}
+	if got := e.applyBound(rec, time.Hour); got != time.Hour {
+		t.Fatalf("given: %v", got)
+	}
+	fetch := fetchStep("https://downloads.example.com/a", nil, nil)
+	fetch.Fetch.Size = 1 << 30
+	rec = fetchRecipe(1, put, fetch)
+	if got, want := e.applyBound(rec, 0), applyDefaultTimeout+e.stepTimeout(fetch); got != want {
+		t.Fatalf("with fetch: %v, want %v", got, want)
+	}
+	// However many steps: at most the hard cap.
+	fetch.Fetch.Size = MaxFetchBytes
+	many := fetchRecipe(1, fetch, fetch, fetch)
+	if got := e.applyBound(many, time.Hour); got != applyMaxTotal {
+		t.Fatalf("cap: %v", got)
+	}
+}
+
+// TestApplyHardCap: the hard cap stops an apply even in the middle of a step whose own deadline
+// is far away, and before any later step.
+func TestApplyHardCap(t *testing.T) {
+	b := newBlobServer(t, nil)
+	blob := randomBytes(t, 60<<10)
+	b.files["blob"] = blob
+	c := file("/opt/fleet/web/c", "0644", "root", TemplateNone, "c")
+	c.ID = "c"
+	r := newRig(t)
+	e := r.fetchEngine(b, nil)
+	e.cfg.fetchRate = 1 // the step's own deadline is hours away
+	e.cfg.applyMax = 500 * time.Millisecond
+	start := time.Now()
+	res, rerr := r.applyWithin(e, fetchRecipe(1, fetchStep(b.url("/slow"), blob, nil), c), time.Hour)
+	if rerr == nil || statuses(res) != "failed:timeout" {
+		t.Fatalf("%v %s", rerr, statuses(res))
+	}
+	if d := time.Since(start); d > 1800*time.Millisecond {
+		t.Fatalf("stopped after %v", d)
+	}
+	if _, err := os.Lstat(filepath.Join(r.root, "opt/fleet/web/c")); err == nil {
+		t.Fatal("a step ran after the cap")
+	}
+}
+
+// TestFetchFloor: a download that keeps receiving, but less than its floor in a window, fails
+// with timeout though it never stalls.
+func TestFetchFloor(t *testing.T) {
+	b := newBlobServer(t, nil)
+	blob := randomBytes(t, 60<<10)
+	b.files["blob"] = blob
+	r := newRig(t)
+	e := r.fetchEngine(b, nil)
+	e.cfg.fetchStall = 300 * time.Millisecond // /slow sends about 9 KiB in that
+	e.cfg.fetchFloor = 32 << 10
+	start := time.Now()
+	res, _ := r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/slow"), blob, nil)))
+	if statuses(res) != "failed:timeout" {
+		t.Fatal(statuses(res))
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("noticed after %v", d)
+	}
+	if l := r.leftovers(); len(l) != 0 {
+		t.Fatalf("left: %v", l)
+	}
+	e.cfg.fetchFloor = 4 << 10
+	if res, rerr := r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/slow"), blob, nil))); rerr != nil {
+		t.Fatalf("above the floor: %v %s", rerr, statuses(res))
+	}
+}
+
+func TestPublicAddress(t *testing.T) {
+	refused := []string{
+		"127.0.0.1:443", "127.1.2.3:443", "[::1]:443", "0.0.0.0:443", "[::]:443", "0.1.2.3:443",
+		"10.0.0.1:443", "172.16.0.1:443", "172.31.255.255:443", "192.168.1.1:443", "[fc00::1]:443", "[fd12::1]:443",
+		"169.254.169.254:443", "[fe80::1]:443", "[fe80::1%eth0]:443", "[fec0::1]:443",
+		"100.64.0.1:443", "192.0.0.8:443", "198.18.0.1:443",
+		"224.0.0.1:443", "[ff02::1]:443", "255.255.255.255:443",
+		"[::ffff:127.0.0.1]:443", "[::ffff:10.0.0.1]:443", "[64:ff9b::a00:1]:443", "[64:ff9b::7f00:1]:443",
+		"downloads.example.com:443", "", "garbage",
+	}
+	for _, a := range refused {
+		if publicAddress(a) == nil {
+			t.Errorf("%s: allowed", a)
+		}
+	}
+	for _, a := range []string{"192.0.2.10:443", "203.0.113.5:8443", "[2001:db8::1]:443", "[64:ff9b::c000:20a]:443", "[::ffff:192.0.2.10]:443"} {
+		if err := publicAddress(a); err != nil {
+			t.Errorf("%s: %v", a, err)
+		}
+	}
+}
+
+// TestFetchRefusesLocal: without the test-only allowance, the loopback test server is out of
+// reach, for the first request and for a redirect, and nothing is asked of it.
+func TestFetchRefusesLocal(t *testing.T) {
+	b := newBlobServer(t, nil)
+	blob := randomBytes(t, 4<<10)
+	b.files["blob"] = blob
+	r := newRig(t)
+	e := r.fetchEngine(b, nil)
+	e.cfg.allowLocal = false
+	before := b.hit("/f/blob")
+	res, _ := r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/f/blob"), blob, nil)))
+	if statuses(res) != "failed:download" || b.hit("/f/blob") != before {
+		t.Fatalf("%s, %d hits", statuses(res), b.hit("/f/blob")-before)
+	}
+	// The dial is refused before the test guard is asked, which would fail the run otherwise.
+	e.cfg.dialControl = func(string, string, syscall.RawConn) error {
+		t.Error("dial reached the next control")
+		return errors.New("no")
+	}
+	if res, _ := r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/f/blob"), blob, nil))); statuses(res) != "failed:download" {
+		t.Fatal(statuses(res))
+	}
+	// Allowed, a redirect from the TLS server to a plain HTTP one that serves the file is still
+	// refused, and the plain server is never asked.
+	e = r.fetchEngine(b, nil)
+	before = b.hit("/f/blob")
+	res, _ = r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/tohttp"), blob, nil)))
+	if statuses(res) != "failed:download" || b.hit("/f/blob") != before {
+		t.Fatalf("%s, %d hits", statuses(res), b.hit("/f/blob")-before)
+	}
+	if res, rerr := r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/f/blob"), blob, nil))); rerr != nil {
+		t.Fatalf("allowed: %v %s", rerr, statuses(res))
+	}
+}
+
+// TestOpenArchiveRecheck: the unpack opens the archive again and refuses one that is not owned by
+// root, or that group or others may write, though its content is right.
+func TestOpenArchiveRecheck(t *testing.T) {
+	r := newRig(t)
+	arch := mkTar(t, FormatTarGz, goodTree()...)
+	full := filepath.Join(r.root, blobPath)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, arch, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(arch)
+	f := &FetchSpec{Path: blobPath, Size: int64(len(arch))}
+	tr := &fileTree{Root: r.root, DirUID: os.Geteuid(), DirGID: os.Getegid()}
+	open := func(uid int) error {
+		a, err := tr.openArchive(context.Background(), f, sum, uid)
+		if a != nil {
+			a.Close()
+		}
+		return err
+	}
+	if err := open(os.Geteuid()); err != nil {
+		t.Fatalf("good archive: %v", err)
+	}
+	if err := open(os.Geteuid() + 1); err != errHash {
+		t.Fatalf("another owner: %v", err)
+	}
+	for _, m := range []os.FileMode{0o664, 0o646, 0o666} {
+		os.Chmod(full, m)
+		if err := open(os.Geteuid()); err != errHash {
+			t.Fatalf("mode %o: %v", m, err)
+		}
+	}
+	os.Chmod(full, 0o644)
+	if err := open(os.Geteuid()); err != nil {
+		t.Fatalf("mode back: %v", err)
+	}
+}
+
+// TestInsideAbsoluteHop: a link met on disk while a link is followed is refused if its target is
+// absolute. The archive cannot make one (absolute links are refused as they are written), so the
+// tree is made by hand here.
+func TestInsideAbsoluteHop(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink("/etc", filepath.Join(dir, "abs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("abs/passwd", filepath.Join(dir, "via")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("d", filepath.Join(dir, "rel")); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	x := &extractor{root: fd}
+	if err := x.inside("via"); err != errArchive {
+		t.Fatalf("through an absolute link: %v", err)
+	}
+	if err := x.inside("rel"); err != nil {
+		t.Fatalf("relative link: %v", err)
 	}
 }

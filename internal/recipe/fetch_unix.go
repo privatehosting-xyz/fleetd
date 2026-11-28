@@ -12,8 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
+	"syscall"
+	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -40,10 +43,11 @@ const (
 func fetchTemp(name string) string { return "." + name + ".fleet-fetch" }
 
 // fetchClient returns the HTTP client of one download: HTTPS only, TLS 1.2 or later against the
-// system's certificate authorities, no proxy, no cookies, no compression, and at most a few
-// redirects, each to https and without user info.
+// system's certificate authorities, no proxy, no cookies, no compression, at most a few
+// redirects, each to https and without user info, and every connection, the first and each
+// redirect's, only to a public address (see fetchDialControl).
 func (e *Engine) fetchClient() *http.Client {
-	d := &net.Dialer{Timeout: fetchDialTimeout, Control: e.cfg.dialControl}
+	d := &net.Dialer{Timeout: fetchDialTimeout, Control: e.fetchDialControl}
 	tr := &http.Transport{
 		Proxy:                  nil,
 		DialContext:            d.DialContext,
@@ -73,6 +77,64 @@ func (e *Engine) fetchClient() *http.Client {
 	}
 }
 
+// errNotPublic refuses a connection to an address that is not a public one.
+var errNotPublic = errors.New("not a public address")
+
+// fetchDialControl runs on every connection of a download, with the address the name resolved
+// to, so neither a redirect nor a name that resolves somewhere else (DNS rebinding) reaches the
+// machine itself or its networks. allowLocal lets tests reach their loopback server; it is an
+// unexported field and is honoured only inside a test binary.
+func (e *Engine) fetchDialControl(network, address string, c syscall.RawConn) error {
+	if !e.cfg.allowLocal || !testing.Testing() {
+		if err := publicAddress(address); err != nil {
+			return err
+		}
+	}
+	if e.cfg.dialControl != nil {
+		return e.cfg.dialControl(network, address, c)
+	}
+	return nil
+}
+
+// Address ranges refused besides those netip names: "this network", shared address space
+// (carrier NAT), IETF protocol assignments, benchmarking, IPv6 site-local, and NAT64, whose
+// embedded IPv4 address is checked instead.
+var (
+	notPublic = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("fec0::/10"),
+	}
+	nat64 = []netip.Prefix{netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48")}
+)
+
+// publicAddress refuses an ip:port that is not a public unicast address: loopback, private,
+// link-local, unspecified, multicast, broadcast and the ranges above.
+func publicAddress(address string) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return errNotPublic
+	}
+	a := ap.Addr().Unmap().WithZone("")
+	for _, p := range nat64 {
+		if p.Contains(a) {
+			b := a.As16()
+			a = netip.AddrFrom4([4]byte(b[12:]))
+		}
+	}
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() {
+		return errNotPublic
+	}
+	for _, p := range notPublic {
+		if p.Contains(a) {
+			return errNotPublic
+		}
+	}
+	return nil
+}
+
 // fetch runs one file.fetch step: the file at Path is made to be the one the recipe pins, by size
 // and SHA-256, downloading it only when it is not already there; then, with Unpack set, the
 // archive is unpacked.
@@ -88,7 +150,8 @@ func (r *runState) fetch(ctx context.Context, f *FetchSpec) (bool, string, error
 		return false, "", errSystem
 	}
 	want := fileState{mode: mode, uid: owner.UID, gid: owner.GID, size: f.Size, ctx: ctx, known: r.files[f.Path]}
-	changed, fp, err := r.tree.fetch(ctx, r.e.fetchClient(), r.e.cfg.freeSpace, r.e.cfg.fetchStall, f.URL, f.Path, fixed,
+	pace := pace{stall: r.e.cfg.fetchStall, floor: r.e.cfg.fetchFloor}
+	changed, fp, err := r.tree.fetch(ctx, r.e.fetchClient(), r.e.cfg.freeSpace, pace, f.URL, f.Path, fixed,
 		want, [32]byte(sum))
 	if err != nil {
 		return false, "", err
@@ -110,7 +173,7 @@ func (r *runState) fetch(ctx context.Context, f *FetchSpec) (bool, string, error
 // fetch makes p the file pinned by want and sum, downloading it from url to a temporary file in
 // p's directory first when it is not already there. It returns whether it changed anything and the
 // file's fingerprint.
-func (t *fileTree) fetch(ctx context.Context, c *http.Client, free func(int) (uint64, error), stall time.Duration,
+func (t *fileTree) fetch(ctx context.Context, c *http.Client, free func(int) (uint64, error), pace pace,
 	url, p string, fixed int, want fileState, sum [32]byte) (bool, string, error) {
 	dir, name, made, err := t.walkParent(p, fixed, true)
 	if err != nil {
@@ -138,7 +201,7 @@ func (t *fileTree) fetch(ctx context.Context, c *http.Client, free func(int) (ui
 	if err := checkFree(free, dir, want.size); err != nil {
 		return false, "", err
 	}
-	fp, err = t.download(ctx, c, stall, dir, name, url, want, sum)
+	fp, err = t.download(ctx, c, pace, dir, name, url, want, sum)
 	if err != nil {
 		return false, "", err
 	}
@@ -160,9 +223,10 @@ func checkFree(free func(int) (uint64, error), dir int, n int64) error {
 
 // download writes the file at url to a temporary name in dir, checks its size and hash over the
 // whole file, sets its mode and owner and renames it over name. On any failure the temporary
-// file is removed and name is left as it was. A download that receives no byte for stall fails
-// with errTimeout, however much of the step's deadline is left.
-func (t *fileTree) download(ctx context.Context, c *http.Client, stall time.Duration, dir int, name, url string,
+// file is removed and name is left as it was. A download that receives no byte for pace.stall,
+// or less than pace.floor bytes in any pace.stall, fails with errTimeout, however much of the
+// step's deadline is left.
+func (t *fileTree) download(ctx context.Context, c *http.Client, pace pace, dir int, name, url string,
 	want fileState, sum [32]byte) (string, error) {
 	tmp := fetchTemp(name)
 	fd, err := unix.Openat(dir, tmp, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
@@ -181,7 +245,7 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, stall time.Dura
 
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	timer := time.AfterFunc(stall, cancel)
+	timer := time.AfterFunc(pace.stall, cancel)
 	defer timer.Stop()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -209,7 +273,7 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, stall time.Dura
 	// At most one byte more than the recipe says is read, so a server that sends more is caught
 	// without filling the disk.
 	h := sha256.New()
-	body := stallReader{r: ctxReader{rctx, resp.Body}, timer: timer, stall: stall}
+	body := &paceReader{r: ctxReader{rctx, resp.Body}, timer: timer, pace: pace, since: time.Now()}
 	n, err := copyTo(io.MultiWriter(f, h), io.LimitReader(body, want.size+1))
 	if err != nil {
 		return "", err
@@ -240,17 +304,40 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, stall time.Dura
 	return fingerprint(&st, sum), nil
 }
 
-// stallReader restarts timer, which cancels the download, each time a read returns bytes.
-type stallReader struct {
-	r     io.Reader
-	timer *time.Timer
+// pace is how slow a download may be: it fails after stall with no byte, or with fewer than
+// floor bytes in any stall.
+type pace struct {
 	stall time.Duration
+	floor int64
 }
 
-func (s stallReader) Read(p []byte) (int, error) {
+// errTooSlow is a download below its floor; copyTo reports it as errTimeout.
+var errTooSlow = fmt.Errorf("download below its floor: %w", context.DeadlineExceeded)
+
+// paceReader restarts timer, which cancels the download, each time a read returns bytes, and
+// counts the bytes of each window of pace.stall: a window that ends with fewer than pace.floor
+// fails the read, so a server that sends a byte now and then cannot keep the step running.
+type paceReader struct {
+	r     io.Reader
+	timer *time.Timer
+	pace  pace
+	since time.Time // start of the current window
+	got   int64     // bytes in it
+}
+
+func (s *paceReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
 	if n > 0 {
-		s.timer.Reset(s.stall)
+		s.timer.Reset(s.pace.stall)
+		s.got += int64(n)
+	}
+	if err == nil {
+		if now := time.Now(); now.Sub(s.since) >= s.pace.stall {
+			if s.got < s.pace.floor {
+				return n, errTooSlow
+			}
+			s.since, s.got = now, 0
+		}
 	}
 	return n, err
 }

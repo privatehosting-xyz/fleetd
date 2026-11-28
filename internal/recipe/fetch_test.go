@@ -39,6 +39,7 @@ import (
 // blobServer is a local HTTPS server: the only one these tests ever reach.
 type blobServer struct {
 	srv   *httptest.Server
+	plain *httptest.Server // the same files over plain HTTP
 	mu    sync.Mutex
 	hits  map[string]int
 	files map[string][]byte
@@ -51,6 +52,8 @@ func newBlobServer(t *testing.T, tlsCfg *tls.Config) *blobServer {
 	b.srv.TLS = tlsCfg
 	b.srv.StartTLS()
 	t.Cleanup(b.srv.Close)
+	b.plain = httptest.NewServer(http.HandlerFunc(b.serve))
+	t.Cleanup(b.plain.Close)
 	return b
 }
 
@@ -85,7 +88,8 @@ func (b *blobServer) serve(w http.ResponseWriter, req *http.Request) {
 		}
 		http.Redirect(w, req, fmt.Sprintf("/redir/%d", n-1), http.StatusFound)
 	case p == "/tohttp":
-		http.Redirect(w, req, "http://"+host+"/f/blob", http.StatusFound)
+		// To a listener that really serves the file over plain HTTP.
+		http.Redirect(w, req, b.plain.URL+"/f/blob", http.StatusFound)
 	case p == "/userinfo":
 		http.Redirect(w, req, "https://user:secret@"+host+"/f/blob", http.StatusFound)
 	case p == "/badlen":
@@ -151,6 +155,7 @@ func (r *rig) fetchEngine(b *blobServer, hook func(string)) *Engine {
 	e := r.engine(hook)
 	e.cfg.fetchRoots = b.roots()
 	e.cfg.dialControl = testguard.Control
+	e.cfg.allowLocal = true
 	return e
 }
 
@@ -375,41 +380,43 @@ func TestFetchParseRefuses(t *testing.T) {
 		t.Fatalf("good recipe refused: %v", err)
 	}
 	cases := map[string]*Recipe{
-		"http":              mod(func(f *FetchSpec) { f.URL = "http://downloads.example.com/a" }),
-		"ftp":               mod(func(f *FetchSpec) { f.URL = "ftp://downloads.example.com/a" }),
-		"user info":         mod(func(f *FetchSpec) { f.URL = "https://u:p@downloads.example.com/a" }),
-		"user only":         mod(func(f *FetchSpec) { f.URL = "https://u@downloads.example.com/a" }),
-		"fragment":          mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com/a#x" }),
-		"space":             mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com/a b" }),
-		"no host":           mod(func(f *FetchSpec) { f.URL = "https:///a" }),
-		"opaque":            mod(func(f *FetchSpec) { f.URL = "https:downloads.example.com/a" }),
-		"bad port":          mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com:0/a" }),
-		"padded port":       mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com:0443/a" }),
-		"upper host":        mod(func(f *FetchSpec) { f.URL = "https://Downloads.example.com/a" }),
-		"ipv6":              mod(func(f *FetchSpec) { f.URL = "https://[2001:db8::1]/a" }),
-		"long url":          mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com/" + strings.Repeat("a", MaxFetchURLLen) }),
-		"bad hash":          mod(func(f *FetchSpec) { f.SHA256 = "abc" }),
-		"upper hash":        mod(func(f *FetchSpec) { f.SHA256 = strings.ToUpper(f.SHA256) }),
-		"zero size":         mod(func(f *FetchSpec) { f.Size = 0 }),
-		"huge size":         mod(func(f *FetchSpec) { f.Size = MaxFetchBytes + 1 }),
-		"etc path":          mod(func(f *FetchSpec) { f.Path = "/etc/fleet/web/a" }),
-		"outside":           mod(func(f *FetchSpec) { f.Path = "/usr/bin/a" }),
-		"other recipe":      mod(func(f *FetchSpec) { f.Path = "/opt/fleet/other/a" }),
-		"dot dot":           mod(func(f *FetchSpec) { f.Path = "/opt/fleet/web/../x/a" }),
-		"setuid":            mod(func(f *FetchSpec) { f.Mode = "4755" }),
-		"world writable":    mod(func(f *FetchSpec) { f.Mode = "0666" }),
-		"unknown owner":     mod(func(f *FetchSpec) { f.Owner = "nobody" }),
-		"format":            mod(func(f *FetchSpec) { f.Unpack.Format = "zip" }),
-		"unpack no read":    mod(func(f *FetchSpec) { f.Mode = "0044" }),
-		"zero entries":      mod(func(f *FetchSpec) { f.Unpack.MaxEntries = 0 }),
-		"many entries":      mod(func(f *FetchSpec) { f.Unpack.MaxEntries = MaxUnpackEntries + 1 }),
-		"zero bytes":        mod(func(f *FetchSpec) { f.Unpack.MaxBytes = 0 }),
-		"many bytes":        mod(func(f *FetchSpec) { f.Unpack.MaxBytes = MaxUnpackBytes + 1 }),
-		"dir outside":       mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/other/tree" }),
-		"dir recipe root":   mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/web" }),
-		"dir etc":           mod(func(f *FetchSpec) { f.Unpack.Dir = "/etc/fleet/web/tree" }),
-		"dir holds archive": mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/web/data" }),
-		"dir is archive":    mod(func(f *FetchSpec) { f.Unpack.Dir = blobPath }),
+		"http":               mod(func(f *FetchSpec) { f.URL = "http://downloads.example.com/a" }),
+		"ftp":                mod(func(f *FetchSpec) { f.URL = "ftp://downloads.example.com/a" }),
+		"user info":          mod(func(f *FetchSpec) { f.URL = "https://u:p@downloads.example.com/a" }),
+		"user only":          mod(func(f *FetchSpec) { f.URL = "https://u@downloads.example.com/a" }),
+		"fragment":           mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com/a#x" }),
+		"space":              mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com/a b" }),
+		"no host":            mod(func(f *FetchSpec) { f.URL = "https:///a" }),
+		"opaque":             mod(func(f *FetchSpec) { f.URL = "https:downloads.example.com/a" }),
+		"bad port":           mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com:0/a" }),
+		"padded port":        mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com:0443/a" }),
+		"upper host":         mod(func(f *FetchSpec) { f.URL = "https://Downloads.example.com/a" }),
+		"ipv6":               mod(func(f *FetchSpec) { f.URL = "https://[2001:db8::1]/a" }),
+		"long url":           mod(func(f *FetchSpec) { f.URL = "https://downloads.example.com/" + strings.Repeat("a", MaxFetchURLLen) }),
+		"bad hash":           mod(func(f *FetchSpec) { f.SHA256 = "abc" }),
+		"upper hash":         mod(func(f *FetchSpec) { f.SHA256 = strings.ToUpper(f.SHA256) }),
+		"zero size":          mod(func(f *FetchSpec) { f.Size = 0 }),
+		"huge size":          mod(func(f *FetchSpec) { f.Size = MaxFetchBytes + 1 }),
+		"etc path":           mod(func(f *FetchSpec) { f.Path = "/etc/fleet/web/a" }),
+		"outside":            mod(func(f *FetchSpec) { f.Path = "/usr/bin/a" }),
+		"other recipe":       mod(func(f *FetchSpec) { f.Path = "/opt/fleet/other/a" }),
+		"dot dot":            mod(func(f *FetchSpec) { f.Path = "/opt/fleet/web/../x/a" }),
+		"setuid":             mod(func(f *FetchSpec) { f.Mode = "4755" }),
+		"world writable":     mod(func(f *FetchSpec) { f.Mode = "0666" }),
+		"unknown owner":      mod(func(f *FetchSpec) { f.Owner = "nobody" }),
+		"format":             mod(func(f *FetchSpec) { f.Unpack.Format = "zip" }),
+		"unpack no read":     mod(func(f *FetchSpec) { f.Mode = "0044" }),
+		"unpack group write": mod(func(f *FetchSpec) { f.Mode = "0664" }),
+		"unpack 0620":        mod(func(f *FetchSpec) { f.Mode = "0620" }),
+		"zero entries":       mod(func(f *FetchSpec) { f.Unpack.MaxEntries = 0 }),
+		"many entries":       mod(func(f *FetchSpec) { f.Unpack.MaxEntries = MaxUnpackEntries + 1 }),
+		"zero bytes":         mod(func(f *FetchSpec) { f.Unpack.MaxBytes = 0 }),
+		"many bytes":         mod(func(f *FetchSpec) { f.Unpack.MaxBytes = MaxUnpackBytes + 1 }),
+		"dir outside":        mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/other/tree" }),
+		"dir recipe root":    mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/web" }),
+		"dir etc":            mod(func(f *FetchSpec) { f.Unpack.Dir = "/etc/fleet/web/tree" }),
+		"dir holds archive":  mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/web/data" }),
+		"dir is archive":     mod(func(f *FetchSpec) { f.Unpack.Dir = blobPath }),
 	}
 	acct := fetchRecipe(1,
 		Step{ID: "a", Action: ActAccountEnsure, Account: &AccountSpec{Name: "fleet-web", Home: "/var/lib/fleet/web"}},
@@ -443,6 +450,10 @@ func TestFetchParseRefuses(t *testing.T) {
 		mod(func(f *FetchSpec) { f.Owner = "fleet-web"; f.Unpack = nil }).Steps[0])
 	if _, err := Parse(encode(t, plain)); err != nil {
 		t.Fatalf("account-owned file refused: %v", err)
+	}
+	// A plain fetched file may be group-writable; only an archive to unpack may not.
+	if _, err := Parse(encode(t, mod(func(f *FetchSpec) { f.Mode = "0664"; f.Unpack = nil }))); err != nil {
+		t.Fatalf("group-writable plain file refused: %v", err)
 	}
 	// Unknown fields are refused, as everywhere in a recipe.
 	raw := strings.Replace(string(encode(t, good)), `"max_bytes":100`, `"max_bytes":100,"strip":1`, 1)

@@ -247,8 +247,8 @@ optionally unpacks it as an archive into a directory there.
   `/opt/fleet/<recipe>/`. The path is walked the same way.
 - `unpack` is optional. `format` is `tar.gz` or `tar.zst`; `dir` is a path below
   `/opt/fleet/<recipe>/`; `max_entries` (1 to 1048576) and `max_bytes` (the bytes of all regular
-  files, 1 byte to 1 TiB) are required. An archive to unpack must be owned by root and readable by
-  it.
+  files, 1 byte to 1 TiB) are required. An archive to unpack must be owned by root, readable by
+  it, and not writable by group or others.
 - No two steps may name the same path. An unpack directory may not be, hold or lie inside any
   file a step writes (the archive included), nor nest with another unpack directory. A recipe
   writes at most 64 files and directories in all.
@@ -259,6 +259,9 @@ The download:
   no cookies, no credentials, no compression (`Accept-Encoding: identity`; a response with any
   other `Content-Encoding` fails with `download`). Only status 200 is accepted.
 - At most 3 redirects, each to `https` with no user info; anything else fails with `download`.
+- Every connection, the first and each redirect's, is made only to a public address: the address
+  the name resolved to is checked as the connection is made, so loopback, private, link-local,
+  unspecified, multicast, carrier-NAT and similar ranges fail with `download`, whatever DNS says.
 - The free space of the destination's file system is checked against `size` first (`no_space`).
 - The body is written to `.<name>.fleet-fetch` in the destination's directory, created new with
   `O_EXCL` and `O_NOFOLLOW`, mode `0600`, hashing as it goes. At most one byte past `size` is
@@ -269,9 +272,9 @@ The download:
   path, and the directory is synced.
 - The step has its own deadline instead of the two-minute one: two minutes plus `size` at
   1 MiB/s, plus, with `unpack`, `size` and `max_bytes` together at 4 MiB/s, and never more than
-  24 hours. A download that receives nothing for 60 seconds fails with `timeout` at once. A
-  download cut off either way fails with `timeout` and its temporary file is removed, so the next
-  apply starts that file again.
+  24 hours. A download that receives nothing for 60 seconds, or less than 64 KiB/s over any 60
+  seconds, fails with `timeout` at once. A download cut off any of these ways fails with
+  `timeout` and its temporary file is removed, so the next apply starts that file again.
 - When the file at the path already has the pinned size and hash, nothing is downloaded. The
   daemon records a fingerprint of the file it wrote (device, inode, change time, size, mode, owner
   and hash); while the file still has it, the file is not read again. Otherwise the whole file is
@@ -360,7 +363,9 @@ with every name after `--`. Each step has its own deadline, two minutes by defau
 `file.fetch` step's is set by its sizes, above), and is not cut off when the session ends; the
 apply stops between steps with `interrupted` instead. The apply as a whole stops between steps with
 `interrupted` once it has run 15 minutes plus the deadline of each `file.fetch` step in the
-recipe, so the sizes a recipe signs decide how long it may run.
+recipe, counted from its first step, so the sizes a recipe signs decide how long it may run. No
+apply runs longer than 24 hours: at that point a running step is cut off as well (`timeout`) and
+no further step starts.
 
 ## State and crash safety
 

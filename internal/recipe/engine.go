@@ -65,6 +65,13 @@ type Config struct {
 	// how long a download may receive nothing (zero: the defaults below).
 	fetchRate, unpackRate int64
 	fetchStall            time.Duration
+	// In tests: the least a download must receive in each fetchStall (zero: fetchMinBytes), and
+	// the hard cap of one apply (zero: applyMaxTotal).
+	fetchFloor int64
+	applyMax   time.Duration
+	// allowLocal, in tests only, lets file.fetch reach the loopback test server. It has no effect
+	// outside a test binary (see fetchDialControl).
+	allowLocal bool
 }
 
 // Bounds of a file.fetch step. It is given StepTimeout, plus its declared size at fetchMinRate,
@@ -75,7 +82,24 @@ const (
 	unpackMinRate     = 4 << 20
 	fetchMaxStep      = 24 * time.Hour
 	fetchStallTimeout = 60 * time.Second
+	// A download must also receive this much in each fetchStallTimeout, 64 KiB/s, or fail with
+	// timeout: a server that drips a byte now and then does not hold the apply for its deadline.
+	fetchMinBytes = 64 << 10 * 60
 )
+
+// Bounds of one apply: the default when the request gives none, and the hard cap however many
+// file.fetch steps the recipe has.
+const (
+	applyDefaultTimeout = 15 * time.Minute
+	applyMaxTotal       = 24 * time.Hour
+)
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
 
 // Engine applies recipes, one at a time.
 type Engine struct {
@@ -103,6 +127,12 @@ func NewEngine(cfg Config) *Engine {
 	if cfg.fetchStall <= 0 {
 		cfg.fetchStall = fetchStallTimeout
 	}
+	if cfg.fetchFloor <= 0 {
+		cfg.fetchFloor = fetchMinBytes
+	}
+	if cfg.applyMax <= 0 {
+		cfg.applyMax = applyMaxTotal
+	}
 	return &Engine{cfg: cfg}
 }
 
@@ -119,9 +149,11 @@ func (e *Engine) supported() bool {
 type Request struct {
 	Seq  int64
 	Args json.RawMessage
-	// Timeout bounds the apply, checked between steps; a step that has started is let finish.
-	// Each file.fetch step of the recipe adds its own bound (stepTimeout) to it, so the time an
-	// apply may take follows the sizes the owner signed. Zero means no bound.
+	// Timeout bounds the apply, counted from its first step and checked between steps; a step
+	// that has started is let finish. Each file.fetch step of the recipe adds its own bound
+	// (stepTimeout) to it, so the time an apply may take follows the sizes the owner signed.
+	// Zero means applyDefaultTimeout. However large, an apply stops at applyMaxTotal, a step that
+	// is running then included.
 	Timeout time.Duration
 }
 
@@ -140,6 +172,20 @@ func (e *Engine) stepTimeout(s Step) time.Duration {
 }
 
 // atRate is how long n bytes take at rate bytes a second, rounded up to a whole second.
+// applyBound is how long the steps of r may run, checked between them: timeout, or
+// applyDefaultTimeout for none, plus each file.fetch step's own deadline, at most applyMax.
+func (e *Engine) applyBound(r *Recipe, timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		timeout = applyDefaultTimeout
+	}
+	for _, s := range r.Steps {
+		if s.Action == ActFileFetch {
+			timeout += e.stepTimeout(s)
+		}
+	}
+	return min(timeout, e.cfg.applyMax)
+}
+
 func atRate(n, rate int64) time.Duration {
 	return time.Duration((n+rate-1)/rate) * time.Second
 }
@@ -190,7 +236,6 @@ func (e *Engine) at(point string) {
 // any point, converges on the same result.
 func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.RawMessage, *proto.ResultError) {
 	log := e.cfg.Logger
-	start := time.Now()
 	// Nothing is read or written, and no seq is spent, where an apply could not succeed.
 	if !e.supported() {
 		return nil, refuse(proto.RecipeUnsupported)
@@ -316,18 +361,13 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	// Downloads and unpacked trees a crash or a failed run left beside this recipe's files go
 	// first. Each file.fetch step also removes its own before it starts.
 	run.tree.sweep(prev.Files, log)
-	// The apply's bound grows by each file.fetch step's own, from the sizes the owner signed.
-	var deadline time.Time
-	if req.Timeout > 0 {
-		deadline = start.Add(req.Timeout)
-		for _, s := range r.Steps {
-			if s.Action == ActFileFetch {
-				deadline = deadline.Add(e.stepTimeout(s))
-			}
-		}
-	}
+	// The apply's bound, counted from its first step, grows by each file.fetch step's own, from
+	// the sizes the owner signed, and never passes applyMaxTotal: no apply holds the lock longer.
+	start := time.Now()
+	hard := start.Add(e.cfg.applyMax)
+	deadline := start.Add(e.applyBound(r, req.Timeout))
 	for i, s := range r.Steps {
-		if ctx.Err() != nil || !deadline.IsZero() && time.Now().After(deadline) {
+		if ctx.Err() != nil || time.Now().After(deadline) {
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
 		}
 		e.at("step")
@@ -336,8 +376,8 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeUnsupported}
 		}
 		// A step is not cut off when the session ends: stopping a change half way helps nothing.
-		// It has its own deadline instead.
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.stepTimeout(s))
+		// It has its own deadline instead, cut short only by the apply's hard cap.
+		sctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), minTime(time.Now().Add(e.stepTimeout(s)), hard))
 		status := run.step(sctx, i, s, plan[i])
 		cancel()
 		res.Steps = append(res.Steps, status)

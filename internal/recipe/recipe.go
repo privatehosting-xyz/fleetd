@@ -467,6 +467,9 @@ func (f *FetchSpec) check(recipe string, accounts map[string]bool) error {
 	case f.Owner != "root" || mode&0o400 == 0:
 		// The daemon has no CAP_DAC_OVERRIDE: it reads the archive again only if it owns it.
 		return errors.New("an archive to unpack must be owned by root and readable by it")
+	case mode&0o022 != 0:
+		// The unpack refuses an archive others could have changed after it was checked.
+		return errors.New("an archive to unpack must not be writable by group or others")
 	case u.MaxEntries < 1 || u.MaxEntries > MaxUnpackEntries:
 		return errors.New("unpack max_entries must be from 1 to 1048576")
 	case u.MaxBytes < 1 || u.MaxBytes > MaxUnpackBytes:
