@@ -71,8 +71,9 @@ made root-owned and mode 755 whatever the umask, and listed in `/etc/fleetd/crea
 directory that is already there is left as it is: install stops, naming it, if it is not owned by
 root, can be written by another user, or cannot be passed through by the daemon user. The one
 exception is a directory an earlier fleetd install left at 700 with nothing under it, all the way
-down, but fleetd's own entries, which is opened to 755. A link on the way is followed only if it
-and every directory leading to its target are root's and not writable by others. Just before
+down, but fleetd's own entries, which is opened to 755. Links are followed one name at a
+time, as the kernel does, at most 32 deep: every link met, however deep, must be root's, and every
+directory a name is read from on the way must be root's, not writable by others, and passable. Just before
 enrolling, install checks that the daemon user can reach and run the binary and use its state
 directory, and names the directory that stops it if not. Only mode bits are read: extended ACLs
 on macOS parent directories are not inspected, and the reach check does not count supplementary

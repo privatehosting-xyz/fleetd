@@ -41,8 +41,8 @@ func (o *Options) trustedGID() int {
 	return os.Getgid()
 }
 
-// owner returns the uid and gid of a file.
-func owner(fi fs.FileInfo) (int, int) {
+// owner returns the uid and gid of a file. Tests replace it to see files another user owns.
+var owner = func(fi fs.FileInfo) (int, int) {
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 		return int(st.Uid), int(st.Gid)
 	}
@@ -180,18 +180,12 @@ func (o *Options) checkParent(d, next string) (int, error) {
 		return 0, fmt.Errorf("install: %s: %w", d, err)
 	}
 	if fi.Mode()&fs.ModeSymlink != 0 {
-		// macOS has /etc and /var as links into /private. The link must be root's, and so must
-		// every directory on the way to what it points to, none of them writable by others:
-		// otherwise whoever can write one of those can swap what the link leads to. The target
-		// itself is checked below like any directory.
-		if uid, _ := owner(fi); uid != o.trustedUID() {
-			return 0, fmt.Errorf("install: %s is a link owned by uid %d, not root; fleetd will not install under it", d, uid)
-		}
-		if err := o.checkLinkChain(d, full); err != nil {
-			return 0, err
-		}
-		if fi, err = os.Stat(full); err != nil {
-			return 0, fmt.Errorf("install: %s: %w", d, err)
+		// macOS has /etc and /var as links into /private. The link, every link met while
+		// following it, and every directory read from on the way must be root's and not writable
+		// by others: otherwise whoever can write one of those can swap what the link leads to.
+		// The target itself is checked below like any directory.
+		if _, fi, err = o.resolve(d, o.passable); err != nil {
+			return 0, fmt.Errorf("%w (met while following the link %s)", err, d)
 		}
 	}
 	if !fi.IsDir() {
@@ -222,48 +216,115 @@ func (o *Options) checkOwned(d string, fi fs.FileInfo) error {
 	return nil
 }
 
-// checkLinkChain checks every directory on the way to what the link d (at full) resolves to, from
-// / down to the target's parent: each must be root's, not writable by others, and passable.
-func (o *Options) checkLinkChain(d, full string) error {
-	target, err := filepath.EvalSymlinks(full)
-	if err != nil {
-		return fmt.Errorf("install: %s: %w", d, err)
-	}
+// maxHops is how many links resolve follows before it gives up, as the kernel does.
+const maxHops = 32
+
+// resolve finds what the unprefixed path p leads to, the way the kernel does, one name at a time.
+// It starts at / (in a test tree, at the tree, whose own directory is not checked). Before reading
+// each name from a directory it hands that directory to visit. Every link met on the way, at any
+// depth, must be root's; it is followed relative to the directory it is in or, if absolute, from /
+// (in a test tree, from the tree's top, and ".." never leaves the tree). It returns the full path p
+// resolves to and that file's own information. visit gets the directory's unprefixed real name.
+func (o *Options) resolve(p string, visit func(name string, fi fs.FileInfo) error) (string, fs.FileInfo, error) {
 	top := "/"
 	if o.Root != "" {
+		var err error
 		if top, err = filepath.EvalSymlinks(o.Root); err != nil {
-			return err
-		}
-		if !strings.HasPrefix(target, top+"/") {
-			return fmt.Errorf("install: %s leads out of the install tree, to %s", d, target)
+			return "", nil, err
 		}
 	}
-	var dirs []string
-	for p := filepath.Dir(target); ; p = filepath.Dir(p) {
-		if o.Root != "" && p == top {
-			break // a test tree: its own directory is the tests' temporary one
+	show := func(full string) string {
+		if o.Root == "" {
+			return full
 		}
-		dirs = append(dirs, p)
-		if p == "/" {
-			break
+		if full == top {
+			return "/"
 		}
+		return strings.TrimPrefix(full, top)
 	}
-	slices.Reverse(dirs)
-	for _, p := range dirs {
-		name := p
-		if o.Root != "" {
-			name = strings.TrimPrefix(p, top)
+	// at reads the information of the directory cur; nil stands for a test tree's own directory.
+	at := func(cur string) (fs.FileInfo, error) {
+		if o.Root != "" && cur == top {
+			return nil, nil
 		}
-		fi, err := os.Stat(p)
+		return os.Lstat(cur)
+	}
+	cur := top
+	curInfo, err := at(cur)
+	if err != nil {
+		return "", nil, err
+	}
+	rest := strings.Split(p, "/")
+	hops := 0
+	for len(rest) > 0 {
+		c := rest[0]
+		rest = rest[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			// cur never holds a link (links are followed, not entered), so its parent is real.
+			if cur == top {
+				if o.Root != "" {
+					return "", nil, fmt.Errorf("install: %s leads out of the install tree", p)
+				}
+				continue
+			}
+			cur = filepath.Dir(cur)
+			if curInfo, err = at(cur); err != nil {
+				return "", nil, err
+			}
+			continue
+		}
+		if curInfo != nil {
+			if !curInfo.IsDir() {
+				return "", nil, fmt.Errorf("install: %s: %s is not a directory", p, show(cur))
+			}
+			if err := visit(show(cur), curInfo); err != nil {
+				return "", nil, err
+			}
+		}
+		next := filepath.Join(cur, c)
+		fi, err := os.Lstat(next)
 		if err != nil {
-			return fmt.Errorf("install: %s: %w", d, err)
+			return "", nil, fmt.Errorf("install: %s: %w", p, err)
 		}
-		if err := o.checkOwned(name, fi); err != nil {
-			return fmt.Errorf("%w (on the way to what %s links to)", err, d)
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			cur, curInfo = next, fi
+			continue
 		}
-		if m := fi.Mode().Perm(); m&0o001 == 0 {
-			return fmt.Errorf("install: %s is mode %o, so the daemon user cannot pass through it on the way to what %s links to", name, m, d)
+		if uid, _ := owner(fi); uid != o.trustedUID() {
+			return "", nil, fmt.Errorf("install: %s is a link owned by uid %d, not root, on the way to %s; fleetd will not install under it", show(next), uid, p)
 		}
+		if hops++; hops > maxHops {
+			return "", nil, fmt.Errorf("install: %s: too many links on the way (a loop?)", p)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", nil, fmt.Errorf("install: %s: %w", p, err)
+		}
+		if filepath.IsAbs(target) {
+			cur = top
+			if curInfo, err = at(cur); err != nil {
+				return "", nil, err
+			}
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	if curInfo == nil {
+		return "", nil, fmt.Errorf("install: %s is the install tree itself", p)
+	}
+	return cur, curInfo, nil
+}
+
+// passable is the visit for resolve at install time: each directory read from on the way must be
+// root's, not writable by others, and passable by anyone.
+func (o *Options) passable(name string, fi fs.FileInfo) error {
+	if err := o.checkOwned(name, fi); err != nil {
+		return err
+	}
+	if m := fi.Mode().Perm(); m&0o001 == 0 {
+		return fmt.Errorf("install: %s is mode %o, so the daemon user cannot pass through it; make it searchable (for example chmod 755 %s) and run install again", name, m, name)
 	}
 	return nil
 }
@@ -442,51 +503,23 @@ func (o *Options) checkDaemonReach() error {
 }
 
 // reach checks that the user uid:gid (with no other groups, as the daemon runs) can pass through
-// every directory above p, links resolved, and has the need bits (rwx as 0-7) on p itself.
+// every directory read from on the way to p, links followed by resolve exactly as install checks
+// them, and has the need bits (rwx as 0-7) on what p leads to.
 func (o *Options) reach(p string, uid, gid int, need fs.FileMode, verb string) error {
 	user := o.Layout.User
-	full, err := filepath.EvalSymlinks(o.path(p))
-	if err != nil {
-		return fmt.Errorf("install: the daemon user %s cannot %s %s: %w", user, verb, p, err)
-	}
-	top := "/"
-	if o.Root != "" {
-		if top, err = filepath.EvalSymlinks(o.Root); err != nil {
-			return err
-		}
-		if !strings.HasPrefix(full, top+"/") {
-			return fmt.Errorf("install: %s leads out of the install tree, to %s", p, full)
-		}
-	}
-	show := func(d string) string {
-		if o.Root == "" {
-			return d
-		}
-		return strings.TrimPrefix(d, top)
-	}
-	var dirs []string
-	for d := filepath.Dir(full); ; d = filepath.Dir(d) {
-		if o.Root != "" && d == top {
-			break
-		}
-		dirs = append(dirs, d)
-		if d == "/" {
-			break
-		}
-	}
-	slices.Reverse(dirs)
-	for _, d := range dirs {
-		fi, err := os.Stat(d)
-		if err != nil {
-			return fmt.Errorf("install: the daemon user %s cannot %s %s: %w", user, verb, p, err)
-		}
+	var blocked error
+	_, fi, err := o.resolve(p, func(name string, fi fs.FileInfo) error {
 		if !allows(fi, uid, gid, 0o1) {
 			du, dg := owner(fi)
-			return fmt.Errorf("install: the daemon user %s cannot %s %s: %s (mode %o, owner %d:%d) does not let it pass through; make it searchable (for example chmod 755 %s) and run install again",
-				user, verb, p, show(d), fi.Mode().Perm(), du, dg, show(d))
+			blocked = fmt.Errorf("install: the daemon user %s cannot %s %s: %s (mode %o, owner %d:%d) does not let it pass through; make it searchable (for example chmod 755 %s) and run install again",
+				user, verb, p, name, fi.Mode().Perm(), du, dg, name)
+			return blocked
 		}
+		return nil
+	})
+	if blocked != nil {
+		return blocked
 	}
-	fi, err := os.Stat(full)
 	if err != nil {
 		return fmt.Errorf("install: the daemon user %s cannot %s %s: %w", user, verb, p, err)
 	}

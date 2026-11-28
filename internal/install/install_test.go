@@ -6,7 +6,9 @@ import (
 	"crypto/ed25519"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -855,7 +857,7 @@ func TestParentsThroughLinks(t *testing.T) {
 	os.Chmod(filepath.Join(o.Root, "/evil"), 0o777)
 	os.Symlink("../evil/local", filepath.Join(o.Root, "/usr/local"))
 	err := Install(context.Background(), o)
-	if err == nil || !strings.Contains(err.Error(), "/evil (mode 777") || !strings.Contains(err.Error(), "what /usr/local links to") {
+	if err == nil || !strings.Contains(err.Error(), "/evil (mode 777") || !strings.Contains(err.Error(), "following the link /usr/local") {
 		t.Fatalf("link under 777: %v", err)
 	}
 	if len(h.ran) != 0 {
@@ -868,10 +870,83 @@ func TestParentsThroughLinks(t *testing.T) {
 		t.Fatalf("link under 750: %v", err)
 	}
 	os.Remove(filepath.Join(o.Root, "/usr/local"))
-	os.Symlink(t.TempDir(), filepath.Join(o.Root, "/usr/local"))
+	os.Symlink("../../outside", filepath.Join(o.Root, "/usr/local"))
 	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "leads out of the install tree") {
 		t.Fatalf("link out: %v", err)
 	}
+
+	// Links met while following a link count too, at every hop: the directories they are read
+	// from, the directories they lead through, and the links themselves.
+	for name, tc := range map[string]struct {
+		build func(root string)
+		want  string
+	}{
+		// /usr/local -> ../mid/hop, /mid 0777, hop -> /real/local
+		"a link read from a writable directory": {func(root string) {
+			mk(root, "/mid", 0o777)
+			mk(root, "/real", 0o755)
+			mk(root, "/real/local", 0o755)
+			os.Symlink("/real/local", filepath.Join(root, "/mid/hop"))
+			os.Symlink("../mid/hop", filepath.Join(root, "/usr/local"))
+		}, "/mid (mode 777"},
+		// /usr/local -> /a/b/local, /a 0777, /a/b -> /real
+		"a writable directory a link leads through": {func(root string) {
+			mk(root, "/a", 0o777)
+			mk(root, "/real", 0o755)
+			mk(root, "/real/local", 0o755)
+			os.Symlink("/real", filepath.Join(root, "/a/b"))
+			os.Symlink("/a/b/local", filepath.Join(root, "/usr/local"))
+		}, "/a (mode 777"},
+		"a loop": {func(root string) {
+			os.Symlink("loop2", filepath.Join(root, "/usr/loop1"))
+			os.Symlink("loop1", filepath.Join(root, "/usr/loop2"))
+			os.Symlink("loop1", filepath.Join(root, "/usr/local"))
+		}, "too many links"},
+		"too many hops": {func(root string) {
+			mk(root, "/real", 0o755)
+			mk(root, "/real/local", 0o755)
+			prev := "/real/local"
+			for i := range maxHops + 1 {
+				l := fmt.Sprintf("/usr/l%d", i)
+				os.Symlink(prev, filepath.Join(root, l))
+				prev = l
+			}
+			os.Symlink(prev, filepath.Join(root, "/usr/local"))
+		}, "too many links"},
+	} {
+		h, o, _ := setup(t, Darwin)
+		mk(o.Root, "/usr", 0o755)
+		tc.build(o.Root)
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if len(h.ran) != 0 {
+			t.Errorf("%s: install went ahead: %q", name, h.commands())
+		}
+	}
+
+	// The same shape with nothing writable installs. (Relative links only: the real mkdir would take
+	// an absolute one from the real /, not from the test tree.)
+	h, o, _ = setup(t, Darwin)
+	withUmask(t, 0o022)
+	for _, d := range []string{"/usr", "/mid", "/real", "/real/local"} {
+		mk(o.Root, d, 0o755)
+	}
+	os.Symlink("../real/local", filepath.Join(o.Root, "/mid/hop"))
+	os.Symlink("../mid/hop", filepath.Join(o.Root, "/usr/local"))
+	if err := Install(context.Background(), o); err != nil || !h.enrolled {
+		t.Fatalf("two good hops: %v", err)
+	}
+	if got := perm(t, o.Root, "/real/local/libexec"); got != 0o755 {
+		t.Fatalf("made through links: %o", got)
+	}
+}
+
+// mk makes the directory d in the tree root with exactly mode m.
+func mk(root, d string, m os.FileMode) {
+	os.Mkdir(filepath.Join(root, d), 0o755)
+	os.Chmod(filepath.Join(root, d), m)
 }
 
 // TestAdoptionLooksAllTheWayDown: a 0700 directory is opened only if everything under it, down to
@@ -1058,9 +1133,28 @@ func TestReach(t *testing.T) {
 
 	// A link out of the tree is refused, and a missing path is an error.
 	os.Remove(bin)
-	os.Symlink("/bin/sh", bin)
+	os.Symlink("../../../../../bin/sh", bin)
 	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "leads out of the install tree") {
 		t.Fatalf("link out: %v", err)
+	}
+	// An absolute link is taken from the top of the tree, never from the real /.
+	os.Remove(bin)
+	os.Symlink("/bin/sh", bin)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("absolute link: %v", err)
+	}
+	// The daemon user must pass through the directories a link leads it through, too.
+	os.Remove(bin)
+	os.MkdirAll(filepath.Join(root, "/hidden/dir"), 0o755)
+	os.Chmod(filepath.Join(root, "/hidden"), 0o700)
+	os.WriteFile(filepath.Join(root, "/hidden/dir/fleetd"), []byte("x"), 0o755)
+	os.Symlink("../../../../hidden/dir/fleetd", bin)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "/hidden (mode 700") {
+		t.Fatalf("link through 700: %v", err)
+	}
+	os.Chmod(filepath.Join(root, "/hidden"), 0o755)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err != nil {
+		t.Fatalf("link through 755: %v", err)
 	}
 	if err := o.reach("/nothing/here", uid, gid, 0o1, "run"); err == nil {
 		t.Fatal("missing path passed")
@@ -1102,5 +1196,57 @@ func TestAllows(t *testing.T) {
 		if got := allows(fi, tc.uid, tc.gid, 0o1); got != tc.want {
 			t.Errorf("mode %o as %d:%d: %v, want %v", tc.mode, tc.uid, tc.gid, got, tc.want)
 		}
+	}
+}
+
+// TestLinksOwnedByOthers: every link on the way, not only the first, must be root's, because its
+// owner can point it anywhere.
+func TestLinksOwnedByOthers(t *testing.T) {
+	real := owner
+	t.Cleanup(func() { owner = real })
+	owner = func(fi fs.FileInfo) (int, int) {
+		u, g := real(fi)
+		if fi.Mode()&fs.ModeSymlink != 0 && strings.HasPrefix(fi.Name(), "theirs") {
+			return u + 1, g
+		}
+		return u, g
+	}
+	for name, build := range map[string]func(root string){
+		"the first link": func(root string) {
+			os.Symlink("../real/local", filepath.Join(root, "/usr/theirs"))
+			os.Symlink("theirs", filepath.Join(root, "/usr/local"))
+		},
+		"a link deeper in": func(root string) {
+			os.Symlink("../real/local", filepath.Join(root, "/mid/theirs"))
+			os.Symlink("../mid/theirs", filepath.Join(root, "/usr/local"))
+		},
+	} {
+		h, o, _ := setup(t, Darwin)
+		for _, d := range []string{"/usr", "/mid", "/real", "/real/local"} {
+			mk(o.Root, d, 0o755)
+		}
+		build(o.Root)
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), "theirs is a link owned by uid") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if len(h.ran) != 0 {
+			t.Errorf("%s: install went ahead: %q", name, h.commands())
+		}
+		if err := o.reach(Darwin.Binary, os.Getuid(), os.Getgid(), 0o1, "run"); err == nil || !strings.Contains(err.Error(), "theirs is a link owned by uid") {
+			t.Errorf("%s: reach: %v", name, err)
+		}
+	}
+}
+
+// TestResolveThroughAFile: a link to a file cannot be passed through, and the error names the file.
+func TestResolveThroughAFile(t *testing.T) {
+	_, o, _ := setup(t, Darwin)
+	mk(o.Root, "/usr", 0o755)
+	os.WriteFile(filepath.Join(o.Root, "/usr/file"), nil, 0o644)
+	os.Symlink("file", filepath.Join(o.Root, "/usr/local"))
+	_, _, err := o.resolve("/usr/local/libexec", o.passable)
+	if err == nil || !strings.Contains(err.Error(), "/usr/file is not a directory") {
+		t.Fatalf("through a file: %v", err)
 	}
 }
