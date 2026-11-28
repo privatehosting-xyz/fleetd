@@ -183,6 +183,12 @@ func TestWriterControlFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// push only wakes the writer; wait until it really holds the first delta.
+	eventually(t, "the writer to hold a delta", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return st.writing
+	})
 	sent := make(chan error, 1)
 	go func() { sent <- w.send(ctx, proto.TypeHeartbeat, proto.Heartbeat{N: 1}) }()
 	time.Sleep(50 * time.Millisecond) // the heartbeat is now waiting for the writer
