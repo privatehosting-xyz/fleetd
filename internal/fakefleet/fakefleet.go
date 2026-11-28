@@ -40,12 +40,12 @@ type Server struct {
 	// NoAck stops heartbeat acks.
 	NoAck bool
 	// PublicURL, if set, is the URL the server believes it is reached at, as behind a TLS
-	// terminator; codes name it and enrollment checks against it. Set it before issuing codes.
+	// terminator; NewCode issues codes under it. Set it before issuing codes.
 	PublicURL string
 
 	mu       sync.Mutex
 	machines map[string]*Machine
-	codes    map[string]*code // by hex code id (see proto.EnrollKeys)
+	codes    map[string]*code // by hex code id (see proto.EnrollVerifier)
 	nextID   int
 	sessions chan *Session
 	conns    int
@@ -70,7 +70,8 @@ type code struct {
 	used    bool
 	key     ed25519.PublicKey // the machine key it was used with
 	machine *Machine
-	macKey  []byte // the fake, like Fleet, keeps only the derived values, never the secret
+	url     string            // the URL the code was issued under
+	pub     ed25519.PublicKey // the fake, like Fleet, keeps only the code id and this, never the secret
 	class   string
 	role    string
 }
@@ -161,15 +162,21 @@ func (s *Server) Conns() int {
 // NewCode issues an enrollment code that expires after ttl. Class and role are tied to the code, as
 // chosen in Fleet; the machine is told them in the answer.
 func (s *Server) NewCode(class, role string, ttl time.Duration) proto.Code {
+	return s.NewCodeAt(s.publicURL(), class, role, ttl)
+}
+
+// NewCodeAt issues a code under url, as Fleet does when it is reached at more than one address.
+// Enrollment with the code checks against the URL it was issued under.
+func (s *Server) NewCodeAt(url, class, role string, ttl time.Duration) proto.Code {
 	secret := make([]byte, proto.SecretSize)
 	if _, err := rand.Read(secret); err != nil {
 		panic(err)
 	}
-	id, macKey := proto.EnrollKeys(secret)
+	id, pub := proto.EnrollVerifier(secret)
 	s.mu.Lock()
-	s.codes[hex.EncodeToString(id)] = &code{expires: s.Now().Add(ttl), macKey: macKey, class: class, role: role}
+	s.codes[hex.EncodeToString(id)] = &code{expires: s.Now().Add(ttl), url: url, pub: pub, class: class, role: role}
 	s.mu.Unlock()
-	return proto.Code{URL: s.publicURL(), Fingerprint: proto.Fingerprint(s.IdentityPub()), Secret: secret}
+	return proto.Code{URL: url, Fingerprint: proto.Fingerprint(s.IdentityPub()), Secret: secret}
 }
 
 // AddMachine registers a machine directly, without enrollment.
@@ -466,7 +473,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	var mach *Machine
 	switch {
 	case cd == nil, s.Now().After(cd.expires):
-	case proto.VerifyEnrollRequest(h, ch, s.publicURL(), cd.macKey, req) != nil:
+	case proto.VerifyEnrollRequest(h, ch, cd.url, cd.pub, req) != nil:
 		// Not made with this code's secret, for this server and this exchange.
 	case cd.used && !cd.key.Equal(ed25519.PublicKey(req.MachineKey)):
 		// Used by another machine.

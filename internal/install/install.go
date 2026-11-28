@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -168,6 +169,21 @@ func (o *Options) chown(path, owner string) error {
 		return fmt.Errorf("install: user %s: %w", owner, err)
 	}
 	return os.Lchown(path, uid, gid)
+}
+
+// fchown is chown through an open file.
+func (o *Options) fchown(f *os.File, owner string) error {
+	if owner == "root" {
+		if o.Root != "" {
+			return nil
+		}
+		return f.Chown(0, 0)
+	}
+	uid, gid, err := o.lookup(owner)
+	if err != nil {
+		return fmt.Errorf("install: user %s: %w", owner, err)
+	}
+	return f.Chown(uid, gid)
 }
 
 func (o *Options) mkdir(p string, mode fs.FileMode, owner string) error {
@@ -391,10 +407,22 @@ func (o *Options) logFile(p, owner string) error {
 		return err
 	}
 	defer f.Close()
+	// Checked and changed through the open descriptor, so a swap of the path after the open
+	// cannot redirect the chmod or chown. A hard link would let a chown reach another file.
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("install: %s is not a regular file", p)
+	}
+	if n := linkCount(fi); n != 1 {
+		return fmt.Errorf("install: %s has %d hard links; remove it and run install again", p, n)
+	}
 	if err := f.Chmod(0o640); err != nil {
 		return err
 	}
-	return o.chown(full, owner)
+	return o.fchown(f, owner)
 }
 
 // Uninstall stops and removes fleetd and everything it wrote, and the daemon user when install
@@ -664,8 +692,25 @@ func (o *Options) startLaunchd(ctx context.Context) error {
 	if _, err := o.run(ctx, Cmd{Argv: []string{launchctl, "enable", "system/" + l.Label}}); err != nil {
 		return err
 	}
-	_, err := o.run(ctx, Cmd{Argv: []string{launchctl, "bootstrap", "system", l.Service}})
-	return err
+	if _, err := o.run(ctx, Cmd{Argv: []string{launchctl, "bootstrap", "system", l.Service}}); err != nil {
+		return err
+	}
+	if o.DryRun {
+		return nil
+	}
+	// bootstrap succeeds once the job is loaded, whether or not the daemon then stays up. Give it a
+	// moment and ask launchd for the job's own state.
+	o.Sleep(2 * time.Second)
+	out, perr := o.run(ctx, Cmd{Argv: []string{launchctl, "print", "system/" + l.Label}})
+	if st := facts.ParseLaunchctlPrint(out); st != "running" {
+		why := "state " + strconv.Quote(st)
+		if perr != nil {
+			why += ", " + perr.Error()
+		}
+		return fmt.Errorf("install: fleetd is enrolled but did not start (%s); see launchctl print system/%s and %s/fleetd.log, fix the cause and run launchctl kickstart -k system/%s",
+			why, l.Label, l.LogDir, l.Label)
+	}
+	return nil
 }
 
 // inaccessible are the paths the full sandbox hides from the daemon. ProtectHome covers them

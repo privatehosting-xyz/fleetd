@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -242,14 +243,21 @@ func (e *env) sandbox() string {
 }
 
 // readCode reads one enrollment code from standard input. Empty input gives "". When standard
-// input is a terminal it asks for the code first.
+// input is a terminal it asks for the code first and does not show what is typed.
 func (e *env) readCode() (string, error) {
 	if e.stdin == nil {
 		return "", nil
 	}
 	if f, ok := e.stdin.(*os.File); ok {
 		if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-			fmt.Fprint(e.stderr, "enrollment code: ")
+			restore, err := noEcho(f)
+			if err != nil {
+				return "", fmt.Errorf("turning off echo: %w", err)
+			}
+			if restore != nil {
+				defer restore()
+				fmt.Fprint(e.stderr, "enrollment code (not shown): ")
+			}
 		}
 	}
 	r := bufio.NewReader(io.LimitReader(e.stdin, 4096))
@@ -387,8 +395,8 @@ func (e *env) install(ctx context.Context, args []string) int {
 
 // selfExecutable opens the binary this process runs from, for install to copy. On Linux that is
 // /proc/self/exe, which is the running image whatever has since happened to its path. macOS has no
-// such file, so the path is opened once, at the start of install, and checked to be a regular file
-// that only its owner can write; the copy is read from that descriptor.
+// such file, so the path is opened once, at the start of install, and checked (see checkSelf); the
+// copy is read from that descriptor.
 func selfExecutable() (*os.File, error) {
 	if runtime.GOOS == "linux" {
 		return os.Open("/proc/self/exe")
@@ -402,14 +410,32 @@ func selfExecutable() (*os.File, error) {
 		return nil, err
 	}
 	fi, err := f.Stat()
-	if err == nil && (!fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0) {
-		err = fmt.Errorf("%s is not a regular file writable only by its owner", p)
+	if err == nil {
+		err = checkSelf(p, fi, os.Geteuid(), os.Getenv("SUDO_UID"))
 	}
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
+}
+
+// checkSelf reports whether the binary install is about to copy is safe to read: a regular file
+// that only its owner can write, owned by root, by the user running install, or, under sudo, by
+// the user who ran sudo. Anyone else could change it while it is copied.
+func checkSelf(p string, fi os.FileInfo, euid int, sudoUID string) error {
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s is not a regular file writable only by its owner", p)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("%s: cannot read its owner", p)
+	}
+	owner := int(st.Uid)
+	if owner == 0 || owner == euid || (euid == 0 && sudoUID != "" && sudoUID == strconv.Itoa(owner)) {
+		return nil
+	}
+	return fmt.Errorf("%s is owned by uid %d, not by root or the user running install; copy it somewhere you own first", p, owner)
 }
 
 func (e *env) uninstall(ctx context.Context, args []string) int {

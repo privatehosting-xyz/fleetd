@@ -5,7 +5,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/install"
 	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 	"github.com/privatehosting-xyz/fleetd/proto"
+	"golang.org/x/sys/unix"
 )
 
 func TestMain(m *testing.M) { testguard.Main(m) }
@@ -276,5 +279,137 @@ func TestSelfExecutable(t *testing.T) {
 	head := make([]byte, 4)
 	if _, err := f.Read(head); err != nil || bytes.Equal(head, make([]byte, 4)) {
 		t.Fatalf("read %x: %v", head, err)
+	}
+}
+
+func TestCheckSelf(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "fleetd")
+	if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := os.Geteuid()
+	other := me + 1000
+	if err := checkSelf(p, fi, me, ""); err != nil {
+		t.Errorf("own file: %v", err)
+	}
+	if me != 0 {
+		if err := checkSelf(p, fi, other, ""); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+			t.Errorf("file of another user: %v", err)
+		}
+		// As root under sudo, the file of the user who ran sudo is accepted, anyone else's not.
+		if err := checkSelf(p, fi, 0, strconv.Itoa(me)); err != nil {
+			t.Errorf("sudo user's file: %v", err)
+		}
+		if err := checkSelf(p, fi, 0, strconv.Itoa(other)); err == nil {
+			t.Error("another user's file accepted under sudo")
+		}
+		if err := checkSelf(p, fi, 0, ""); err == nil {
+			t.Error("another user's file accepted as root")
+		}
+	}
+	os.Chmod(p, 0o775)
+	fi, _ = os.Stat(p)
+	if err := checkSelf(p, fi, me, ""); err == nil {
+		t.Error("group-writable file accepted")
+	}
+	di, _ := os.Stat(dir)
+	if err := checkSelf(dir, di, me, ""); err == nil {
+		t.Error("directory accepted")
+	}
+}
+
+func TestReadCodeHidesInput(t *testing.T) {
+	master, slave, err := openPty()
+	if err != nil {
+		t.Skipf("no pseudo-terminal: %v", err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	echoOn := func() bool {
+		tio, err := unix.IoctlGetTermios(int(slave.Fd()), ioctlGetTermios)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tio.Lflag&unix.ECHO != 0
+	}
+	if !echoOn() {
+		t.Fatal("pty starts without echo")
+	}
+	stderr := &syncBuffer{}
+	e := &env{stdin: slave, stderr: stderr}
+	got := make(chan string, 1)
+	go func() {
+		c, err := e.readCode()
+		if err != nil {
+			t.Error(err)
+		}
+		got <- c
+	}()
+	// Wait for the prompt, which is written after echo is off, then type.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(stderr.String(), "enrollment code") {
+		if time.Now().After(deadline) {
+			t.Fatal("no prompt")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if echoOn() {
+		t.Fatal("echo on while reading the code")
+	}
+	master.Write([]byte("fleetd1-secretcode\n"))
+	select {
+	case c := <-got:
+		if c != "fleetd1-secretcode" {
+			t.Fatalf("read %q", c)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("code not read")
+	}
+	if !echoOn() {
+		t.Fatal("echo not restored")
+	}
+	// Nothing typed came back on the terminal; only the newline ECHONL gives.
+	master.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	buf := make([]byte, 256)
+	n, _ := master.Read(buf)
+	if bytes.Contains(buf[:n], []byte("secret")) {
+		t.Fatalf("code echoed: %q", buf[:n])
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe to write and read from two goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestReadCodeFromDevNull(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var stderr bytes.Buffer
+	e := &env{stdin: f, stderr: &stderr}
+	c, err := e.readCode()
+	if err != nil || c != "" || stderr.Len() != 0 {
+		t.Fatalf("%q %v %q", c, err, stderr.String())
 	}
 }

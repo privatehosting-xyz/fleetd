@@ -97,7 +97,7 @@ func Enroll(ctx context.Context, cfg EnrollConfig) (*state.Enrollment, error) {
 		return nil, err
 	}
 	// Nothing is sent that depends on the code secret until the server shows the identity named in
-	// the code; even then only a MAC of this exchange is sent, never the secret.
+	// the code; even then only a code-key signature over this exchange is sent, never the secret.
 	identity, err := proto.VerifyEnrollChallenge(cfg.Code, h, ch)
 	if err != nil {
 		return nil, err

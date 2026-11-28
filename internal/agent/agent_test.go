@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -811,11 +812,11 @@ func TestEnrollRelayImpostor(t *testing.T) {
 				return
 			}
 		}
-		// 1: the daemon's code id and MAC with the relay's own machine key, signed by the relay.
+		// 1: the daemon's code id and code signature with the relay's own machine key, signed by the relay.
 		junk := make([]byte, proto.SecretSize)
 		_, _ = rand.Read(junk)
 		swap, _ := proto.SignEnrollRequest(relayKey, proto.Code{URL: real.PublicURL, Secret: junk}, h, ch, req.Facts)
-		swap.CodeID, swap.MAC = req.CodeID, req.MAC
+		swap.CodeID, swap.CodeSig = req.CodeID, req.CodeSig
 		if b, err := proto.Encode(proto.TypeEnrollRequest, swap); err == nil {
 			_ = up.Write(ctx, websocket.MessageText, b)
 		}
@@ -878,11 +879,47 @@ func TestEnrollRelayImpostor(t *testing.T) {
 	if real.Enrolls != 0 {
 		t.Fatal("the real server enrolled a key")
 	}
-	// The code is still unused, so the daemon can enroll once it reaches the server directly.
-	code.URL = real.URL()
-	real.PublicURL = ""
-	if _, err := Enroll(context.Background(), enrollCfg(t, real, code)); err != nil {
+	// The code is bound to the URL it was issued under: edited to name the server's other address,
+	// it is refused there.
+	moved := code
+	moved.URL = real.URL()
+	var ref *RefusedError
+	if _, err := Enroll(context.Background(), enrollCfg(t, real, moved)); !errors.As(err, &ref) || ref.Reason != proto.ReasonBadCode {
+		t.Fatalf("code used under another URL: %v", err)
+	}
+	// The code is still unused, so the daemon can enroll once its traffic for the code's address
+	// reaches the server directly.
+	relayAddr, realAddr := relay.Listener.Addr().String(), strings.TrimPrefix(real.URL(), "https://")
+	direct := enrollCfg(t, real, code)
+	tr := direct.HTTPClient.Transport.(*http.Transport)
+	dialer := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == relayAddr {
+			addr = realAddr
+		}
+		return dialer(ctx, network, addr)
+	}
+	relay.Close()
+	if _, err := Enroll(context.Background(), direct); err != nil {
 		t.Fatal(err)
+	}
+	if real.Enrolls != 1 {
+		t.Fatalf("enrolls %d", real.Enrolls)
+	}
+}
+
+// TestEnrollCodeBoundToURL issues a code under one address of the server and uses it at another.
+func TestEnrollCodeBoundToURL(t *testing.T) {
+	srv := fakefleet.New()
+	t.Cleanup(srv.Close)
+	code := srv.NewCodeAt("https://fleet.example.com", "worker", "worker-node", time.Hour)
+	code.URL = srv.URL()
+	var ref *RefusedError
+	if _, err := Enroll(context.Background(), enrollCfg(t, srv, code)); !errors.As(err, &ref) || ref.Reason != proto.ReasonBadCode {
+		t.Fatalf("code used under another URL: %v", err)
+	}
+	if srv.Enrolls != 0 {
+		t.Fatal("enrolled")
 	}
 }
 

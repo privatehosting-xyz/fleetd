@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
@@ -48,4 +49,12 @@ func Exec(lookup func(string) (int, int, error)) Runner {
 // openNoFollow opens p for appending, making it if needed, and fails if p is a symbolic link.
 func openNoFollow(p string) (*os.File, error) {
 	return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0o640)
+}
+
+// linkCount returns the number of hard links of a file, or 0 if it cannot tell.
+func linkCount(fi fs.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Nlink)
+	}
+	return 0
 }

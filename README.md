@@ -10,8 +10,10 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   enrollment code, so the daemon pins it before it ever talks to the server.
 - **Enrollment.** An enrollment code is single-use and expires. It carries the server URL, the
   server identity fingerprint and a secret. The secret never leaves the machine: the daemon
-  sends an HMAC keyed from it over both nonces, the server identity, the URL and its new machine
-  key, so a relay can neither reuse it with another key nor replay it. The machine's class and
+  derives an Ed25519 code key from it and signs both nonces, the server identity, the URL and its
+  new machine key with that key, so a relay can neither reuse it with another key nor replay it.
+  The server stores only the code id and the code key's public half, so what it stores cannot
+  enroll a machine; it checks the signature against the URL the code was issued under. The machine's class and
   role are chosen in Fleet when the code is made. The daemon never claims either; the signed
   answer tells it both.
 - **Connection.** The daemon dials out over TLS and runs a handshake (hello, challenge, proof,
@@ -35,6 +37,16 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   `--sandbox auto` (the default), if systemd cannot set up the namespaces the full sandbox needs,
   as in some containers, the installer falls back to a minimal one that keeps the system call,
   address family and memory restrictions, and the daemon reports which one it has.
+- **What the sandbox does not do.** This release only reads. The daemon is an unprivileged user
+  in no group, and file permissions alone keep it out of the data on the mounts it reports on
+  (it can read what any user could); it needs only to `statfs` them, and the sandbox does not
+  hide them, because hiding a path mounts
+  an empty node over it and the numbers would then be for that node. Beyond the read-only system
+  (`ProtectSystem=strict`), the sandbox hides only home directories: `ProtectHome=yes` and
+  `InaccessiblePaths=` make `/home`, `/root` and `/run/user` inaccessible, and nothing else.
+  The minimal sandbox hides none of them. `ProtectProc=invisible`, which hides other users'
+  processes, needs systemd 247 or later; older systemd ignores it, and the daemon then sees the
+  process list as any unprivileged user does.
 
 ## Install
 
@@ -47,7 +59,8 @@ sudo ./fleetd install < code.txt
 
 `fleetd install` copies itself to a fixed path, creates the daemon user with whatever tool the
 system has (`systemd-sysusers`, `useradd` or `adduser` on Linux, `dscl` on macOS), writes the
-policy, enrolls as the daemon user with the code read from stdin, prints the machine key
+policy, enrolls as the daemon user with the code read from stdin (typed at a terminal, it is
+not shown), prints the machine key
 fingerprint to compare in Fleet, and starts the service (a systemd unit, or the launchd daemon
 `xyz.privatehosting.fleetd`). It succeeds only once the service is running. If it stops before
 enrollment finishes, running it again carries on. It refuses a machine that is already enrolled,

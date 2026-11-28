@@ -46,6 +46,7 @@ type fakeHost struct {
 	user     bool // the daemon user exists
 	fail     map[string]error
 	status   []string // systemctl show output, one per call; the last one repeats
+	launchd  string   // launchctl print output; empty means a running job
 	enrolled bool
 	shell    string // the existing user's shell
 	groups   string // dscl -search output, or /etc/group member lines on Linux
@@ -100,6 +101,11 @@ func (h *fakeHost) run(_ context.Context, c Cmd) ([]byte, error) {
 		return []byte("enrolled as worker0 (class worker, role worker-node)\nmachine key SHA256:testfingerprint\n"), nil
 	case base(c) == "systemctl" && c.Argv[1] == "show":
 		return h.show(), nil
+	case c.Argv[0] == launchctl && c.Argv[1] == "print":
+		if h.launchd == "" {
+			return []byte("system/" + h.layout.Label + " = {\n\tactive count = 1\n\tstate = running\n\tpid = 99\n}\n"), nil
+		}
+		return []byte(h.launchd), nil
 	case c.Argv[0] == dscl && c.Argv[2] == "-read":
 		shell := h.shell
 		if shell == "" {
@@ -399,7 +405,7 @@ func TestInstallDarwin(t *testing.T) {
 	if !strings.Contains(cmds, "/Users/_fleetd UniqueID 402") || !strings.Contains(cmds, "/Groups/_fleetd PrimaryGroupID 402") {
 		t.Fatalf("id not chosen: %s", cmds)
 	}
-	if !strings.Contains(cmds, "(as _fleetd) "+Darwin.Binary+" enroll") || !strings.HasSuffix(cmds, launchctl+" bootstrap system "+Darwin.Service) {
+	if !strings.Contains(cmds, "(as _fleetd) "+Darwin.Binary+" enroll") || !strings.HasSuffix(cmds, launchctl+" bootstrap system "+Darwin.Service+"\n"+launchctl+" print system/"+Darwin.Label) {
 		t.Fatalf("%s", cmds)
 	}
 	if readFile(t, o.Root, Darwin.Binary) != "binary" || !strings.Contains(readFile(t, o.Root, Darwin.Service), Darwin.Label) {
@@ -443,6 +449,50 @@ func TestLogFileReplacesALink(t *testing.T) {
 	}
 	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
 		t.Fatal("link target mode changed")
+	}
+}
+
+func TestInstallDarwinNotRunning(t *testing.T) {
+	for name, out := range map[string]string{
+		"exited":  "system/" + Darwin.Label + " = {\n\tstate = not running\n\tlast exit code = 0\n}\n",
+		"nested":  "system/" + Darwin.Label + " = {\n\tstate = spawn scheduled\n\tendpoints = {\n\t\tstate = running\n\t}\n}\n",
+		"no job":  "Could not find service\n",
+		"garbage": "\x00",
+	} {
+		h, o, _ := setup(t, Darwin)
+		h.launchd = out
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), "did not start") || !strings.Contains(err.Error(), "kickstart") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// launchctl print failing outright is a failure too.
+	h, o, _ := setup(t, Darwin)
+	h.fail = map[string]error{launchctl + " print": errors.New("exit status 113")}
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "exit status 113") {
+		t.Errorf("print failed: %v", err)
+	}
+}
+
+func TestLogFileRefusesAHardLink(t *testing.T) {
+	// A hard link to another file at the log path would let the chown reach that file.
+	_, o, _ := setup(t, Darwin)
+	dir := filepath.Join(o.Root, Darwin.LogDir)
+	os.MkdirAll(dir, 0o755)
+	target := filepath.Join(dir, "other")
+	os.WriteFile(target, []byte("keep"), 0o600)
+	if err := os.Link(target, filepath.Join(dir, "fleetd.log")); err != nil {
+		t.Fatal(err)
+	}
+	err := Install(context.Background(), o)
+	if err == nil || !strings.Contains(err.Error(), "hard links") {
+		t.Fatalf("hard link: %v", err)
+	}
+	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
+		t.Fatal("link target mode changed")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Fatal("link target changed")
 	}
 }
 
