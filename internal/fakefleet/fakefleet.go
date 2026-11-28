@@ -345,6 +345,8 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
 		srv: s, Conn: c, Machine: h.Machine, ID: sid, Hello: h, Key: key,
 		Results:    make(chan proto.SignedResult, 64),
 		Steps:      make(chan proto.RecipeStep, 256),
+		Deltas:     make(chan proto.InferenceDelta, 4096),
+		Dones:      make(chan proto.InferenceDone, 16),
 		Heartbeats: make(chan int64, 64),
 		Done:       make(chan struct{}),
 	}
@@ -361,7 +363,9 @@ type Session struct {
 	Hello      proto.Hello
 	Key        ed25519.PublicKey
 	Results    chan proto.SignedResult
-	Steps      chan proto.RecipeStep // recipe step reports, checked
+	Steps      chan proto.RecipeStep     // recipe step reports, checked
+	Deltas     chan proto.InferenceDelta // inference deltas, checked; dropped when full
+	Dones      chan proto.InferenceDone  // inference dones, verified
 	Heartbeats chan int64
 	Done       chan struct{}
 	Err        error
@@ -415,6 +419,31 @@ func (ss *Session) loop(ctx context.Context) {
 			case ss.Steps <- st.Step:
 			default:
 			}
+		case proto.TypeInferenceDelta:
+			var d proto.InferenceDelta
+			if err := proto.DecodeBody(m, m.Type, &d); err != nil {
+				ss.Err = err
+				return
+			}
+			if err := d.Check(); err != nil {
+				ss.Err = err
+				return
+			}
+			select {
+			case ss.Deltas <- d:
+			default:
+			}
+		case proto.TypeInferenceDone:
+			var sd proto.SignedInferenceDone
+			if err := proto.DecodeBody(m, m.Type, &sd); err != nil {
+				ss.Err = err
+				return
+			}
+			if err := proto.VerifyInferenceDone(ss.Key, ss.Machine, ss.ID, sd); err != nil {
+				ss.Err = err
+				return
+			}
+			ss.Dones <- sd.Done
 		case proto.TypeGoodbye:
 			return
 		default:
@@ -447,6 +476,11 @@ func (ss *Session) NewSeqCommand(action string, version int, seq int64, args jso
 		panic(err)
 	}
 	return sc
+}
+
+// Cancel sends inference.cancel for a chat.
+func (ss *Session) Cancel(ctx context.Context, request string) error {
+	return ss.Send(ctx, proto.TypeInferenceCancel, proto.InferenceCancel{Request: request})
 }
 
 // Send sends a message on the session.

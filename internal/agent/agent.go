@@ -24,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
+	"github.com/privatehosting-xyz/fleetd/internal/inference"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -63,6 +64,13 @@ type Config struct {
 	// ApplyTimeout bounds one recipe.apply; default 15m. A step that has started is let finish,
 	// and each file.fetch step of the recipe adds its own bound (see recipe.Request).
 	ApplyTimeout time.Duration
+
+	// Inference runs inference.chat commands. Nil means the daemon does not know the action.
+	Inference *inference.Engine
+
+	// Writer timings; tests shorten them. Zero means BackpressureTimeout and MinDeltaInterval.
+	backpressure  time.Duration
+	deltaInterval time.Duration
 }
 
 func (c *Config) defaults() {
@@ -92,6 +100,8 @@ func (c *Config) defaults() {
 	def(&c.HandshakeTimeout, 15*time.Second)
 	def(&c.ActionTimeout, 30*time.Second)
 	def(&c.ApplyTimeout, 15*time.Minute)
+	def(&c.backpressure, BackpressureTimeout)
+	def(&c.deltaInterval, MinDeltaInterval)
 	if c.Workers <= 0 {
 		c.Workers = 2
 	}
@@ -130,14 +140,21 @@ func (c *Config) platform() proto.Platform {
 // Actions are the read-only actions this daemon runs, as listed in the hello.
 var Actions = []string{proto.ActionRef(proto.ActionPing, 1), proto.ActionRef(proto.ActionFacts, 1)}
 
-var refRecipeApply = proto.ActionRef(proto.ActionRecipeApply, 1)
+var (
+	refRecipeApply   = proto.ActionRef(proto.ActionRecipeApply, 1)
+	refInferenceChat = proto.ActionRef(proto.ActionInferenceChat, 1)
+)
 
-// actions lists Actions, and recipe.apply@1 when this daemon applies recipes: on Linux, with an
-// owner key built in.
+// actions lists Actions, recipe.apply@1 when this daemon applies recipes (on Linux, with an
+// owner key built in) and inference.chat@1 when it runs chats. The server sends only what the
+// hello lists, so an older daemon is never sent an action it does not know.
 func (c *Config) actions() []string {
 	out := append([]string(nil), Actions...)
 	if c.Recipes != nil && c.Recipes.Advertise() {
 		out = append(out, refRecipeApply)
+	}
+	if c.Inference != nil {
+		out = append(out, refInferenceChat)
 	}
 	return out
 }
@@ -369,14 +386,21 @@ func (a *Agent) session(ctx context.Context) error {
 		a.cfg.OnSession(w.Session)
 	}
 	s := &session{a: a, c: c, id: w.Session, hb: hb}
+	s.w = newWriter(func(ctx context.Context, b []byte) error {
+		return c.ws.Write(ctx, websocket.MessageText, b)
+	}, a.cfg.Now, a.cfg.deltaInterval)
 	return s.run(ctx)
 }
 
 type session struct {
 	a  *Agent
 	c  *conn
+	w  *writer // every write after the handshake goes through it
 	id string
 	hb time.Duration
+
+	chatMu sync.Mutex
+	chats  map[string]*inference.Job // running chats of this session, by request id
 
 	mu      sync.Mutex
 	seen    map[string]*proto.SignedResult // nil value: still running
@@ -390,6 +414,15 @@ func (s *session) run(parent context.Context) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	s.seen = map[string]*proto.SignedResult{}
+	s.chats = map[string]*inference.Job{}
+
+	go func() {
+		err := s.w.run(ctx)
+		if ctx.Err() == nil {
+			cancel(err)
+			s.c.ws.CloseNow()
+		}
+	}()
 
 	// Workers are not waited for when the session ends: an action that ignores its deadline must
 	// not hold up the reconnect. Its result is dropped (see runCommand).
@@ -426,7 +459,7 @@ func (s *session) run(parent context.Context) error {
 				return
 			}
 			n := sent.Add(1)
-			if err := s.c.send(ctx, proto.TypeHeartbeat, proto.Heartbeat{N: n}); err != nil {
+			if err := s.w.send(ctx, proto.TypeHeartbeat, proto.Heartbeat{N: n}); err != nil {
 				cancel(err)
 				return
 			}
@@ -462,6 +495,16 @@ func (s *session) run(parent context.Context) error {
 			if err := s.accept(ctx, sc, jobs); err != nil {
 				return err
 			}
+		case proto.TypeInferenceCancel:
+			var ic proto.InferenceCancel
+			if err := proto.DecodeBody(m, m.Type, &ic); err != nil {
+				return err
+			}
+			s.chatMu.Lock()
+			if j := s.chats[ic.Request]; j != nil {
+				j.Cancel(inference.ErrCancelled)
+			}
+			s.chatMu.Unlock()
 		case proto.TypeGoodbye:
 			var g proto.Goodbye
 			if err := proto.DecodeBody(m, m.Type, &g); err != nil {
@@ -499,7 +542,7 @@ func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<
 	if r, ok := s.seen[cmd.ID]; ok {
 		s.mu.Unlock()
 		if r != nil {
-			return s.c.send(ctx, proto.TypeResult, *r)
+			return s.w.send(ctx, proto.TypeResult, *r)
 		}
 		return nil // still running; the result will be sent once
 	}
@@ -507,6 +550,9 @@ func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<
 	// Only recipe.apply changes the machine, so only it may carry a seq; the engine checks it.
 	if cmd.Seq != 0 && (proto.ActionRef(cmd.Action, cmd.Version) != refRecipeApply || s.a.cfg.Recipes == nil) {
 		return s.reply(ctx, cmd.ID, nil, &proto.ResultError{Code: proto.ErrCodeRefused, Message: "commands that change the machine are not supported"})
+	}
+	if proto.ActionRef(cmd.Action, cmd.Version) == refInferenceChat && s.a.cfg.Inference != nil {
+		return s.acceptChat(ctx, cmd)
 	}
 	s.mu.Lock()
 	s.remember(cmd.ID, nil)
@@ -556,8 +602,14 @@ func (s *session) runCommand(ctx context.Context, cmd proto.Command) {
 	var rerr *proto.ResultError
 	if proto.ActionRef(cmd.Action, cmd.Version) == refRecipeApply && s.a.cfg.Recipes != nil {
 		// The engine bounds the apply itself: ApplyTimeout, plus what the recipe's file.fetch
-		// steps need for the sizes the owner signed.
-		data, rerr = s.applyRecipe(ctx, cmd)
+		// steps need for the sizes the owner signed. No chat runs while it does.
+		if s.a.cfg.Inference != nil {
+			end := s.a.cfg.Inference.BeginApply()
+			data, rerr = s.applyRecipe(ctx, cmd)
+			end()
+		} else {
+			data, rerr = s.applyRecipe(ctx, cmd)
+		}
 	} else {
 		actx, cancel := context.WithTimeout(ctx, s.a.cfg.ActionTimeout)
 		data, rerr = s.a.do(actx, cmd)
@@ -583,7 +635,7 @@ func (s *session) applyRecipe(ctx context.Context, cmd proto.Command) (json.RawM
 			Recipe: name, Version: version, Hash: hash, Status: st,
 		})
 		if err == nil {
-			err = s.c.send(ctx, proto.TypeRecipeStep, ss)
+			err = s.w.send(ctx, proto.TypeRecipeStep, ss)
 		}
 		if err != nil {
 			s.a.cfg.Logger.Warn("sending recipe step", "id", cmd.ID, "err", err)
@@ -609,16 +661,21 @@ func (s *session) reply(ctx context.Context, id string, data json.RawMessage, re
 		s.seen[id] = &sr
 	}
 	s.mu.Unlock()
-	return s.c.send(ctx, proto.TypeResult, sr)
+	return s.w.send(ctx, proto.TypeResult, sr)
 }
 
-// do runs one action. Both actions in protocol 1 take no arguments.
+// do runs one action. Both actions in protocol 1 take no arguments. An action it does not run is
+// unknown_action whatever its arguments.
 func (a *Agent) do(ctx context.Context, cmd proto.Command) (json.RawMessage, *proto.ResultError) {
+	ref := proto.ActionRef(cmd.Action, cmd.Version)
+	if ref != proto.ActionRef(proto.ActionPing, 1) && ref != proto.ActionRef(proto.ActionFacts, 1) {
+		return nil, &proto.ResultError{Code: proto.ErrCodeUnknownAction}
+	}
 	if !noArgs(cmd.Args) {
 		return nil, &proto.ResultError{Code: proto.ErrCodeBadArgs, Message: "takes no arguments"}
 	}
 	var v any
-	switch proto.ActionRef(cmd.Action, cmd.Version) {
+	switch ref {
 	case proto.ActionRef(proto.ActionPing, 1):
 		now := a.cfg.Now()
 		v = proto.PingResult{
@@ -650,4 +707,111 @@ func noArgs(raw json.RawMessage) bool {
 	}
 	c, err := proto.CanonicalizeJSON(raw)
 	return err == nil && (string(c) == "null" || string(c) == "{}")
+}
+
+// acceptChat checks an inference.chat command and takes the one chat slot for it. Nothing that
+// needs I/O runs here, and at most one chat goroutine exists at a time, however many commands
+// come. No refusal is remembered, here or from the model check in runChat, so the same id may be
+// sent again once the reason is gone. A chat that is accepted is remembered.
+func (s *session) acceptChat(ctx context.Context, cmd proto.Command) error {
+	args, rerr := inference.Decode(cmd.Args)
+	if rerr != nil {
+		return s.reply(ctx, cmd.ID, nil, rerr)
+	}
+	job, rerr := s.a.cfg.Inference.Reserve(ctx, args)
+	if rerr != nil {
+		return s.reply(ctx, cmd.ID, nil, rerr)
+	}
+	s.mu.Lock()
+	s.remember(cmd.ID, nil)
+	s.mu.Unlock()
+	s.chatMu.Lock()
+	s.chats[cmd.ID] = job
+	s.chatMu.Unlock()
+	go s.runChat(ctx, cmd, job)
+	return nil
+}
+
+// runChat runs a reserved chat: it checks the model against the model server's list, answers
+// the command with an InferenceAccepted, streams the text as deltas and ends with a signed
+// inference.done. A refusal before the model is asked is the command's result instead.
+func (s *session) runChat(ctx context.Context, cmd proto.Command, job *inference.Job) {
+	release := func() {
+		s.chatMu.Lock()
+		delete(s.chats, cmd.ID)
+		s.chatMu.Unlock()
+		job.Release()
+	}
+	log := s.a.cfg.Logger
+	if rerr := job.CheckModel(); rerr != nil {
+		release()
+		s.mu.Lock()
+		s.forget(cmd.ID) // so the refusal below is not remembered either
+		s.mu.Unlock()
+		if ctx.Err() == nil {
+			if err := s.reply(ctx, cmd.ID, nil, rerr); err != nil {
+				log.Warn("sending result", "id", cmd.ID, "err", err)
+			}
+		}
+		return
+	}
+	acc, err := json.Marshal(proto.InferenceAccepted{
+		Request:    cmd.ID,
+		Model:      job.Model(),
+		AcceptedMS: job.Accepted().UnixMilli(),
+		TimeoutMS:  job.Timeout().Milliseconds(),
+	})
+	if err != nil {
+		release()
+		return
+	}
+	// The stream is opened first, so no delta can be queued before the writer knows it; the
+	// accepted result is written before Run starts, so it always arrives ahead of the deltas.
+	st := s.w.open(cmd.ID)
+	if err := s.reply(ctx, cmd.ID, acc, nil); err != nil {
+		s.w.finish(st, 0, true)
+		release()
+		return
+	}
+	bp := s.a.cfg.backpressure
+	out := job.Run(func(text string) error {
+		err := s.w.push(job.Context(), st, text, bp)
+		if errors.Is(err, errDeltaBackpressure) {
+			return inference.ErrBackpressure
+		}
+		return err
+	})
+	// What is still waiting is written within the chat's deadline, so the done is never later
+	// than timeout_ms after acceptance, plus a delta already being written.
+	wait := min(bp, max(time.Until(job.Deadline()), 0))
+	deltas, sent, sum, ferr := s.w.finish(st, wait, out.Error == proto.InferenceErrBackpressure)
+	if ferr != nil && out.Error == "" {
+		out.Stop, out.Error = "", proto.InferenceErrBackpressure
+		if time.Until(job.Deadline()) <= 0 {
+			out.Error = job.TimeUp()
+			if out.Error == "" {
+				out.Error = proto.InferenceErrDeadline
+			}
+		}
+	}
+	// The slot is free before the done is sent, so Fleet may send the next chat as soon as it
+	// reads it.
+	release()
+	if ctx.Err() != nil {
+		return
+	}
+	sd, err := proto.SignInferenceDone(s.a.cfg.Key, proto.InferenceDone{
+		Machine: s.a.cfg.Machine, Session: s.id, Request: cmd.ID,
+		Deltas: deltas, Bytes: sent, SHA256: sum,
+		Stop: out.Stop, Error: out.Error,
+		PromptTokens: out.PromptTokens, OutputTokens: out.OutputTokens,
+		LoadNS: out.LoadNS, PromptNS: out.PromptNS, GenerateNS: out.GenerateNS, TotalNS: out.TotalNS,
+		StartedMS: out.Started.UnixMilli(), ElapsedNS: out.Elapsed.Nanoseconds(),
+	})
+	if err == nil {
+		err = s.w.send(ctx, proto.TypeInferenceDone, sd)
+	}
+	if err != nil {
+		log.Warn("sending inference done", "id", cmd.ID, "err", err)
+	}
 }

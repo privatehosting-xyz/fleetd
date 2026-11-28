@@ -24,7 +24,14 @@ server and answers a fixed set of versioned actions. It never listens on a port.
 - **Commands.** Every command is signed by the server identity, bound to this machine, this
   session and an expiry, and names an action and its version. Unknown fields, unknown actions and
   oversized messages are refused. There are two read-only actions, `daemon.ping@1` and
-  `facts.report@1`, and one that changes the machine, `recipe.apply@1`.
+  `facts.report@1`, one that changes the machine, `recipe.apply@1`, and `inference.chat@1`, which
+  streams a chat from the model server on the machine's loopback.
+- **Inference.** `inference.chat@1` sends one chat at a time to `127.0.0.1:11434/api/chat` (a
+  constant; no redirects, no proxy) with a body built from a fixed set of fields, and streams the
+  answer back as `inference.delta` messages ending in a machine-signed `inference.done` that
+  carries the length and SHA-256 of the text. The daemon caps the rate, the hour's generation
+  time, the context, the time and the size of each answer, and runs no chat while a recipe
+  applies. See [docs/inference.md](docs/inference.md).
 - **Recipes.** A recipe is an owner-signed list of steps from a fixed set of actions (write a file
   under `/etc/fleet/<recipe>/` or `/opt/fleet/<recipe>/`, make a `fleet-<recipe>` account, write,
   enable and restart a hardened `fleet-<recipe>` unit). The owner's SSH key is built into the
