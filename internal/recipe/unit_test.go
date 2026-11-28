@@ -356,8 +356,10 @@ func (r *rig) removed(how string) {
 	if _, err := os.Lstat(filepath.Join(r.root, webUnitFile)); !os.IsNotExist(err) {
 		r.t.Fatalf("%s: unit file left: %v", how, err)
 	}
-	if _, ok := r.sys.links["fleet-web.service"]; ok || r.sys.enabled["fleet-web.service"] || r.sys.active["fleet-web.service"] {
-		r.t.Fatalf("%s: unit still linked %v, enabled %v or running %v", how, r.sys.links, r.sys.enabled, r.sys.active)
+	if _, ok := r.sys.links["fleet-web.service"]; ok || r.sys.enabled["fleet-web.service"] || r.sys.active["fleet-web.service"] ||
+		r.sys.restarting["fleet-web.service"] {
+		r.t.Fatalf("%s: unit still linked %v, enabled %v, running %v or restarting %v", how, r.sys.links, r.sys.enabled,
+			r.sys.active, r.sys.restarting)
 	}
 	if _, ok := r.stateFiles()["/"+webUnitFile]; ok {
 		r.t.Fatalf("%s: unit file still in the state", how)
@@ -378,7 +380,8 @@ func TestUnitRemove(t *testing.T) {
 		t.Fatalf("%v %s", rerr, statuses(res))
 	}
 	r.removed("remove")
-	want := "stop fleet-web.service,disable fleet-web.service,reload"
+	// Stopped again after the reload, before the state entry goes.
+	want := "stop fleet-web.service,disable fleet-web.service,reload,stop fleet-web.service"
 	if got := strings.Join(r.events, ","); got != want {
 		t.Fatalf("events %s, want %s", got, want)
 	}
@@ -390,16 +393,78 @@ func TestUnitRemove(t *testing.T) {
 	}
 }
 
-// A unit that is linked but not running is disabled and unlinked without a stop.
+// A unit that is linked but not running is still stopped (stop of a stopped unit does nothing),
+// then disabled and unlinked.
 func TestUnitRemoveStopped(t *testing.T) {
 	r := installed(t)
 	r.sys.active["fleet-web.service"] = false
 	r.events = nil
 	res, _ := r.apply(r.engine(nil), r.args(encode(t, removeRecipe(2)), nil))
-	if statuses(res) != "changed" || strings.Join(r.events, ",") != "disable fleet-web.service,reload" {
+	if statuses(res) != "changed" ||
+		strings.Join(r.events, ",") != "stop fleet-web.service,disable fleet-web.service,reload,stop fleet-web.service" {
 		t.Fatalf("%s %v", statuses(res), r.events)
 	}
 	r.removed("stopped")
+}
+
+// A crash-looping unit, waiting to be restarted, is not active, and is stopped all the same:
+// otherwise systemd would start it again and it would run on with no file.
+func TestUnitRemoveCrashLooping(t *testing.T) {
+	r := installed(t)
+	r.sys.active["fleet-web.service"] = false
+	r.sys.restarting["fleet-web.service"] = true
+	res, rerr := r.apply(r.engine(nil), r.args(encode(t, removeRecipe(2)), nil))
+	if rerr != nil || statuses(res) != "changed" {
+		t.Fatalf("%v %s", rerr, statuses(res))
+	}
+	r.removed("crash looping")
+}
+
+// Started again between the first stop and the file's removal (here, just before the unlink):
+// the stop after the reload catches it before the state entry goes.
+func TestUnitRemoveStartedAgain(t *testing.T) {
+	r := installed(t)
+	hook := func(p string) {
+		if p == "unlink" {
+			r.sys.restarting["fleet-web.service"] = true
+		}
+	}
+	res, rerr := r.apply(r.engine(hook), r.args(encode(t, removeRecipe(2)), nil))
+	if rerr != nil || statuses(res) != "changed" {
+		t.Fatalf("%v %s", rerr, statuses(res))
+	}
+	r.removed("started again")
+}
+
+// A crash after the file went and before the last stop, with the unit started again in between:
+// the link and the file are gone, but the state still names the file, so the next apply stops it.
+func TestUnitRemoveCrashAfterDelete(t *testing.T) {
+	r := installed(t)
+	hook := func(p string) {
+		if p == "reload" {
+			r.sys.restarting["fleet-web.service"] = true
+			panic(crash{p})
+		}
+	}
+	func() {
+		defer func() {
+			if _, ok := recover().(crash); !ok {
+				t.Fatal("no crash")
+			}
+		}()
+		r.apply(r.engine(hook), r.args(encode(t, removeRecipe(2)), nil))
+	}()
+	if _, ok := r.sys.links["fleet-web.service"]; ok {
+		t.Fatal("link not removed before the crash")
+	}
+	if _, err := os.Lstat(filepath.Join(r.root, webUnitFile)); !os.IsNotExist(err) {
+		t.Fatalf("file not removed before the crash: %v", err)
+	}
+	res, rerr := r.apply(r.engine(nil), r.args(encode(t, removeRecipe(2)), nil))
+	if rerr != nil || statuses(res) != "changed" {
+		t.Fatalf("%v %s", rerr, statuses(res))
+	}
+	r.removed("crash after delete")
 }
 
 // A unit no recipe ever put: nothing to do, and nothing is asked of systemd but the reload.
@@ -422,7 +487,7 @@ func TestUnitRemoveFileOnly(t *testing.T) {
 	os.WriteFile(tmp, []byte("x"), 0o600)
 	r.events = nil
 	res, _ := r.apply(r.engine(nil), r.args(encode(t, removeRecipe(2)), nil))
-	if statuses(res) != "changed" || strings.Join(r.events, ",") != "reload" {
+	if statuses(res) != "changed" || strings.Join(r.events, ",") != "stop fleet-web.service,reload,stop fleet-web.service" {
 		t.Fatalf("%s %v", statuses(res), r.events)
 	}
 	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
@@ -457,7 +522,18 @@ func TestUnitRemoveFails(t *testing.T) {
 		"foreign link": {func(r *rig) {
 			r.sys.links["fleet-web.service"] = "/etc/fleet/other/units/fleet-web.service"
 		}, "unit_exists"},
-		"will not stop":   {func(r *rig) { r.sys.stopIgnored = true }, "system"},
+		"will not stop": {func(r *rig) { r.sys.stopIgnored = true }, "system"},
+		"keeps restarting": {func(r *rig) {
+			r.sys.stopIgnored = true
+			r.sys.active["fleet-web.service"] = false
+			r.sys.restarting["fleet-web.service"] = true
+		}, "system"},
+		"state unreadable": {func(r *rig) { r.sys.failOn = "UnitStopped" }, "system"},
+		// disable would read an [Install] section fleetd did not write.
+		"file changed": {func(r *rig) {
+			os.WriteFile(filepath.Join(r.root, webUnitFile), []byte("[Install]\nAlso=ssh.service\n"), 0o644)
+		}, "unit_changed"},
+		"no fingerprint":  {func(r *rig) { r.dropFingerprint() }, "unit_changed"},
 		"link kept":       {func(r *rig) { r.sys.disableKeepsLink = true }, "system"},
 		"stop fails":      {func(r *rig) { r.sys.failOn = "StopUnit" }, "system"},
 		"disable fails":   {func(r *rig) { r.sys.failOn = "DisableUnit" }, "system"},
@@ -488,7 +564,25 @@ func TestUnitRemoveFails(t *testing.T) {
 			if name == "foreign link" && (len(r.events) != 0 || !r.sys.active["fleet-web.service"]) {
 				t.Fatalf("other unit touched: %v", r.events)
 			}
+			for _, e := range r.events {
+				if strings.HasPrefix(e, "disable") && (name == "file changed" || name == "no fingerprint") {
+					t.Fatalf("disabled a unit file fleetd did not write: %v", r.events)
+				}
+			}
 		})
+	}
+}
+
+// dropFingerprint takes the unit file out of the state, as a state from before it was kept.
+func (r *rig) dropFingerprint() {
+	e := r.engine(nil)
+	st, err := e.load()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	delete(st.Recipes["web"].Files, "/"+webUnitFile)
+	if err := e.save(st); err != nil {
+		r.t.Fatal(err)
 	}
 }
 
@@ -577,4 +671,96 @@ func TestSweepSkipsDataDir(t *testing.T) {
 			t.Errorf("inDataDir(%s) = %v", p, !want)
 		}
 	}
+}
+
+// TestDataDirInUse: a data directory an older daemon left, not the account's, is given to the
+// account only when it is empty. The test runs unprivileged, so the account is another uid and
+// the final chown fails with "io": a check passed shows as "io", a refusal as "data_in_use".
+func TestDataDirInUse(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	other := os.Getuid() + 1
+	gid := otherGroup(t)
+	for name, c := range map[string]struct {
+		set  func(t *testing.T, data string)
+		word string
+	}{
+		"root's tree":  {func(t *testing.T, data string) { os.WriteFile(filepath.Join(data, "f"), []byte("x"), 0o644) }, "data_in_use"},
+		"root's empty": {func(t *testing.T, data string) {}, "io"},
+		"cannot list":  {func(t *testing.T, data string) { os.Chmod(data, 0o000) }, "data_in_use"},
+		"on the way to it": { // a crash in an earlier fix left it root's, with the account's group
+			func(t *testing.T, data string) {
+				os.WriteFile(filepath.Join(data, "f"), []byte("x"), 0o644)
+				os.Chown(data, -1, gid)
+			}, "io"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			data := filepath.Join(root, "opt/fleet/web/data")
+			os.MkdirAll(data, 0o755)
+			for _, d := range []string{"opt", "opt/fleet", "opt/fleet/web", "opt/fleet/web/data"} {
+				os.Chmod(filepath.Join(root, d), 0o755)
+			}
+			c.set(t, data)
+			defer os.Chmod(data, 0o755)
+			tree := &fileTree{Root: root, DirUID: os.Getuid(), DirGID: os.Getgid()}
+			_, err := tree.ensureDataDir("/opt/fleet/web/data", 1, other, gid)
+			if word(err) != c.word {
+				t.Fatalf("%v, want %s", err, c.word)
+			}
+			if c.word == "data_in_use" {
+				if _, g := statGroup(t, data); g != os.Getgid() {
+					t.Fatalf("refused directory changed: group %d", g)
+				}
+			}
+		})
+	}
+	// A crash just after the first chown leaves the directory root's with the account's group, and
+	// the next run goes on with it rather than refusing it.
+	root := t.TempDir()
+	data := filepath.Join(root, "opt/fleet/web/data")
+	os.MkdirAll(data, 0o755)
+	for _, d := range []string{"opt", "opt/fleet", "opt/fleet/web", "opt/fleet/web/data"} {
+		os.Chmod(filepath.Join(root, d), 0o755)
+	}
+	tree := &fileTree{Root: root, DirUID: os.Getuid(), DirGID: os.Getgid()}
+	if _, err := tree.ensureDataDir("/opt/fleet/web/data", 1, other, gid); word(err) != "io" {
+		t.Fatalf("first run: %v", err) // the account is another uid: the last chown fails
+	}
+	os.Chmod(data, 0o755)
+	os.WriteFile(filepath.Join(data, "f"), []byte("x"), 0o644)
+	tree.hook = func(p string) {
+		if p == "datadir-mode" {
+			panic(crash{p})
+		}
+	}
+	func() {
+		defer func() { recover() }()
+		tree.ensureDataDir("/opt/fleet/web/data", 1, other, gid)
+	}()
+	if _, g := statGroup(t, data); g != gid {
+		t.Fatalf("after the crash: group %d, want the account's %d", g, gid)
+	}
+	tree.hook = nil
+	if _, err := tree.ensureDataDir("/opt/fleet/web/data", 1, other, gid); word(err) != "io" {
+		t.Fatalf("after the crash: %v, want it taken up again", err)
+	}
+
+	// The account's own directory with things in it is the service's: kept, owner and mode put back.
+	r, rec := dataRig(t, gid)
+	data = filepath.Join(r.root, "opt/fleet/web/data")
+	if _, rerr := r.apply(r.engine(nil), r.args(encode(t, rec), goodValues)); rerr != nil {
+		t.Fatal(rerr)
+	}
+	os.WriteFile(filepath.Join(data, "db"), []byte("x"), 0o600)
+	os.Chmod(data, 0o750)
+	if res, rerr := r.apply(r.engine(nil), r.args(encode(t, rec), goodValues)); rerr != nil || res.Steps[4].Status != proto.StepChanged {
+		t.Fatalf("%v %s", rerr, statuses(res))
+	}
+}
+
+func statGroup(t *testing.T, p string) (os.FileMode, int) {
+	m, _, g := statOwner(t, p)
+	return m, g
 }

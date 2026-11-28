@@ -206,8 +206,8 @@ Each action looks at the machine first and changes only what differs, so running
 nothing. A step reports only its status (`changed`, `unchanged` or `failed`) and, for the actions
 that write a file, the SHA-256 of the file now in place. A failure is a fixed word: `symlink`,
 `not_directory`, `not_regular`, `unsafe_directory`, `missing_parent`, `io`, `no_account`,
-`account_mismatch`, `unit_exists`, `unit_changed`, `download`, `size_mismatch`, `hash_mismatch`, `no_space`,
-`bad_archive`, `archive_too_large`, `timeout` or `system`.
+`account_mismatch`, `unit_exists`, `unit_changed`, `data_in_use`, `download`, `size_mismatch`,
+`hash_mismatch`, `no_space`, `bad_archive`, `archive_too_large`, `timeout` or `system`.
 
 ### file.put
 
@@ -341,11 +341,17 @@ and systemd is not asked.
   symbolic link or anything else that is not a directory at that path fails the step (`symlink`,
   `not_directory`) and is left alone, and the unit file is not written. An existing directory
   whose owner, group or mode differs gets them back (the step is then `changed`); what is in it
-  is never looked at or changed. Every unit of a recipe with `data_dir` runs as the same account.
+  is never changed. An existing directory that is not owned by `user` is taken over only when it
+  is empty, as one an older daemon left (with root's files or an unpacked tree in it) may not be:
+  otherwise the step fails with `data_in_use` and the directory is left as it is. Every unit of a
+  recipe with `data_dir` runs as the same account.
 - `network`: omitted, empty, or `loopback`. With `loopback` the unit gets `IPAddressDeny=any` and
-  `IPAddressAllow=localhost`, so the kernel drops its packets to and from anything but the
-  machine itself. systemd enforces these with cgroup BPF and skips them without an error where
-  that is missing (some containers), so a service under `loopback` must also bind to
+  `IPAddressAllow=localhost`, so the kernel drops the service's IP packets to and from any
+  address but `127.0.0.0/8` and `::1`. That is all it covers: a service on the machine that
+  forwards (a local resolver, a proxy) still carries data out for it; `AF_UNIX` sockets are not
+  limited; and the machine's own LAN addresses are not `localhost`, so the service cannot reach
+  or be reached on them. systemd enforces these with cgroup BPF and skips them without an error
+  where that is missing (some containers), so a service under `loopback` must also bind to
   `127.0.0.1` itself. `PrivateNetwork` is not used: the service stays reachable on `127.0.0.1`.
 - `credentials`: reserved and must be empty.
 - Every field is printable ASCII and does not end in a backslash, so no field can add a line or
@@ -380,14 +386,27 @@ holds; otherwise it is `unchanged`:
 ### unit.remove
 
 Takes out a unit an earlier version of the recipe put, named in `name` (a unit named for the
-recipe, see above). If `/etc/systemd/system/<unit>` is the recipe's link, the step stops the unit
-if it is active (`systemctl stop`), then runs `systemctl disable`, which removes the enablement
-links and the link `unit.put` made; it fails with `system` if the unit is still active or still
-linked after. It then deletes `/etc/fleet/<recipe>/units/<unit>` and any temporary file a crash
-left beside it, drops the file's fingerprint from the recipe state and runs
-`systemctl daemon-reload`. Anything else of that name in `/etc/systemd/system` fails the step with
-`unit_exists` before anything is stopped. A unit that is not linked and has no file is
-`unchanged`; a directory at the file's path fails with `not_regular`.
+recipe, see above). The unit is the recipe's when `/etc/systemd/system/<unit>` is the recipe's
+link, or when the recipe state still has the fingerprint of its file. Anything else of that name
+in `/etc/systemd/system` fails the step with `unit_exists` before anything is stopped.
+
+For the recipe's unit, the step:
+
+1. runs `systemctl stop`, whatever `systemctl is-active` says: a unit waiting to be restarted
+   after a crash is not active, but systemd would start it again. It fails with `system` unless
+   the unit is then `inactive` or `failed`.
+2. if the link is there, checks the unit file against the fingerprint in the state, since
+   `systemctl disable` reads its `[Install]` section. A file that differs, or one the state has
+   no fingerprint for, fails the step with `unit_changed` before `disable`. Then it runs
+   `systemctl disable`, which removes the enablement links and the link `unit.put` made, and
+   fails with `system` if the unit is still linked after.
+3. deletes `/etc/fleet/<recipe>/units/<unit>` and any temporary file a crash left beside it, and
+   runs `systemctl daemon-reload`.
+4. stops the unit again and checks it is stopped, in case something started it before its file
+   went, and only then drops the file's fingerprint from the recipe state.
+
+A unit that is neither linked nor in the state and has no file is `unchanged`; a directory at the
+file's path fails with `not_regular`.
 
 The data directory and the unit's account stay: `unit.remove` deletes neither.
 
@@ -423,8 +442,9 @@ apply with `state_error`; it is never reset on its own.
 The record is stored before the first step and after each step. Each action is idempotent and
 every write is atomic, so if the daemon is killed at any instant, applying the same recipe again
 converges on the same machine, and the restart rule above makes sure a pending restart is not
-lost. `unit.remove` looks at each part afresh (the link, whether the unit runs, the file), so a
-removal stopped at any point is finished by the next apply.
+lost. `unit.remove` looks at each part afresh (the link, whether the unit runs, the file) and
+keeps the file's fingerprint until the unit is seen stopped at the end, so a removal stopped at
+any point is finished by the next apply.
 
 `file.fetch` leaves `.<name>.fleet-fetch` files and `.<dir>.fleet-unpack` directories only while
 it runs. One a killed daemon leaves behind is removed at the next start of the daemon and at the

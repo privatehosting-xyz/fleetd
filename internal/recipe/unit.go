@@ -30,9 +30,10 @@ func renderUnit(recipe string, u *UnitSpec) []byte {
 	if u.DataDir {
 		b.WriteString("ReadWritePaths=" + dataDir(recipe) + "\n")
 	}
-	// The kernel drops the unit's packets to and from anything but the machine itself. systemd
-	// skips these lines where cgroup BPF is missing, so the service must bind to 127.0.0.1 too.
-	// PrivateNetwork is not used: the daemon reaches the service on 127.0.0.1.
+	// The kernel drops the unit's IP packets to and from any address but 127.0.0.0/8 and ::1;
+	// AF_UNIX sockets are not limited. systemd skips these lines where cgroup BPF is missing, so
+	// the service must bind to 127.0.0.1 too. PrivateNetwork is not used, so that other programs
+	// on the machine can still reach the service on 127.0.0.1.
 	if u.Network == NetworkLoopback {
 		b.WriteString("IPAddressDeny=any\nIPAddressAllow=localhost\n")
 	}

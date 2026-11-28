@@ -53,15 +53,19 @@ type fakeSystem struct {
 	// stopIgnored and disableKeepsLink make StopUnit and DisableUnit report success without doing
 	// it, as a unit that will not stop or a link systemd left would.
 	stopIgnored, disableKeepsLink bool
+	// restarting holds the units waiting to be restarted after a crash, as Restart= does: not
+	// active, not stopped either. StopUnit ends the wait.
+	restarting map[string]bool
 }
 
 func newFakeSystem(events *[]string) *fakeSystem {
 	return &fakeSystem{
-		accounts: map[string]Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid(), Home: "/root", Shell: "/bin/sh"}},
-		enabled:  map[string]bool{},
-		active:   map[string]bool{},
-		links:    map[string]string{},
-		events:   events,
+		accounts:   map[string]Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid(), Home: "/root", Shell: "/bin/sh"}},
+		enabled:    map[string]bool{},
+		active:     map[string]bool{},
+		restarting: map[string]bool{},
+		links:      map[string]string{},
+		events:     events,
 	}
 }
 
@@ -194,10 +198,20 @@ func (f *fakeSystem) StopUnit(_ context.Context, u string) error {
 	f.mu.Lock()
 	if !f.stopIgnored {
 		f.active[u] = false
+		delete(f.restarting, u)
 	}
 	f.mu.Unlock()
 	f.event("stop " + u)
 	return nil
+}
+
+func (f *fakeSystem) UnitStopped(_ context.Context, u string) (bool, error) {
+	if err := f.fail("UnitStopped"); err != nil {
+		return false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.active[u] && !f.restarting[u], nil
 }
 
 func (f *fakeSystem) DisableUnit(_ context.Context, u string) error {
@@ -1697,7 +1711,7 @@ func TestHostSystem(t *testing.T) {
 	// The helper is played by the runner: on its command line it takes the snapshot of root.
 	var calls []string
 	helperFails, useraddFails := false, false
-	stopExit := 0
+	stopExit, isActive := 0, ""
 	const binary = "/usr/lib/fleetd/fleetd"
 	snapArgv := strings.Join(snapshot.Argv("/usr/bin/systemd-run", binary), " ")
 	s, err := newHostSystem(root, binary, func(_ context.Context, argv []string) ([]byte, int, error) {
@@ -1719,6 +1733,8 @@ func TestHostSystem(t *testing.T) {
 			return []byte("disabled\n"), 1, nil
 		case argv[1] == "stop" && strings.HasPrefix(argv[len(argv)-1], "fleet-"):
 			return nil, stopExit, nil
+		case argv[1] == "is-active" && argv[2] == "--":
+			return []byte(isActive + "\n"), 3, nil
 		}
 		return nil, 0, nil
 	})
@@ -1807,6 +1823,19 @@ func TestHostSystem(t *testing.T) {
 		t.Fatal("failed stop: no error")
 	}
 	stopExit = 0
+
+	// A unit is stopped when is-active prints inactive or failed (unknown on older systemd),
+	// whatever the exit status; a unit waiting to restart prints activating and is not.
+	for state, want := range map[string]bool{"inactive": true, "failed": true, "unknown": true,
+		"active": false, "activating": false, "deactivating": false, "reloading": false, "": false} {
+		isActive, calls = state, nil
+		if got, err := s.UnitStopped(ctx, "fleet-db.service"); err != nil || got != want {
+			t.Errorf("is-active %q: stopped %v %v", state, got, err)
+		}
+		if got := strings.Join(calls, " "); got != "/usr/bin/systemctl is-active -- fleet-db.service" {
+			t.Fatalf("calls: %s", got)
+		}
+	}
 
 	// A unit is linked only as systemd links it: a symbolic link to the recipe's file. The links
 	// are seen as of the last snapshot.

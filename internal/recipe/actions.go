@@ -95,7 +95,7 @@ func (r *runState) step(ctx context.Context, i int, s Step, content []byte) prot
 func word(err error) string {
 	for _, w := range []error{errSymlink, errNotDirectory, errNotRegular, errUnsafeDir, errMissingParent, errIO,
 		errNoAccount, errAccountMismatch, errTimeout, errUnitExists, errUnitChanged, errDownload, errSize, errHash,
-		errNoSpace, errArchive, errArchiveBig} {
+		errNoSpace, errArchive, errArchiveBig, errDataInUse} {
 		if errors.Is(err, w) {
 			return w.Error()
 		}
@@ -212,33 +212,35 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 // removeUnit stops, disables and unlinks the recipe's unit, deletes its file and has systemd
 // reload. Each part checks the machine first and does nothing when it is done already, so a run
 // after a crash at any point finishes the job. The data directory and the account stay.
+//
+// The unit is this recipe's when it is linked to the recipe's file, or when the state still has
+// that file's fingerprint: a crash after the link went may leave the unit running. A unit of that
+// name linked to anything else is someone else's, and the step fails before anything is touched.
+// The state entry goes last, once the unit is seen stopped after the reload, so until then every
+// apply stops it again.
 func (r *runState) removeUnit(ctx context.Context, name string) (bool, string, error) {
 	sys := r.e.cfg.System
 	p, _ := unitPath(r.recipe.Name, name)
-	// A unit of that name that is not this recipe's link is someone else's: the step fails before
-	// anything is stopped. A unit that is not linked is not one systemd can run from this
-	// recipe's file, so only the file is left to delete.
 	linked, err := sys.UnitLinked(name, p)
 	if err != nil {
 		return false, "", err
 	}
+	fp, known := r.files[p]
+	ours := linked || known
 	changed := false
-	if linked {
-		active, err := sys.UnitActive(ctx, name)
-		if err != nil {
+	if ours {
+		// Stopped whatever is-active says: a unit waiting to restart after a crash is not active,
+		// and systemd would start it again. stop also drops that restart.
+		if changed, err = r.stopUnit(ctx, name); err != nil {
 			return false, "", err
 		}
-		if active {
-			r.e.at("stop")
-			if err := sys.StopUnit(ctx, name); err != nil {
-				return false, "", err
-			}
-			if active, err = sys.UnitActive(ctx, name); err != nil {
-				return false, "", err
-			}
-			if active {
-				return false, "", errSystem
-			}
+	}
+	if linked {
+		// disable reads the file's [Install] section, so the file must be the one this recipe
+		// wrote: its fingerprint is the one the state has.
+		r.e.at("pin")
+		if err := r.tree.matches(p, fp); err != nil {
+			return false, "", err
 		}
 		r.e.at("disable")
 		// disable removes the enablement links and the link LinkUnit made.
@@ -261,16 +263,46 @@ func (r *runState) removeUnit(ctx context.Context, name string) (bool, string, e
 		return false, "", err
 	}
 	changed = changed || removed
-	if _, ok := r.files[p]; ok {
-		delete(r.files, p)
-		r.dirty = true
-	}
-	delete(r.units, name)
 	r.e.at("reload")
 	if err := sys.DaemonReload(ctx); err != nil {
 		return false, "", err
 	}
+	if ours {
+		// Once more after the reload: anything that started it after the first stop, before its
+		// file went, left it running with no file. Now nothing can start it again.
+		again, err := r.stopUnit(ctx, name)
+		if err != nil {
+			return false, "", err
+		}
+		changed = changed || again
+	}
+	if known {
+		delete(r.files, p)
+		r.dirty = true
+	}
+	delete(r.units, name)
 	return changed, "", nil
+}
+
+// stopUnit stops the unit and checks that it is stopped, and reports whether it was not before.
+func (r *runState) stopUnit(ctx context.Context, name string) (bool, error) {
+	sys := r.e.cfg.System
+	was, err := sys.UnitStopped(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	r.e.at("stop")
+	if err := sys.StopUnit(ctx, name); err != nil {
+		return false, err
+	}
+	stopped, err := sys.UnitStopped(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	if !stopped {
+		return false, errSystem
+	}
+	return !was, nil
 }
 
 // put writes one file, keeping its fingerprint for the next run.

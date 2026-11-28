@@ -24,6 +24,10 @@ var (
 	errUnsafeDir     = errors.New("unsafe_directory")
 	errMissingParent = errors.New("missing_parent")
 	errIO            = errors.New("io")
+	// errDataInUse: the data directory is there already, holds something and is not the
+	// account's, as one an older daemon or another recipe step filled may be. It is not given to
+	// the account, which would hand it files it never had.
+	errDataInUse = errors.New("data_in_use")
 )
 
 // fileTree writes files under Root (the real "/" in the daemon, a temporary directory in tests),
@@ -415,13 +419,22 @@ func (t *fileTree) ensureDataDir(p string, fixed, uid, gid int) (bool, error) {
 	if int(st.Uid) == uid && int(st.Gid) == gid && st.Mode&0o7777 == dataMode {
 		return changed, nil
 	}
+	// A directory that is not the account's is given to it only when it is empty. One that is
+	// root's with the account's group is the account's on the way (see below), not one to refuse.
+	if int(st.Uid) != uid && (int(st.Uid) != t.DirUID || int(st.Gid) != gid || gid == t.DirGID) {
+		if err := t.emptyDir(dir, name); err != nil {
+			return false, err
+		}
+	}
 	// Without CAP_FOWNER the daemon may chmod only its own directory: it takes the directory
-	// back, sets the mode and then gives it to the account. A crash on the way leaves it root's
-	// and 0700 at worst, which the next apply puts right.
+	// back (root's, with the account's group), sets the mode and then gives it to the account. A
+	// crash on the way leaves it root's with the account's group, with its old mode or 0700; the
+	// next apply sees that and finishes the job.
 	t.at("datadir")
-	if unix.Fchownat(dir, name, t.DirUID, t.DirGID, unix.AT_SYMLINK_NOFOLLOW) != nil {
+	if unix.Fchownat(dir, name, t.DirUID, gid, unix.AT_SYMLINK_NOFOLLOW) != nil {
 		return false, errIO
 	}
+	t.at("datadir-mode")
 	// fchmodat follows a link (Linux takes no AT_SYMLINK_NOFOLLOW there), so the name is checked
 	// to be a directory again first.
 	if unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
@@ -444,6 +457,79 @@ func (t *fileTree) ensureDataDir(p string, fixed, uid, gid int) (bool, error) {
 		return false, errIO
 	}
 	return true, nil
+}
+
+// emptyDir checks that the directory name in dir holds nothing, and is errDataInUse when it
+// holds something or cannot be read (the daemon cannot list a directory of another owner's that
+// does not let others read it).
+func (t *fileTree) emptyDir(dir int, name string) error {
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.EACCES):
+		return errDataInUse
+	case errors.Is(err, unix.ELOOP):
+		return errSymlink
+	case errors.Is(err, unix.ENOTDIR):
+		return errNotDirectory
+	case err != nil:
+		return errIO
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	switch names, err := f.Readdirnames(1); {
+	case len(names) > 0:
+		return errDataInUse
+	case errors.Is(err, io.EOF):
+		return nil
+	case err != nil:
+		return errIO
+	}
+	return nil
+}
+
+// matches reports whether the file p is the one whose fingerprint is fp, and is errUnitChanged
+// when it is not, or when fp is "". A missing p matches: nothing is there to read.
+func (t *fileTree) matches(p, fp string) error {
+	dir, name, _, err := t.walkParent(p, 0, false)
+	if errors.Is(err, errMissingParent) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return nil
+	case errors.Is(err, unix.ELOOP):
+		return errSymlink
+	case err != nil:
+		return errIO
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return errIO
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errNotRegular
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, st.Size)); err != nil {
+		return errIO
+	}
+	sum := [32]byte(h.Sum(nil))
+	// Stat again after the read: a write while it read would have set a new change time.
+	var after unix.Stat_t
+	if err := unix.Fstat(fd, &after); err != nil {
+		return errIO
+	}
+	if fp == "" || fingerprint(&st, sum) != fp || fingerprint(&after, sum) != fp {
+		return errUnitChanged
+	}
+	return nil
 }
 
 // dataDirKind refuses anything but a directory.
