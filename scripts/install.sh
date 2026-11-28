@@ -157,6 +157,12 @@ if command -v curl > /dev/null 2>&1; then
 		die "downloading $url failed"
 elif command -v wget > /dev/null 2>&1; then
 	[ "$proto" = '=https' ] || die "wget is used only for https downloads"
+	# BusyBox wget and GNU wget before 1.17 lack these options; never run wget without them.
+	help=$(wget --help 2>&1) || true
+	case $help in
+	*--https-only*--no-config* | *--no-config*--https-only*) ;;
+	*) die "this wget lacks --https-only or --no-config (BusyBox, or GNU wget before 1.17); install curl" ;;
+	esac
 	wget --no-config --quiet --https-only --max-redirect=5 --output-document="$bin" "$url" ||
 		die "downloading $url failed"
 else

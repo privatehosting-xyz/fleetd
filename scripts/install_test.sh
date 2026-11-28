@@ -60,6 +60,19 @@ EOF
 tools "$work/bin" grep tr rm chmod cat cut dirname curl sha256sum shasum
 tools "$work/bin-nosum" grep tr rm chmod cat cut dirname curl
 tools "$work/bin-nofetch" grep tr rm chmod cat cut dirname sha256sum shasum
+# Fake wgets with no curl beside them: one with GNU wget's options, one like BusyBox's. Each logs
+# a download it is asked for and fails it, so nothing is fetched.
+for w in gnuwget oldwget; do
+	tools "$work/bin-$w" grep tr rm chmod cat cut dirname sha256sum shasum
+	if [ "$w" = gnuwget ]; then opts='  --no-config  --https-only'; else opts='  -O FILE  -q'; fi
+	cat > "$work/bin-$w/wget" << EOF
+#!/bin/sh
+if [ "\$1" = --help ]; then printf 'Usage: wget [OPTION]... [URL]...\n%s\n' '$opts'; exit 0; fi
+printf '%s\n' "\$*" > '$work/wget.log'
+exit 4
+EOF
+	chmod 0755 "$work/bin-$w/wget"
+done
 
 # A fake releases page. Each binary is a script that logs its build, arguments, standard input and
 # directory, then exits 0, except build 2222... whose binaries exit 3. Build 1111... is an older
@@ -234,6 +247,20 @@ for u in http://example.com/releases http://127.0.0.1:8080/releases ftp://exampl
 	check "releases base '$u' refused" refused_early "is not https"
 	unset URL
 done
+
+# wget is used only when curl is missing, only for https, and only if it has --no-config and
+# --https-only.
+URL=https://example.invalid/releases
+rm -f "$work/wget.log"
+run Linux x86_64 0 "$work/bin-gnuwget" code "$old" "$(h "$old" linux-amd64)"
+check "wget is used with --no-config and --https-only when there is no curl" \
+	eval 'refused "downloading .* failed" && grep -q -- "--no-config --quiet --https-only --max-redirect=5" "$work/wget.log"'
+rm -f "$work/wget.log"
+run Linux x86_64 0 "$work/bin-oldwget" code "$old" "$(h "$old" linux-amd64)"
+check "a wget without those options is refused before it downloads" eval 'refused "this wget lacks" && [ ! -f "$work/wget.log" ]'
+unset URL
+run Linux x86_64 0 "$work/bin-gnuwget" code "$old" "$(h "$old" linux-amd64)"
+check "wget is not used for a file:// base" refused "wget is used only for https"
 
 # The README's install line checks install.sh with sha256sum if there is one, else shasum -a 256,
 # by comparing the computed hash with the one in the line (sha256sum -c is not used: some versions
