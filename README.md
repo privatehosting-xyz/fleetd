@@ -139,11 +139,16 @@ workflow runs the tests on Linux and macOS, builds the release files on both wit
 `scripts/release-publish.sh` creates the release as a draft, attaches every file, and publishes
 it, which creates the tag at that commit. A published release is never changed or replaced:
 this repository is meant to run with GitHub's immutable releases on, which lock a release's files
-and tag once it is published. Running the workflow again for a commit that already has a
-published release does nothing (it fails, and changes nothing, only if the files it built differ
-from the published ones). A draft left by a run that stopped part way is replaced. The release is
-marked as GitHub's latest release only if its commit is still the tip of `master` when it is
-published.
+and tag once it is published. The script refuses to publish when the setting is off (when the
+workflow token cannot read the setting, the newest release's `immutable` flag stands in), and
+after publishing it checks that the release is immutable, that its tag points at the commit, and
+that its files and their digests are exactly the ones built. Any GitHub error other than a
+definite "not found" stops it. Running the workflow again for a commit that already has a
+published release only runs those checks and changes nothing; it fails if they fail. A draft
+left by a run that stopped part way is replaced, and a `build-` tag already pointing at another
+commit stops the run. GitHub's latest release is always the release of the tip of `master`: a
+release is published as latest only if its commit is the tip, and at the end each run hands
+latest to the tip's release if that is published, so an older run never leaves itself as latest.
 
 Each release has:
 
