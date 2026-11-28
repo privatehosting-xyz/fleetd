@@ -3,6 +3,7 @@ package recipe
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -816,4 +817,119 @@ func TestDataDirInUse(t *testing.T) {
 func statGroup(t *testing.T, p string) (os.FileMode, int) {
 	m, _, g := statOwner(t, p)
 	return m, g
+}
+
+// manyUnits is version v of the web recipe putting n units named fleet-web-<tag><i>.service.
+func manyUnits(v, n int, tag string) *Recipe {
+	rec := webRecipe(v)
+	steps := rec.Steps[:4]
+	for i := 0; i < n; i++ {
+		u := *webRecipe(v).Steps[4].Unit
+		u.Name = fmt.Sprintf("fleet-web-%s%d.service", tag, i)
+		steps = append(steps, Step{ID: fmt.Sprintf("u%s%d", tag, i), Action: ActUnitPut, Unit: &u})
+	}
+	rec.Steps = steps
+	return rec
+}
+
+// boundedSaves fails the test when a save, at any point of an apply, holds more fingerprints for
+// one recipe than load accepts.
+func (r *rig) boundedSaves() func(string) {
+	return func(point string) {
+		if point != "saved" && point != "step" {
+			return
+		}
+		b, _ := r.dir.ReadRecipeState()
+		var st stateFile
+		if json.Unmarshal(b, &st) == nil {
+			for name, rs := range st.Recipes {
+				if len(rs.Files) > MaxSteps {
+					r.t.Errorf("%s at %s: %d fingerprints saved", name, point, len(rs.Files))
+				}
+			}
+		}
+	}
+}
+
+// Units left out by one version stay counted while they are linked: a version that would hold
+// more fingerprints than the state keeps is refused before it changes anything, and other recipes
+// still apply. Once those units are unlinked their fingerprints go and the version applies.
+func TestManyLeftOutUnits(t *testing.T) {
+	r := newRig(t)
+	if res, rerr := r.apply(r.engine(r.boundedSaves()), r.args(encode(t, manyUnits(1, 40, "a")), goodValues)); rerr != nil || !res.Done {
+		t.Fatalf("v1: %v", rerr)
+	}
+	before, events := r.tree(), len(r.events)
+	_, rerr := r.apply(r.engine(r.boundedSaves()), r.args(encode(t, manyUnits(2, 40, "b")), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeTooManyFiles)
+	if !maps.Equal(before, r.tree()) || len(r.events) != events {
+		t.Fatalf("refused apply changed the machine: %v", r.events[events:])
+	}
+	if got := len(r.stateFiles()); got != 43 {
+		t.Fatalf("state holds %d fingerprints, want v1's 43", got)
+	}
+	other := &Recipe{Format: 1, Name: "other", Class: "gpu", OS: runtime.GOOS, Version: 1, Values: []ValueDecl{},
+		Steps: []Step{file("/etc/fleet/other/x", "0644", "root", TemplateNone, "x\n")}}
+	other.Steps[0].ID = "x"
+	if res, rerr := r.apply(r.engine(nil), r.args(encode(t, other), nil)); rerr != nil || !res.Done {
+		t.Fatalf("other recipe after the refusal: %v", rerr)
+	}
+	// Taken out by hand: their fingerprints are no longer needed and go.
+	for i := 0; i < 40; i++ {
+		delete(r.sys.links, fmt.Sprintf("fleet-web-a%d.service", i))
+	}
+	if res, rerr := r.apply(r.engine(r.boundedSaves()), r.args(encode(t, manyUnits(3, 40, "c")), goodValues)); rerr != nil || !res.Done {
+		t.Fatalf("v3: %v", rerr)
+	}
+	files := r.stateFiles()
+	for p := range files {
+		if strings.Contains(p, "fleet-web-a") {
+			t.Fatalf("unlinked unit kept: %s", p)
+		}
+	}
+	if len(files) != 43 {
+		t.Fatalf("state holds %d fingerprints, want 43", len(files))
+	}
+	if res, rerr := r.apply(r.engine(nil), r.args(encode(t, other), nil)); rerr != nil || !res.Done {
+		t.Fatalf("other recipe after v3: %v", rerr)
+	}
+}
+
+// The saves during a run hold only the fingerprints this version needs, so moving 40 files to 40
+// new paths never saves more than load accepts, at any step.
+func TestFingerprintsBoundedMidRun(t *testing.T) {
+	r := newRig(t)
+	files := func(v int, tag string) *Recipe {
+		rec := webRecipe(v)
+		rec.Steps = rec.Steps[:1]
+		for i := 0; i < 40; i++ {
+			s := file(fmt.Sprintf("/etc/fleet/web/%s%d", tag, i), "0644", "root", TemplateNone, "x\n")
+			s.ID = fmt.Sprintf("%s%d", tag, i)
+			rec.Steps = append(rec.Steps, s)
+		}
+		return rec
+	}
+	for v, tag := range []string{"a", "b", "c"} {
+		if res, rerr := r.apply(r.engine(r.boundedSaves()), r.args(encode(t, files(v+1, tag)), goodValues)); rerr != nil || !res.Done {
+			t.Fatalf("v%d: %v", v+1, rerr)
+		}
+		if got := len(r.stateFiles()); got != 40 {
+			t.Fatalf("v%d: %d fingerprints saved", v+1, got)
+		}
+	}
+}
+
+// A unit left out and then unlinked by hand loses its fingerprint at the next apply.
+func TestLeftOutUnitUnlinked(t *testing.T) {
+	r := installed(t)
+	leftOut(t, r)
+	delete(r.sys.links, "fleet-web.service")
+	v3 := webRecipe(3)
+	v3.Steps = v3.Steps[:4]
+	if res, rerr := r.apply(r.engine(nil), r.args(encode(t, v3), goodValues)); rerr != nil || !res.Done {
+		t.Fatalf("v3: %v", rerr)
+	}
+	if _, ok := r.stateFiles()["/"+webUnitFile]; ok {
+		t.Fatal("fingerprint kept after the link went")
+	}
 }

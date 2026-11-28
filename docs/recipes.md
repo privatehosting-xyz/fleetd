@@ -195,6 +195,11 @@ and each refusal is the error code `refused` with the fixed word shown.
 11. The version is not below the highest version of this recipe tried before (`rollback`). The
     same version may be applied again.
 12. Every value matches its declaration and renders into its slots (`bad_values`).
+13. The fingerprints the apply could save for this recipe, those of the paths this version
+    writes and of the unit files an earlier version wrote that are still linked, number at most
+    64, the most the state file keeps per recipe (`too_many_files`). Nothing is changed and the
+    state is as before but for the seq. Unlinking left-out units, or a version that writes fewer
+    paths, lets a later apply through.
 
 Before the agent hands a command to the recipe engine it has already checked that Fleet signed it,
 for this machine and session, and that it has not expired (`expired`). An expired command does not
@@ -436,12 +441,14 @@ The daemon keeps `recipes.json` in its state directory, written atomically, mode
   attempt that finished (`-1` for none), and the fingerprints of the files and unpacked
   directories the recipe wrote.
 
-After an apply that finishes, the fingerprints of paths the recipe no longer writes are dropped,
-except those of unit files: a unit a later version leaves out stays linked, and `unit.remove`
-needs its fingerprint, which it drops itself. A daemon from before this kept no such
-fingerprint, so a unit it saw left out fails `unit.remove` with `unit_changed` on every apply;
-that unit is taken out by hand (`systemctl disable --now <unit>` and deleting its file) and the
-next `unit.remove` is then `unchanged`.
+An apply works from the fingerprints of the paths this version writes and of the recipe's unit
+files that are still linked; the others are dropped from the first save of the run. A unit a
+later version leaves out stays linked, and `unit.remove` needs its fingerprint, which it drops
+itself; once the unit is no longer linked (taken out by hand), the next apply drops it too. So no
+save, during or after a run, holds more than check 13 allowed. A daemon from before this kept no
+such fingerprint, so a unit it saw left out fails `unit.remove` with `unit_changed` on every
+apply; that unit is taken out by hand (`systemctl disable --now <unit>` and deleting its file)
+and the next `unit.remove` is then `unchanged`.
 
 The hash is the hex SHA-256 of the SHA-256 of the recipe bytes followed by the canonical JSON of
 the values. No value or file content is stored. A damaged or unknown state file refuses every
