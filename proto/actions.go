@@ -30,6 +30,9 @@ type Facts struct {
 	Disks     []Disk    `json:"disks"`
 	GPUs      []GPU     `json:"gpus"`
 	Services  []Service `json:"services"`
+	// ModelServer says whether a local Ollama model server answered on this machine's loopback
+	// and which models it holds. Absent from an older daemon.
+	ModelServer *ModelServer `json:"model_server,omitempty"`
 	// Privileged is true when the daemon runs as root, which applying recipes needs: the systemd
 	// service on Linux. The macOS daemon runs as its own user.
 	Privileged bool `json:"privileged,omitempty"`
@@ -126,4 +129,44 @@ type Service struct {
 	Active string `json:"active"` // "active", "inactive", "failed", "running", "not_found", ...
 	Sub    string `json:"sub,omitempty"`
 	Since  int64  `json:"since,omitempty"` // Unix seconds, when known
+}
+
+// Limits of ModelServer. The daemon drops what exceeds them and sets Truncated, so the facts stay
+// inside MaxMessageBytes.
+const (
+	MaxModels         = 64
+	MaxModelNameBytes = 128
+	MaxModelTextBytes = 64 // digest, parameter size, quantization level, family
+	MaxModelVersion   = 64
+)
+
+// Reasons a model server is not reported as up. Fixed words, never error text.
+const (
+	ModelServerDown     = "unreachable"
+	ModelServerTimeout  = "timeout"
+	ModelServerStatus   = "bad_status"
+	ModelServerOversize = "oversize"
+	ModelServerBad      = "bad_answer"
+)
+
+// ModelServer is the state of the local Ollama server, read with two GETs to 127.0.0.1:11434.
+type ModelServer struct {
+	Kind      string  `json:"kind"` // "ollama"
+	Up        bool    `json:"up"`
+	Reason    string  `json:"reason,omitempty"` // one of the ModelServer* words, when not up
+	Version   string  `json:"version,omitempty"`
+	Models    []Model `json:"models,omitempty"`
+	Truncated bool    `json:"truncated,omitempty"` // models were dropped for the limits
+	// CheckedMS is when the check finished, Unix milliseconds.
+	CheckedMS int64 `json:"checked_ms"`
+}
+
+// Model is one model the server holds.
+type Model struct {
+	Name          string `json:"name"`
+	Digest        string `json:"digest,omitempty"`
+	Size          int64  `json:"size"` // bytes
+	ParameterSize string `json:"parameter_size,omitempty"`
+	Quantization  string `json:"quantization,omitempty"`
+	Family        string `json:"family,omitempty"`
 }

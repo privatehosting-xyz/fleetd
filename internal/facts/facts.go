@@ -55,10 +55,28 @@ type Collector struct {
 	// Disks measures the mounts, in their order; nil means MeasureDisk each here. The root
 	// daemon's sandbox hides most mounts from it, so it measures them in a helper instead.
 	Disks func(ctx context.Context, mounts []string) []proto.Disk
+	// modelBase is the base URL of the model server check. Only New sets it, to the fixed
+	// loopback address; tests in this package point it at an httptest server. Empty skips it.
+	modelBase string
 }
 
 // MeasureDisk sizes the file system mounted at mount, as seen from this process.
 func MeasureDisk(mount string) proto.Disk { return (&Collector{}).disk(mount) }
+
+// MaxFactsBytes is the most the encoded facts may take: the room an enrollment leaves for them,
+// which is less than a result has (see internal/agent).
+const MaxFactsBytes = proto.MaxEnrollBytes - 2048
+
+// LateMargin is the room Collect leaves under MaxFactsBytes for what the caller adds after it:
+// `privileged`, `sandbox` (at most about 40 bytes together), the machine class (a short word from
+// a fixed list, under 100 bytes with its key) and one `sandbox_` error word (under 40 bytes),
+// all well under 512 bytes. 2 KiB covers them several times over.
+const LateMargin = 2048
+
+// CollectLimit is the size, encoded, over which Collect drops the model server part. It is lower
+// than MaxFactsBytes by LateMargin, so facts Collect passes still fit once the caller has added
+// its fields.
+const CollectLimit = MaxFactsBytes - LateMargin
 
 // MaxOutput caps what is read from any one program.
 const MaxOutput = 1 << 20
@@ -107,7 +125,7 @@ func (c *capped) Write(p []byte) (int, error) {
 
 // New returns a Collector for this machine.
 func New() *Collector {
-	return &Collector{Run: Exec, ReadFile: readFileCapped, Now: time.Now, Exists: exists}
+	return &Collector{Run: Exec, ReadFile: readFileCapped, Now: time.Now, Exists: exists, modelBase: modelServerBase}
 }
 
 func exists(path string) bool {
@@ -190,6 +208,14 @@ func (c *Collector) Collect(ctx context.Context, req Request) proto.Facts {
 	}
 	sort.Strings(errs)
 	f.Errors = errs
+	if c.modelBase != "" {
+		f.ModelServer = c.modelServer(ctx)
+		// The model part must never be why the facts do not fit a result or an enrollment: when
+		// the whole, as returned from here, is over CollectLimit, it is replaced by a down marker.
+		if b, err := json.Marshal(f); err != nil || len(b) > CollectLimit {
+			f.ModelServer = &proto.ModelServer{Kind: "ollama", Reason: proto.ModelServerOversize, CheckedMS: f.ModelServer.CheckedMS}
+		}
+	}
 	return f
 }
 
