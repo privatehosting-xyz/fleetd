@@ -334,6 +334,7 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
 	ss := &Session{
 		srv: s, Conn: c, Machine: h.Machine, ID: sid, Hello: h, Key: key,
 		Results:    make(chan proto.SignedResult, 64),
+		Steps:      make(chan proto.RecipeStep, 256),
 		Heartbeats: make(chan int64, 64),
 		Done:       make(chan struct{}),
 	}
@@ -350,6 +351,7 @@ type Session struct {
 	Hello      proto.Hello
 	Key        ed25519.PublicKey
 	Results    chan proto.SignedResult
+	Steps      chan proto.RecipeStep // recipe step reports, checked
 	Heartbeats chan int64
 	Done       chan struct{}
 	Err        error
@@ -389,6 +391,20 @@ func (ss *Session) loop(ctx context.Context) {
 				return
 			}
 			ss.Results <- sr
+		case proto.TypeRecipeStep:
+			var st proto.SignedRecipeStep
+			if err := proto.DecodeBody(m, m.Type, &st); err != nil {
+				ss.Err = err
+				return
+			}
+			if err := proto.VerifyRecipeStep(ss.Key, ss.Machine, ss.ID, st); err != nil {
+				ss.Err = err
+				return
+			}
+			select {
+			case ss.Steps <- st.Step:
+			default:
+			}
 		case proto.TypeGoodbye:
 			return
 		default:
@@ -406,6 +422,17 @@ func (ss *Session) NewCommand(action string, version int, args json.RawMessage) 
 		Machine: ss.Machine, Session: ss.ID, ID: "c" + strconv.Itoa(ss.cmdN),
 		Action: action, Version: version, Args: args, Issued: now, NotAfter: now + 60,
 	})
+	if err != nil {
+		panic(err)
+	}
+	return sc
+}
+
+// NewSeqCommand builds a signed command that changes the machine, with the given seq.
+func (ss *Session) NewSeqCommand(action string, version int, seq int64, args json.RawMessage) proto.SignedCommand {
+	c := ss.NewCommand(action, version, args).Command
+	c.Seq = seq
+	sc, err := proto.SignCommand(ss.srv.Identity, c)
 	if err != nil {
 		panic(err)
 	}

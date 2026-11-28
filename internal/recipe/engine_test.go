@@ -1,0 +1,1007 @@
+package recipe
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/privatehosting-xyz/fleetd/internal/sshsig/sshsigtest"
+	"github.com/privatehosting-xyz/fleetd/internal/state"
+	"github.com/privatehosting-xyz/fleetd/internal/testguard"
+	"github.com/privatehosting-xyz/fleetd/proto"
+)
+
+func TestMain(m *testing.M) { testguard.Main(m) }
+
+// fakeSystem is the machine as far as accounts and systemd go. It outlives a simulated crash, as
+// a real machine would.
+type fakeSystem struct {
+	mu       sync.Mutex
+	accounts map[string]Account
+	enabled  map[string]bool
+	active   map[string]bool
+	reloads  int
+	restarts int
+	events   *[]string
+	hook     func(string)
+	failOn   string // a method name that fails
+}
+
+func newFakeSystem(events *[]string) *fakeSystem {
+	return &fakeSystem{
+		accounts: map[string]Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid(), Home: "/root", Shell: "/bin/sh"}},
+		enabled:  map[string]bool{},
+		active:   map[string]bool{},
+		events:   events,
+	}
+}
+
+func (f *fakeSystem) event(s string) {
+	if f.events != nil {
+		*f.events = append(*f.events, s)
+	}
+	if f.hook != nil {
+		f.hook(s)
+	}
+}
+
+func (f *fakeSystem) fail(m string) error {
+	if f.failOn == m {
+		return errors.New("fake failure")
+	}
+	return nil
+}
+
+func (f *fakeSystem) LookupAccount(name string) (Account, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, ok := f.accounts[name]
+	return a, ok, f.fail("LookupAccount")
+}
+
+func (f *fakeSystem) CreateAccount(_ context.Context, name, home string) error {
+	if err := f.fail("CreateAccount"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	// The test runs as an ordinary user, so the accounts it makes are that user: the files they
+	// own can then be written.
+	f.accounts[name] = Account{Name: name, UID: os.Getuid(), GID: os.Getgid(), Home: home, Shell: "/usr/sbin/nologin"}
+	f.mu.Unlock()
+	f.event("useradd " + name)
+	return nil
+}
+
+func (f *fakeSystem) NologinShell(s string) bool { return s == "/usr/sbin/nologin" }
+
+func (f *fakeSystem) DaemonReload(context.Context) error {
+	if err := f.fail("DaemonReload"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.reloads++
+	f.mu.Unlock()
+	f.event("reload")
+	return nil
+}
+
+func (f *fakeSystem) UnitEnabled(_ context.Context, u string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.enabled[u], nil
+}
+
+func (f *fakeSystem) EnableUnit(_ context.Context, u string) error {
+	if err := f.fail("EnableUnit"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.enabled[u] = true
+	f.mu.Unlock()
+	f.event("enable " + u)
+	return nil
+}
+
+func (f *fakeSystem) UnitActive(_ context.Context, u string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active[u], nil
+}
+
+func (f *fakeSystem) RestartUnit(_ context.Context, u string) error {
+	if err := f.fail("RestartUnit"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.active[u] = true
+	f.restarts++
+	f.mu.Unlock()
+	f.event("restart " + u)
+	return nil
+}
+
+// rig is one machine: a file tree, a state directory and a fake system.
+type rig struct {
+	t      *testing.T
+	root   string
+	dir    state.Dir
+	sys    *fakeSystem
+	pub    ed25519.PublicKey
+	key    ed25519.PrivateKey
+	seq    int64
+	events []string
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	r := &rig{t: t, root: t.TempDir()}
+	for _, d := range []string{"etc", "etc/systemd", "etc/systemd/system", "opt", "var", "var/lib"} {
+		if err := os.Mkdir(filepath.Join(r.root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		os.Chmod(filepath.Join(r.root, d), 0o755)
+	}
+	r.dir = state.Dir{Path: filepath.Join(t.TempDir(), "state")}
+	if err := os.Mkdir(r.dir.Path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.sys = newFakeSystem(&r.events)
+	var err error
+	r.pub, r.key, err = ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (r *rig) engine(hook func(string)) *Engine {
+	return NewEngine(Config{
+		OwnerKeys: []ed25519.PublicKey{r.pub},
+		Class:     "gpu",
+		Store:     r.dir,
+		System:    r.sys,
+		Root:      r.root,
+		LockPath:  r.dir.RecipeLockPath(),
+		hook:      hook,
+	})
+}
+
+func (r *rig) args(recipe []byte, vals map[string]string) json.RawMessage {
+	return r.argsSig(recipe, string(sshsigtest.Sign(r.key, Namespace, recipe)), vals)
+}
+
+func (r *rig) argsSig(recipe []byte, sig string, vals map[string]string) json.RawMessage {
+	b, err := json.Marshal(proto.RecipeApplyArgs{Recipe: recipe, Signature: sig, Values: vals})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return b
+}
+
+func (r *rig) apply(e *Engine, args json.RawMessage) (*proto.RecipeApplyResult, *proto.ResultError) {
+	r.seq++
+	data, rerr := e.Apply(context.Background(), Request{Seq: r.seq, Args: args}, nil)
+	if data == nil {
+		return nil, rerr
+	}
+	var res proto.RecipeApplyResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		r.t.Fatal(err)
+	}
+	return &res, rerr
+}
+
+// tree lists every path under the root with its mode and content hash.
+func (r *rig) tree() map[string]string {
+	out := map[string]string{}
+	filepath.WalkDir(r.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == r.root {
+			return err
+		}
+		fi, _ := os.Lstat(p)
+		rel, _ := filepath.Rel(r.root, p)
+		v := fi.Mode().String()
+		if fi.Mode().IsRegular() {
+			b, _ := os.ReadFile(p)
+			sum := sha256.Sum256(b)
+			v += " " + hex.EncodeToString(sum[:8])
+		}
+		out[rel] = v
+		return nil
+	})
+	return out
+}
+
+func sum(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
+}
+
+func file(path, mode, owner, tmpl, content string) Step {
+	return Step{Action: ActFilePut, File: &FileSpec{Path: path, Mode: mode, Owner: owner, Template: tmpl, Content: content, SHA256: sum(content)}}
+}
+
+// webRecipe is a recipe that uses every action.
+func webRecipe(version int) *Recipe {
+	steps := []Step{
+		{Action: ActAccountEnsure, Account: &AccountSpec{Name: "fleet-web", Home: "/var/lib/fleet/web"}},
+		file("/etc/fleet/web/web.conf", "0640", "fleet-web", TemplateConf, "listen {{addr}}:{{port}}\nname {{host}}\n"),
+		file("/opt/fleet/web/bin/web", "0755", "root", TemplateNone, "#!/bin/sh\necho {{not a slot}}\n"),
+		file("/opt/fleet/web/web.json", "0644", "root", TemplateJSON, `{"host":"{{host}}"}`),
+		{Action: ActUnitPut, Unit: &UnitSpec{
+			Name: "fleet-web.service", Description: "Fleet web 100%", User: "fleet-web",
+			Exec:        []string{"/opt/fleet/web/bin/web", "--config", "/etc/fleet/web/web.conf", "$HOME"},
+			Environment: []EnvVar{{Name: "MODE", Value: `a "b" $c`}},
+			Restart:     "on-failure",
+		}},
+		{Action: ActUnitEnable, Name: "fleet-web.service"},
+		{Action: ActUnitRestart, Name: "fleet-web.service"},
+	}
+	for i := range steps {
+		steps[i].ID = fmt.Sprintf("s%d", i)
+	}
+	return &Recipe{
+		Format: 1, Name: "web", Class: "gpu", Version: version,
+		Values: []ValueDecl{
+			{Name: "addr", Type: TypeIPv4InCIDR, CIDR: "192.0.2.0/24"},
+			{Name: "port", Type: TypePort},
+			{Name: "host", Type: TypeHostnameUnderSuffix, Suffix: "example.com"},
+		},
+		Steps: steps,
+	}
+}
+
+func encode(t *testing.T, r *Recipe) []byte {
+	t.Helper()
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+var goodValues = map[string]string{"addr": "192.0.2.10", "port": "8080", "host": "web1.example.com"}
+
+func statuses(res *proto.RecipeApplyResult) string {
+	var s []string
+	for _, st := range res.Steps {
+		w := st.Status
+		if st.Error != "" {
+			w += ":" + st.Error
+		}
+		s = append(s, w)
+	}
+	return strings.Join(s, " ")
+}
+
+func TestApplyAndReapply(t *testing.T) {
+	r := newRig(t)
+	e := r.engine(nil)
+	rec := encode(t, webRecipe(1))
+	res, rerr := r.apply(e, r.args(rec, goodValues))
+	if rerr != nil {
+		t.Fatalf("apply: %+v", rerr)
+	}
+	if !res.Done || statuses(res) != "changed changed changed changed changed changed changed" {
+		t.Fatalf("first apply: %s", statuses(res))
+	}
+	conf, _ := os.ReadFile(filepath.Join(r.root, "etc/fleet/web/web.conf"))
+	if string(conf) != "listen 192.0.2.10:8080\nname web1.example.com\n" {
+		t.Fatalf("conf = %q", conf)
+	}
+	if res.Steps[1].SHA256 != sum(string(conf)) || res.Steps[0].SHA256 != "" {
+		t.Fatal("step hashes wrong")
+	}
+	script, _ := os.ReadFile(filepath.Join(r.root, "opt/fleet/web/bin/web"))
+	if string(script) != "#!/bin/sh\necho {{not a slot}}\n" {
+		t.Fatalf("a none template was substituted: %q", script)
+	}
+	if fi, _ := os.Stat(filepath.Join(r.root, "opt/fleet/web/bin/web")); fi.Mode().Perm() != 0o755 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	if fi, _ := os.Stat(filepath.Join(r.root, "etc/fleet/web")); fi.Mode().Perm() != 0o755 {
+		t.Fatalf("made directory mode %v", fi.Mode())
+	}
+	unit, _ := os.ReadFile(filepath.Join(r.root, "etc/systemd/system/fleet-web.service"))
+	for _, want := range []string{"User=fleet-web\n", "NoNewPrivileges=yes\n", "ProtectSystem=strict\n", "ProtectHome=yes\n",
+		"PrivateTmp=yes\n", "CapabilityBoundingSet=\n", `ExecStart="/opt/fleet/web/bin/web" "--config" "/etc/fleet/web/web.conf" "$$HOME"` + "\n",
+		`Environment="MODE=a \"b\" $c"` + "\n", "Description=Fleet web 100%%\n"} {
+		if !strings.Contains(string(unit), want) {
+			t.Errorf("unit lacks %q:\n%s", want, unit)
+		}
+	}
+	if !r.sys.enabled["fleet-web.service"] || !r.sys.active["fleet-web.service"] {
+		t.Fatal("unit not enabled and running")
+	}
+	if i, j := indexOf(r.events, "reload"), indexOf(r.events, "enable fleet-web.service"); i < 0 || i > j {
+		t.Fatalf("daemon-reload must run before enable: %v", r.events)
+	}
+	before := r.tree()
+	restarts := r.sys.restarts
+
+	res, rerr = r.apply(e, r.args(rec, goodValues))
+	if rerr != nil || statuses(res) != "unchanged unchanged unchanged unchanged unchanged unchanged unchanged" {
+		t.Fatalf("second apply: %v %s", rerr, statuses(res))
+	}
+	if r.sys.restarts != restarts {
+		t.Fatal("an unchanged apply restarted the unit")
+	}
+	if fmt.Sprint(r.tree()) != fmt.Sprint(before) {
+		t.Fatal("an unchanged apply changed files")
+	}
+
+	// A new version that changes only the config restarts the unit.
+	v2 := webRecipe(2)
+	res, rerr = r.apply(e, r.args(encode(t, v2), map[string]string{"addr": "192.0.2.11", "port": "8080", "host": "web1.example.com"}))
+	if rerr != nil || statuses(res) != "unchanged changed unchanged unchanged unchanged unchanged changed" {
+		t.Fatalf("v2 apply: %v %s", rerr, statuses(res))
+	}
+
+	// A stopped unit is started again.
+	r.sys.active["fleet-web.service"] = false
+	res, rerr = r.apply(e, r.args(encode(t, v2), map[string]string{"addr": "192.0.2.11", "port": "8080", "host": "web1.example.com"}))
+	if rerr != nil || !strings.HasSuffix(statuses(res), "unchanged changed") {
+		t.Fatalf("restart of a stopped unit: %v %s", rerr, statuses(res))
+	}
+
+	// The state file holds names, versions, hashes and steps only.
+	b, _ := r.dir.ReadRecipeState()
+	for _, secret := range []string{"192.0.2", "example.com", "listen"} {
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("state file holds %q: %s", secret, b)
+		}
+	}
+}
+
+func indexOf(s []string, v string) int {
+	for i, x := range s {
+		if x == v {
+			return i
+		}
+	}
+	return -1
+}
+
+func refusedWith(t *testing.T, rerr *proto.ResultError, code, msg string) {
+	t.Helper()
+	if rerr == nil || rerr.Code != code || rerr.Message != msg {
+		t.Fatalf("got %+v, want %s %s", rerr, code, msg)
+	}
+}
+
+// untouched checks that a refused apply changed nothing on the machine.
+func (r *rig) untouched() {
+	r.t.Helper()
+	for p := range r.tree() {
+		switch p {
+		case "etc", "etc/systemd", "etc/systemd/system", "opt", "var", "var/lib":
+		default:
+			r.t.Fatalf("refused apply wrote %s", p)
+		}
+	}
+	if len(r.events) != 0 {
+		r.t.Fatalf("refused apply changed the system: %v", r.events)
+	}
+}
+
+func TestRefusals(t *testing.T) {
+	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
+	tests := []struct {
+		name string
+		mk   func(r *rig) json.RawMessage
+		want string
+	}{
+		{"signed by another key", func(r *rig) json.RawMessage {
+			rec := encode(r.t, webRecipe(1))
+			return r.argsSig(rec, string(sshsigtest.Sign(otherKey, Namespace, rec)), goodValues)
+		}, proto.RecipeBadSig},
+		{"recipe changed after signing", func(r *rig) json.RawMessage {
+			rec := encode(r.t, webRecipe(1))
+			sig := string(sshsigtest.Sign(r.key, Namespace, rec))
+			bad := webRecipe(1)
+			bad.Steps[2].File.Path = "/opt/fleet/web/bin/other"
+			return r.argsSig(encode(r.t, bad), sig, goodValues)
+		}, proto.RecipeBadSig},
+		{"wrong namespace", func(r *rig) json.RawMessage {
+			rec := encode(r.t, webRecipe(1))
+			return r.argsSig(rec, string(sshsigtest.Sign(r.key, "file", rec)), goodValues)
+		}, proto.RecipeBadSig},
+		{"no signature", func(r *rig) json.RawMessage {
+			return r.argsSig(encode(r.t, webRecipe(1)), "", goodValues)
+		}, proto.RecipeBadArgs},
+		{"unknown arg", func(r *rig) json.RawMessage {
+			return json.RawMessage(`{"recipe":"e30=","signature":"x","values":{},"path":"/etc/passwd"}`)
+		}, proto.RecipeBadArgs},
+		{"wrong class", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.Class = "mini"
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeWrongClass},
+		{"unknown recipe field", func(r *rig) json.RawMessage {
+			rec := strings.Replace(string(encode(r.t, webRecipe(1))), `"format":1`, `"format":1,"run":"sh"`, 1)
+			return r.args([]byte(rec), goodValues)
+		}, proto.RecipeBadRecipe},
+	}
+	vals := func(k, v string) map[string]string {
+		m := map[string]string{}
+		for a, b := range goodValues {
+			m[a] = b
+		}
+		if v == "" {
+			delete(m, k)
+		} else {
+			m[k] = v
+		}
+		return m
+	}
+	for _, bad := range []map[string]string{
+		vals("addr", "192.0.3.1"), vals("addr", "192.0.2.010"), vals("addr", "::1"), vals("addr", "192.0.2.1\n"),
+		vals("addr", "192.0.2.1/32"), vals("port", "0"), vals("port", "65536"), vals("port", "080"), vals("port", "+80"),
+		vals("port", "80 "), vals("host", "example.com"), vals("host", "a.example.org"), vals("host", "a.badexample.com"),
+		vals("host", "a\nb.example.com"), vals("host", "../x.example.com"), vals("host", "a/b.example.com"),
+		vals("host", "A.example.com"), vals("host", "a..example.com"), vals("host", ""), vals("extra", "1"),
+	} {
+		tests = append(tests, struct {
+			name string
+			mk   func(r *rig) json.RawMessage
+			want string
+		}{fmt.Sprintf("values %q", bad), func(r *rig) json.RawMessage { return r.args(encode(r.t, webRecipe(1)), bad) }, proto.RecipeBadValues})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			_, rerr := r.apply(r.engine(nil), tc.mk(r))
+			refusedWith(t, rerr, proto.ErrCodeRefused, tc.want)
+			r.untouched()
+		})
+	}
+}
+
+func TestNoOwnerKey(t *testing.T) {
+	keys, err := EmbeddedOwnerKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 0 {
+		t.Fatal("the tracked owner key file must hold no key")
+	}
+	r := newRig(t)
+	e := r.engine(nil)
+	e.cfg.OwnerKeys = keys
+	if e.Advertise() {
+		t.Fatal("advertised with no owner key")
+	}
+	_, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeNoOwnerKey)
+	r.untouched()
+
+	e = r.engine(nil)
+	e.cfg.System = nil
+	_, rerr = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
+	if e.Advertise() {
+		t.Fatal("advertised with no system")
+	}
+}
+
+func TestParseOwnerKeys(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	keys, err := ParseOwnerKeys("# c\n\n" + sshsigtest.AuthorizedKey(pub, "owner") + "\n")
+	if err != nil || len(keys) != 1 || !keys[0].Equal(pub) {
+		t.Fatalf("keys %v err %v", keys, err)
+	}
+	if _, err := ParseOwnerKeys(sshsigtest.AuthorizedKey(pub, "") + "\nssh-rsa AAAA\n"); err == nil {
+		t.Fatal("a bad line must make the whole file fail")
+	}
+}
+
+func TestRollbackAndReplay(t *testing.T) {
+	r := newRig(t)
+	e := r.engine(nil)
+	if _, rerr := r.apply(e, r.args(encode(t, webRecipe(3)), goodValues)); rerr != nil {
+		t.Fatal(rerr)
+	}
+	_, rerr := r.apply(e, r.args(encode(t, webRecipe(2)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeRollback)
+	// The same version again is allowed.
+	if _, rerr := r.apply(e, r.args(encode(t, webRecipe(3)), goodValues)); rerr != nil {
+		t.Fatal(rerr)
+	}
+	// The rollback check survives a restart of the daemon.
+	_, rerr = r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeRollback)
+
+	args := r.args(encode(t, webRecipe(3)), goodValues)
+	for _, seq := range []int64{r.seq, r.seq - 1, 1} {
+		_, rerr := e.Apply(context.Background(), Request{Seq: seq, Args: args}, nil)
+		refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeReplayed)
+	}
+	_, rerr = r.engine(nil).Apply(context.Background(), Request{Seq: r.seq, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeReplayed)
+	_, rerr = e.Apply(context.Background(), Request{Seq: 0, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeNeedsSeq)
+
+	// A refused command still spends its seq.
+	r.seq++
+	_, rerr = e.Apply(context.Background(), Request{Seq: r.seq, Args: r.args(encode(t, webRecipe(1)), goodValues)}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeRollback)
+	_, rerr = e.Apply(context.Background(), Request{Seq: r.seq, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeReplayed)
+}
+
+func TestDamagedState(t *testing.T) {
+	for _, s := range []string{"{", `{"version":2,"seq":1,"recipes":{}}`, `{"version":1,"seq":1,"recipes":{},"x":1}`,
+		`{"version":1,"seq":1,"recipes":{"web":{"version":1,"hash":"zz","step":0}}}`} {
+		r := newRig(t)
+		if err := r.dir.WriteRecipeState([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		_, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+		refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeStateError)
+		r.untouched()
+	}
+}
+
+func TestParseRefuses(t *testing.T) {
+	mod := func(f func(*Recipe)) *Recipe {
+		r := webRecipe(1)
+		f(r)
+		return r
+	}
+	setPath := func(p string) *Recipe { return mod(func(r *Recipe) { r.Steps[2].File.Path = p }) }
+	setMode := func(m string) *Recipe { return mod(func(r *Recipe) { r.Steps[2].File.Mode = m }) }
+	cases := map[string]*Recipe{
+		"etc passwd":           setPath("/etc/passwd"),
+		"etc fleet prefix":     setPath("/etc/fleetx/a"),
+		"etc fleet itself":     setPath("/etc/fleet"),
+		"other recipe":         setPath("/opt/fleet/other/a"),
+		"systemd by file.put":  setPath("/etc/systemd/system/fleet-x.service"),
+		"dot dot":              setPath("/etc/fleet/../passwd"),
+		"dot":                  setPath("/etc/fleet/./a"),
+		"relative":             setPath("etc/fleet/a"),
+		"double slash":         setPath("/etc/fleet//a"),
+		"trailing slash":       setPath("/etc/fleet/a/"),
+		"newline":              setPath("/etc/fleet/a\nb"),
+		"space":                setPath("/etc/fleet/a b"),
+		"hidden":               setPath("/etc/fleet/.a"),
+		"setuid":               setMode("4755"),
+		"setgid":               setMode("2755"),
+		"sticky":               setMode("1755"),
+		"world writable":       setMode("0666"),
+		"short mode":           setMode("755"),
+		"bad content hash":     mod(func(r *Recipe) { r.Steps[2].File.SHA256 = sum("other") }),
+		"unknown owner":        mod(func(r *Recipe) { r.Steps[2].File.Owner = "nobody" }),
+		"owner before account": mod(func(r *Recipe) { r.Steps[0], r.Steps[1] = r.Steps[1], r.Steps[0] }),
+		"undeclared slot":      mod(func(r *Recipe) { r.Steps[1].File.Content = "{{secret}}"; r.Steps[1].File.SHA256 = sum("{{secret}}") }),
+		"unclosed slot":        mod(func(r *Recipe) { r.Steps[1].File.Content = "{{addr"; r.Steps[1].File.SHA256 = sum("{{addr") }),
+		"account name":         mod(func(r *Recipe) { r.Steps[0].Account.Name = "web" }),
+		"account home":         mod(func(r *Recipe) { r.Steps[0].Account.Home = "/home/web" }),
+		"unit name":            mod(func(r *Recipe) { r.Steps[4].Unit.Name = "web.service" }),
+		"unit name path":       mod(func(r *Recipe) { r.Steps[4].Unit.Name = "fleet-../x.service" }),
+		"unit user root":       mod(func(r *Recipe) { r.Steps[4].Unit.User = "root" }),
+		"exec outside":         mod(func(r *Recipe) { r.Steps[4].Unit.Exec[0] = "/bin/sh" }),
+		"exec other recipe":    mod(func(r *Recipe) { r.Steps[4].Unit.Exec[0] = "/opt/fleet/other/x" }),
+		"exec arg newline":     mod(func(r *Recipe) { r.Steps[4].Unit.Exec[1] = "a\nExecStartPre=/bin/sh" }),
+		"env newline":          mod(func(r *Recipe) { r.Steps[4].Unit.Environment[0].Value = "a\n[Service]" }),
+		"description newline":  mod(func(r *Recipe) { r.Steps[4].Unit.Description = "a\nUser=root" }),
+		"credentials":          mod(func(r *Recipe) { r.Steps[4].Unit.Credentials = []string{"x"} }),
+		"restart policy":       mod(func(r *Recipe) { r.Steps[4].Unit.Restart = "on-abort" }),
+		"enable foreign unit":  mod(func(r *Recipe) { r.Steps[5].Name = "fleet-other.service" }),
+		"enable sshd":          mod(func(r *Recipe) { r.Steps[5].Name = "ssh.service" }),
+		"two fields":           mod(func(r *Recipe) { r.Steps[5].File = r.Steps[1].File }),
+		"unknown action":       mod(func(r *Recipe) { r.Steps[5].Action = "pkg.install" }),
+		"repeated id":          mod(func(r *Recipe) { r.Steps[1].ID = "s0" }),
+		"bad class":            mod(func(r *Recipe) { r.Class = "GPU" }),
+		"version zero":         mod(func(r *Recipe) { r.Version = 0 }),
+		"format":               mod(func(r *Recipe) { r.Format = 2 }),
+		"cidr not masked":      mod(func(r *Recipe) { r.Values[0].CIDR = "192.0.2.1/24" }),
+		"suffix bad":           mod(func(r *Recipe) { r.Values[2].Suffix = "example.com." }),
+		"port with params":     mod(func(r *Recipe) { r.Values[1].CIDR = "192.0.2.0/24" }),
+		"repeated value":       mod(func(r *Recipe) { r.Values[1].Name = "addr" }),
+		"same path twice":      mod(func(r *Recipe) { r.Steps[3].File.Path = r.Steps[2].File.Path }),
+	}
+	for name, rec := range cases {
+		if _, err := Parse(encode(t, rec)); err == nil {
+			t.Errorf("%s: parsed", name)
+		}
+	}
+	for name, s := range map[string]string{
+		"unknown field":   `{"format":1,"name":"a","class":"gpu","version":1,"values":[],"steps":[],"x":1}`,
+		"duplicate field": `{"format":1,"name":"a","name":"b","class":"gpu","version":1,"values":[],"steps":[]}`,
+		"wrong case":      `{"Format":1,"name":"a","class":"gpu","version":1,"values":[],"steps":[]}`,
+		"trailing":        `{"format":1,"name":"a","class":"gpu","version":1,"values":[],"steps":[]} {}`,
+	} {
+		if _, err := Parse([]byte(s)); err == nil {
+			t.Errorf("%s: parsed", name)
+		}
+	}
+	if _, err := Parse(encode(t, webRecipe(1))); err != nil {
+		t.Fatalf("good recipe: %v", err)
+	}
+}
+
+func TestEscape(t *testing.T) {
+	for _, v := range []string{"a\nb", "a b", "a#b", "a\"b", "a$b", "a/b", "a=b", "a;b", "a\x00b"} {
+		if _, err := escape(TemplateConf, v); err == nil {
+			t.Errorf("conf slot took %q", v)
+		}
+	}
+	got, err := escape(TemplateJSON, "a\"b\\c\n</")
+	if err != nil || got != `a\"b\\c\n\u003c/` {
+		t.Fatalf("json escape: %q %v", got, err)
+	}
+}
+
+func TestSymlinks(t *testing.T) {
+	for _, tc := range []struct{ name, link, want string }{
+		{"directory in path", "etc/fleet", "symlink"},
+		{"fixed component", "opt", "symlink"},
+		{"the file itself", "etc/fleet/web/web.conf", "symlink"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			outside := t.TempDir()
+			link := filepath.Join(r.root, tc.link)
+			os.RemoveAll(link)
+			os.MkdirAll(filepath.Dir(link), 0o755)
+			target := outside
+			if strings.HasSuffix(tc.link, ".conf") {
+				target = filepath.Join(outside, "victim")
+				os.WriteFile(target, []byte("keep"), 0o644)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			res, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+			refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+			if !strings.Contains(statuses(res), "failed:"+tc.want) {
+				t.Fatalf("statuses %s", statuses(res))
+			}
+			entries, _ := os.ReadDir(outside)
+			for _, e := range entries {
+				if e.Name() != "victim" {
+					t.Fatalf("wrote through a link: %s", e.Name())
+				}
+			}
+			if b, _ := os.ReadFile(filepath.Join(outside, "victim")); tc.link == "etc/fleet/web/web.conf" && string(b) != "keep" {
+				t.Fatal("link target changed")
+			}
+		})
+	}
+}
+
+func TestUnsafeTree(t *testing.T) {
+	r := newRig(t)
+	os.Mkdir(filepath.Join(r.root, "etc/fleet"), 0o777)
+	os.Chmod(filepath.Join(r.root, "etc/fleet"), 0o777)
+	res, _ := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	if !strings.Contains(statuses(res), "failed:unsafe_directory") {
+		t.Fatalf("world-writable parent: %s", statuses(res))
+	}
+
+	r = newRig(t)
+	os.MkdirAll(filepath.Join(r.root, "etc/fleet/web/web.conf"), 0o755)
+	res, _ = r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	if !strings.Contains(statuses(res), "failed:not_regular") {
+		t.Fatalf("directory at file path: %s", statuses(res))
+	}
+
+	// A missing fixed root (/etc/systemd/system) is not made.
+	r = newRig(t)
+	os.Remove(filepath.Join(r.root, "etc/systemd/system"))
+	res, _ = r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	if !strings.Contains(statuses(res), "failed:missing_parent") {
+		t.Fatalf("missing unit dir: %s", statuses(res))
+	}
+	if _, err := os.Stat(filepath.Join(r.root, "etc/systemd/system")); err == nil {
+		t.Fatal("made a fixed root")
+	}
+
+	// A file that is setuid on disk is replaced with the recipe's mode.
+	r = newRig(t)
+	e := r.engine(nil)
+	r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	p := filepath.Join(r.root, "opt/fleet/web/bin/web")
+	if err := os.Chmod(p, 0o4755); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(p); fi.Mode()&os.ModeSetuid == 0 {
+		t.Skip("this file system does not keep a setuid bit set by an ordinary user")
+	}
+	res, _ = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	if fi, _ := os.Stat(p); fi.Mode()&os.ModeSetuid != 0 || res.Steps[2].Status != proto.StepChanged {
+		t.Fatalf("setuid bit kept: %v", fi.Mode())
+	}
+}
+
+func TestAccountMismatch(t *testing.T) {
+	for name, a := range map[string]Account{
+		"login shell": {Name: "fleet-web", UID: 500, GID: 500, Home: "/var/lib/fleet/web", Shell: "/bin/bash"},
+		"other home":  {Name: "fleet-web", UID: 500, GID: 500, Home: "/home/web", Shell: "/usr/sbin/nologin"},
+		"in a group":  {Name: "fleet-web", UID: 500, GID: 500, Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin", Groups: []string{"sudo"}},
+		"uid 0":       {Name: "fleet-web", UID: 0, GID: 500, Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
+		"gid 0":       {Name: "fleet-web", UID: 500, GID: 0, Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
+	} {
+		r := newRig(t)
+		r.sys.accounts["fleet-web"] = a
+		res, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+		refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+		if statuses(res) != "failed:account_mismatch" {
+			t.Fatalf("%s: %s", name, statuses(res))
+		}
+		if fmt.Sprint(r.sys.accounts["fleet-web"]) != fmt.Sprint(a) || len(r.events) != 0 {
+			t.Fatalf("%s: account changed", name)
+		}
+	}
+}
+
+func TestSystemFailure(t *testing.T) {
+	r := newRig(t)
+	r.sys.failOn = "RestartUnit"
+	e := r.engine(nil)
+	res, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+	if !strings.HasSuffix(statuses(res), "failed:system") || res.Done {
+		t.Fatalf("statuses %s", statuses(res))
+	}
+	r.sys.failOn = ""
+	res, rerr = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	if rerr != nil || !strings.HasSuffix(statuses(res), "unchanged changed") {
+		t.Fatalf("rerun after a failed restart: %v %s", rerr, statuses(res))
+	}
+}
+
+type crash struct{ point string }
+
+// TestCrashConverges kills an apply at every point where it can stop (before and after each step,
+// inside each file write, after each system change), then applies again, and checks that the
+// machine ends as a clean apply leaves it, with the unit restarted after the last change.
+func TestCrashConverges(t *testing.T) {
+	ref := newRig(t)
+	if _, rerr := ref.apply(ref.engine(nil), ref.args(encode(t, webRecipe(1)), goodValues)); rerr != nil {
+		t.Fatal(rerr)
+	}
+	want := fmt.Sprint(ref.tree())
+
+	for n := 1; ; n++ {
+		r := newRig(t)
+		calls := 0
+		var point string
+		hook := func(p string) {
+			if calls++; calls == n {
+				point = p
+				panic(crash{p})
+			}
+		}
+		r.sys.hook = hook
+		crashed := func() (c bool) {
+			defer func() {
+				if v := recover(); v != nil {
+					if _, ok := v.(crash); !ok {
+						panic(v)
+					}
+					c = true
+				}
+			}()
+			r.apply(r.engine(hook), r.args(encode(t, webRecipe(1)), goodValues))
+			return false
+		}()
+		r.sys.hook = nil
+		if !crashed {
+			if n < 10 {
+				t.Fatalf("only %d crash points", n)
+			}
+			break
+		}
+		mark := len(r.events)
+		res, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+		if rerr != nil || !res.Done {
+			t.Fatalf("crash %d at %s: rerun %v %s", n, point, rerr, statuses(res))
+		}
+		if got := fmt.Sprint(r.tree()); got != want {
+			t.Fatalf("crash %d at %s: tree differs\n got %s\nwant %s", n, point, got, want)
+		}
+		if !r.sys.enabled["fleet-web.service"] || !r.sys.active["fleet-web.service"] {
+			t.Fatalf("crash %d at %s: unit not enabled and running", n, point)
+		}
+		// If the crashed run did not get to restart the unit, the rerun must.
+		if indexOf(r.events[:mark], "restart fleet-web.service") < 0 && indexOf(r.events[mark:], "restart fleet-web.service") < 0 {
+			t.Fatalf("crash %d at %s: unit never restarted: %v", n, point, r.events)
+		}
+		b, _ := r.dir.ReadRecipeState()
+		var st stateFile
+		json.Unmarshal(b, &st)
+		if st.Recipes["web"].Step != len(webRecipe(1).Steps)-1 {
+			t.Fatalf("crash %d at %s: state %s", n, point, b)
+		}
+		// A third apply finds nothing to do.
+		res, _ = r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+		if statuses(res) != strings.TrimSpace(strings.Repeat("unchanged ", len(webRecipe(1).Steps))) {
+			t.Fatalf("crash %d at %s: third apply %s", n, point, statuses(res))
+		}
+	}
+}
+
+// TestCrashBeforeRestart covers the case a rerun must catch: the config changed, then the daemon
+// died before the restart step, so the rerun sees the config unchanged but must still restart.
+func TestCrashBeforeRestart(t *testing.T) {
+	r := newRig(t)
+	e := r.engine(nil)
+	if _, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues)); rerr != nil {
+		t.Fatal(rerr)
+	}
+	v2 := encode(t, webRecipe(2))
+	vals := map[string]string{"addr": "192.0.2.20", "port": "8080", "host": "web1.example.com"}
+	steps := 0
+	func() {
+		defer func() { recover() }()
+		r.apply(r.engine(func(p string) {
+			if p == "step" {
+				if steps++; steps == 7 {
+					panic(crash{p})
+				}
+			}
+		}), r.args(v2, vals))
+	}()
+	restarts := r.sys.restarts
+	res, rerr := r.apply(e, r.args(v2, vals))
+	if rerr != nil || statuses(res) != "unchanged unchanged unchanged unchanged unchanged unchanged changed" || r.sys.restarts != restarts+1 {
+		t.Fatalf("rerun %v %s", rerr, statuses(res))
+	}
+}
+
+func TestConcurrentApplyRefused(t *testing.T) {
+	r := newRig(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	e := r.engine(func(p string) {
+		if p == "step" {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+	})
+	args := r.args(encode(t, webRecipe(1)), goodValues)
+	done := make(chan *proto.ResultError)
+	go func() {
+		_, rerr := e.Apply(context.Background(), Request{Seq: 1, Args: args}, nil)
+		done <- rerr
+	}()
+	<-entered
+	_, rerr := e.Apply(context.Background(), Request{Seq: 2, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeBusy, proto.RecipeBusy)
+	// A second engine on the same state directory (a second daemon) is refused by the file lock.
+	_, rerr = r.engine(nil).Apply(context.Background(), Request{Seq: 3, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeBusy, proto.RecipeBusy)
+	close(release)
+	if rerr := <-done; rerr != nil {
+		t.Fatal(rerr)
+	}
+	// The refused commands did not spend their seq: nothing was read while they were refused.
+	if _, rerr := r.engine(nil).Apply(context.Background(), Request{Seq: 2, Args: args}, nil); rerr != nil {
+		t.Fatal(rerr)
+	}
+}
+
+func TestInterrupted(t *testing.T) {
+	r := newRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	steps := 0
+	e := r.engine(func(p string) {
+		if p == "saved" {
+			if steps++; steps == 2 {
+				cancel()
+			}
+		}
+	})
+	var reported []string
+	data, rerr := e.Apply(ctx, Request{Seq: 1, Args: r.args(encode(t, webRecipe(1)), goodValues)}, func(name string, v int, h string, st proto.RecipeStepStatus) {
+		reported = append(reported, st.Step+"="+st.Status)
+	})
+	refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeInterrupted)
+	var res proto.RecipeApplyResult
+	json.Unmarshal(data, &res)
+	if len(res.Steps) != 2 || res.Done || strings.Join(reported, ",") != "s0=changed,s1=changed" {
+		t.Fatalf("res %+v reported %v", res, reported)
+	}
+}
+
+func TestReportsAreWellFormed(t *testing.T) {
+	r := newRig(t)
+	var got []proto.RecipeStepStatus
+	_, rerr := r.engine(nil).Apply(context.Background(), Request{Seq: 1, Args: r.args(encode(t, webRecipe(1)), goodValues)},
+		func(name string, v int, h string, st proto.RecipeStepStatus) {
+			if name != "web" || v != 1 || !proto.ValidHexHash(h) {
+				t.Errorf("report %s %d %s", name, v, h)
+			}
+			got = append(got, st)
+		})
+	if rerr != nil || len(got) != 7 {
+		t.Fatalf("%v %d", rerr, len(got))
+	}
+	for _, st := range got {
+		if err := st.Check(); err != nil {
+			t.Errorf("%+v: %v", st, err)
+		}
+	}
+}
+
+func TestHostSystem(t *testing.T) {
+	root := t.TempDir()
+	for _, p := range []string{"usr/sbin/useradd", "usr/sbin/nologin", "usr/bin/systemctl"} {
+		os.MkdirAll(filepath.Join(root, filepath.Dir(p)), 0o755)
+		os.WriteFile(filepath.Join(root, p), nil, 0o755)
+	}
+	os.MkdirAll(filepath.Join(root, "etc"), 0o755)
+	os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("root:x:0:0:root:/root:/bin/bash\n# c\nfleet-web:x:998:997::/var/lib/fleet/web:/usr/sbin/nologin\n"), 0o644)
+	os.WriteFile(filepath.Join(root, "etc/group"), []byte("root:x:0:\nsudo:x:27:alice,fleet-web\nfleet-web:x:997:\n"), 0o644)
+	var calls []string
+	s, err := newHostSystem(root, func(_ context.Context, argv []string) ([]byte, int, error) {
+		calls = append(calls, strings.Join(argv, " "))
+		if argv[1] == "is-enabled" {
+			return []byte("disabled\n"), 1, nil
+		}
+		return nil, 0, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok, err := s.LookupAccount("fleet-web")
+	if err != nil || !ok || a.UID != 998 || a.GID != 997 || a.Home != "/var/lib/fleet/web" || fmt.Sprint(a.Groups) != "[sudo]" {
+		t.Fatalf("%+v %v %v", a, ok, err)
+	}
+	if _, ok, _ := s.LookupAccount("fleet-none"); ok {
+		t.Fatal("found a missing account")
+	}
+	ctx := context.Background()
+	s.CreateAccount(ctx, "fleet-db", "/var/lib/fleet/db")
+	s.DaemonReload(ctx)
+	on, _ := s.UnitEnabled(ctx, "fleet-db.service")
+	s.EnableUnit(ctx, "fleet-db.service")
+	act, _ := s.UnitActive(ctx, "fleet-db.service")
+	s.RestartUnit(ctx, "fleet-db.service")
+	if on || !act {
+		t.Fatal("unit state misread")
+	}
+	want := []string{
+		"/usr/sbin/useradd --system --user-group --no-create-home --home-dir /var/lib/fleet/db --shell /usr/sbin/nologin -- fleet-db",
+		"/usr/bin/systemctl daemon-reload",
+		"/usr/bin/systemctl is-enabled -- fleet-db.service",
+		"/usr/bin/systemctl enable -- fleet-db.service",
+		"/usr/bin/systemctl is-active --quiet -- fleet-db.service",
+		"/usr/bin/systemctl restart -- fleet-db.service",
+	}
+	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+func TestNoTempFilesLeft(t *testing.T) {
+	r := newRig(t)
+	r.sys.failOn = "DaemonReload"
+	r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	var names []string
+	for p := range r.tree() {
+		if strings.Contains(p, ".fleet-tmp") {
+			names = append(names, p)
+		}
+	}
+	sort.Strings(names)
+	if len(names) != 0 {
+		t.Fatalf("temporary files left: %v", names)
+	}
+}

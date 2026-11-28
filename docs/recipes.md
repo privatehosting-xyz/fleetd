@@ -1,0 +1,262 @@
+# Recipes
+
+A recipe sets a machine up for its class: ordered steps, each one of a small fixed set of actions
+compiled into the daemon. The owner writes and signs recipes. Fleet only chooses which signed
+recipe to apply and supplies the values the recipe declares. A Fleet server that is not
+trustworthy can therefore make the daemon do only what the owner signed, with values inside the
+grammar the owner wrote.
+
+Recipes are applied on Linux only. On other systems the daemon does not offer the action and
+refuses it with `unsupported`.
+
+## Format
+
+A recipe is one JSON object, at most 32 KiB, read strictly: unknown, repeated or wrong-case keys,
+invalid UTF-8 and trailing data are refused.
+
+```json
+{
+  "format": 1,
+  "name": "web",
+  "class": "worker",
+  "version": 3,
+  "values": [
+    {"name": "listen", "type": "ipv4-in-cidr", "cidr": "192.0.2.0/24"},
+    {"name": "host", "type": "hostname-under-suffix", "suffix": "example.com"},
+    {"name": "port", "type": "port"}
+  ],
+  "steps": [
+    {"id": "account", "action": "account.ensure",
+     "account": {"name": "fleet-web", "home": "/var/lib/fleet/web"}},
+    {"id": "conf", "action": "file.put",
+     "file": {"path": "/etc/fleet/web.conf", "mode": "0640", "owner": "fleet-web",
+              "template": "conf", "content": "listen={{listen}}:{{port}}\nhost={{host}}\n",
+              "sha256": "<hex sha256 of content>"}},
+    {"id": "unit", "action": "unit.put",
+     "unit": {"name": "fleet-web.service", "description": "Web", "user": "fleet-web",
+              "exec": ["/opt/fleet/web/bin/web", "--config", "/etc/fleet/web.conf"],
+              "environment": [{"name": "MODE", "value": "production"}],
+              "restart": "on-failure", "credentials": []}},
+    {"id": "enable", "action": "unit.enable", "name": "fleet-web.service"},
+    {"id": "restart", "action": "unit.restart", "name": "fleet-web.service"}
+  ]
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `format` | `1`. Any other format is refused. |
+| `name` | `[a-z][a-z0-9-]{0,31}` |
+| `class` | a machine class, as at enrollment |
+| `version` | an integer from 1 to 2^31 |
+| `values` | at most 16 declarations; names `[a-z][a-z0-9_]{0,31}`, each once |
+| `steps` | 1 to 64 steps; ids `[a-z][a-z0-9-]{0,31}`, each once |
+
+Each step sets exactly the one field its action takes: `file`, `account`, `unit` or `name`.
+
+## Signature
+
+The owner signs the exact recipe bytes with an Ed25519 SSH key:
+
+```sh
+ssh-keygen -Y sign -f owner_key -n fleet-recipe recipe.json   # writes recipe.json.sig
+```
+
+The signature is the armored `-----BEGIN SSH SIGNATURE-----` block, at most 4 KiB. The daemon
+checks it with its own verifier (SSHSIG, Ed25519 keys only, hash `sha512` or `sha256`, namespace
+`fleet-recipe`). A signature made for another namespace, by another key or over other bytes is
+refused.
+
+The keys the daemon trusts are built into the binary from `internal/recipe/owner_keys.pub`, one
+`ssh-ed25519 <base64> [comment]` line each. The file in this repository holds no key, so a build
+from it does not offer `recipe.apply` and refuses every recipe with `no_owner_key`. Nothing at run
+time can add a key.
+
+## Values
+
+Each declared value has a type and a grammar. Fleet must supply exactly the declared values, each
+in its one canonical spelling, at most 253 bytes:
+
+| Type | Parameter | Accepts |
+| --- | --- | --- |
+| `ipv4-in-cidr` | `cidr`, such as `192.0.2.0/24` | a dotted IPv4 address inside the range |
+| `hostname-under-suffix` | `suffix`, such as `example.com` | a lower-case host name strictly below the suffix |
+| `port` | none | 1 to 65535, no leading zero or sign |
+
+Values go into file content only, never into paths, account or unit names, command lines or URLs.
+Unit fields take no values at all. A `file.put` step names a template format:
+
+- `none`: the content is written as it is; `{{` has no meaning.
+- `conf`: each `{{name}}` is a slot for a declared value, which may hold only `A-Z a-z 0-9 . _ -`.
+  A value that could end a line, start a comment, quote or expand is refused.
+- `json`: each slot sits inside a JSON string and the value is escaped as the inside of one.
+
+In `conf` and `json` every `{{` must open a slot naming a declared value. `sha256` is the hex
+SHA-256 of `content` as written in the recipe, before any substitution.
+
+## Rules
+
+An apply is checked in this order. Nothing on the machine changes until every check has passed,
+and each refusal is the error code `refused` with the fixed word shown.
+
+1. The platform applies recipes (`unsupported`) and the build has an owner key (`no_owner_key`).
+2. The command carries a seq (`seq_required`).
+3. No other apply is running, in this process or another (`apply_running`, code `busy`). A mutex
+   and a non-blocking `flock` on `recipes.lock` in the state directory guard this.
+4. The recipe state file reads (`state_error`).
+5. The command's seq is above every seq accepted before (`replayed`). The seq is then stored, so a
+   command is used at most once even if a later check refuses it.
+6. The args are well formed (`bad_args`).
+7. The signature checks against an owner key (`bad_signature`).
+8. The signed bytes are a valid recipe for this daemon (`bad_recipe`).
+9. The recipe's class is the machine's class (`wrong_class`).
+10. The version is not below the highest version of this recipe tried before (`rollback`). The
+    same version may be applied again.
+11. Every value matches its declaration and renders into its slots (`bad_values`).
+
+Before the agent hands a command to the recipe engine it has already checked that Fleet signed it,
+for this machine and session, and that it has not expired (`expired`). An expired command does not
+spend its seq.
+
+## Actions
+
+Each action looks at the machine first and changes only what differs, so running it again changes
+nothing. A step reports only its status (`changed`, `unchanged` or `failed`) and, for the actions
+that write a file, the SHA-256 of the file now in place. A failure is a fixed word: `symlink`,
+`not_directory`, `not_regular`, `unsafe_directory`, `missing_parent`, `io`, `no_account`,
+`account_mismatch`, `timeout` or `system`.
+
+### file.put
+
+Writes one file under `/etc/fleet/` or `/opt/fleet/<recipe>/`.
+
+- The path is absolute and clean, at most 16 components of `[A-Za-z0-9_][A-Za-z0-9._-]*`.
+- The mode is four octal digits with no setuid, setgid or sticky bit, and no write bit for others.
+- The owner is `root` or an account an earlier `account.ensure` step of the recipe makes.
+- The path is walked one component at a time with `openat` and `O_NOFOLLOW`, so no symbolic link
+  is followed anywhere. Every directory walked through must be owned by root and not writable by
+  group or others. `/etc` or `/opt` must exist; directories below them are made, `0755` and owned
+  by root.
+- The file is written to a temporary name in the same directory, owned, moded and synced, then
+  renamed over the target, and the directory is synced. A temporary file left by a crash is
+  removed by the next write. Anything at the target that is not a regular file is refused.
+
+Unit files are written only by `unit.put`, so its hardening cannot be left out.
+
+### account.ensure
+
+Makes a system account `fleet-<name>` with its own group, no other group, the system's nologin
+shell and the given home, which must lie under `/opt/fleet/` or `/var/lib/fleet/`. The home is
+not created. An account of that name that already exists is never changed: if it is uid or gid 0,
+has a login shell, is in another group or has another home, the step fails with
+`account_mismatch`.
+
+### unit.put
+
+Writes `/etc/systemd/system/fleet-<name>.service`, mode `0644`, owned by root, built from typed
+fields; nothing in it is substituted.
+
+- `user`: an account an earlier step makes; never root. The group is the account's own.
+- `exec`: an absolute path under `/opt/fleet/<recipe>/`, then at most 31 arguments. Each word is
+  quoted, with `%` and `$` doubled so systemd expands no specifier or variable.
+- `environment`: at most 32 entries, names `[A-Z_][A-Z0-9_]*`, quoted, `%` doubled.
+- `restart`: `no`, `on-failure` or `always`.
+- `credentials`: reserved and must be empty.
+- Every field is printable ASCII, so no field can add a line.
+
+Every unit gets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
+`PrivateTmp=yes` and empty `CapabilityBoundingSet=` and `AmbientCapabilities=`, after the
+recipe's own lines.
+
+### unit.enable
+
+Runs `systemctl daemon-reload`, then enables the unit if it is not enabled. The unit must be one an
+earlier `unit.put` step of the recipe writes.
+
+### unit.restart
+
+Restarts a unit an earlier `unit.put` step writes, after a `daemon-reload`, when any of these
+holds; otherwise it is `unchanged`:
+
+- an earlier step of this apply changed something;
+- this exact recipe and values never got past this step (an apply stopped by a crash after its
+  changes but before the restart restarts on the next run);
+- the unit is not active.
+
+Commands are run with a fixed environment (`PATH`, `LC_ALL=C`, no pager, no colour), from `/`,
+with every name after `--`. Each step has its own deadline, two minutes by default, and is not cut
+off when the session ends; the apply stops between steps with `interrupted` instead.
+
+## State and crash safety
+
+The daemon keeps `recipes.json` in its state directory, written atomically, mode `0600`:
+
+```json
+{"recipes":{"web":{"hash":"<hex>","step":4,"version":3}},"seq":17,"version":1}
+```
+
+- `seq`: the highest command seq accepted.
+- per recipe: the highest version tried, the hash of the last attempt, and the last step of that
+  attempt that finished (`-1` for none).
+
+The hash is the hex SHA-256 of the SHA-256 of the recipe bytes followed by the canonical JSON of
+the values. No value or file content is stored. A damaged or unknown state file refuses every
+apply with `state_error`; it is never reset on its own.
+
+The record is stored before the first step and after each step. Each action is idempotent and
+every write is atomic, so if the daemon is killed at any instant, applying the same recipe again
+converges on the same machine, and the restart rule above makes sure a pending restart is not
+lost.
+
+## Wire messages
+
+The action is `recipe.apply@1`. The daemon lists it in its hello only when it can apply recipes
+and has an owner key.
+
+### Command
+
+A `recipe.apply` command is signed by the server like every command and carries `seq` above 0. It
+is the only action that may: a read-only command has `seq` 0, and a command with any other action
+and a seq is refused. Fleet keeps one increasing counter per machine; the daemon accepts a seq
+only if it is above every seq it accepted before, on any session.
+
+Args (`proto.RecipeApplyArgs`):
+
+```json
+{"recipe": "<base64 of the exact signed bytes>",
+ "signature": "-----BEGIN SSH SIGNATURE-----\n...\n-----END SSH SIGNATURE-----\n",
+ "values": {"listen": "192.0.2.10", "host": "www.example.com", "port": "8080"}}
+```
+
+### Step reports
+
+As each step finishes the daemon sends a `recipe_step` message, before the command's result. Its
+body is `proto.SignedRecipeStep`, signed with the machine key under the purpose `recipe-step`:
+
+```json
+{"step": {"machine": "<id>", "session": "<id>", "command": "<command id>",
+          "recipe": "web", "version": 3, "hash": "<hex>",
+          "status": {"index": 1, "step": "conf", "action": "file.put",
+                     "status": "changed", "sha256": "<hex>"}},
+ "sig": "<base64>"}
+```
+
+`error` is set, to one fixed word, exactly when `status` is `failed`. The server checks the report
+with the machine's pinned key for the session it arrived on (`proto.VerifyRecipeStep`).
+
+### Result
+
+The result is a signed result as for every command.
+
+- Refused before any step: `ok` false, error code `refused` (or `busy` for `apply_running`), one
+  of the words above, no data.
+- Every step finished: `ok` true, data `proto.RecipeApplyResult` with `done` true.
+- A step failed, or the apply stopped between steps: error code `failed`, message `step_failed` or
+  `interrupted`, and the same data with `done` false and the steps that ran.
+
+```json
+{"recipe": "web", "version": 3, "hash": "<hex>", "done": true,
+ "steps": [{"index": 0, "step": "account", "action": "account.ensure", "status": "unchanged"}]}
+```
+
+A command sent again with the same id gets its first result back and is not run again.

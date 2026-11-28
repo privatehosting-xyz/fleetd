@@ -29,6 +29,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/install"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
+	"github.com/privatehosting-xyz/fleetd/internal/recipe"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -221,7 +222,8 @@ func (e *env) run(ctx context.Context, args []string) int {
 			f.Sandbox = sandbox
 			return f
 		},
-		Logger: log,
+		Logger:  log,
+		Recipes: recipeEngine(log, dir, enr.Class),
 	}
 	if e.agentConfig != nil {
 		e.agentConfig(&cfg)
@@ -476,4 +478,22 @@ func (e *env) uninstall(ctx context.Context, args []string) int {
 		fmt.Fprintln(e.stdout, "fleetd is removed; remove the machine in Fleet too")
 	}
 	return exitOK
+}
+
+// recipeEngine returns the engine for recipe.apply. It fails closed: with no owner key built in,
+// or a malformed key file, it trusts no key and refuses every recipe; where recipes are not
+// applied (anything but Linux) it refuses every recipe as unsupported.
+func recipeEngine(log *slog.Logger, dir state.Dir, class string) *recipe.Engine {
+	keys, err := recipe.EmbeddedOwnerKeys()
+	if err != nil {
+		log.Error("owner keys built into this binary are malformed; refusing every recipe", "err", err)
+		keys = nil
+	}
+	sys, err := recipe.NewSystem()
+	if err != nil && !errors.Is(err, recipe.ErrUnsupported) {
+		log.Warn("recipes disabled", "err", err)
+	}
+	return recipe.NewEngine(recipe.Config{
+		OwnerKeys: keys, Class: class, Store: dir, System: sys, LockPath: dir.RecipeLockPath(), Logger: log,
+	})
 }

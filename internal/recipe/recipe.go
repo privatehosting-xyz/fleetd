@@ -1,0 +1,418 @@
+// Package recipe applies owner-signed recipes: ordered steps, each one of a fixed set of typed
+// actions compiled into the daemon. The owner signs a recipe with an SSH key whose public half is
+// built into the binary; Fleet only chooses which signed recipe to apply and supplies the typed
+// values the recipe declares. A Fleet server that is not trustworthy can therefore make the
+// daemon do only what the owner signed. See docs/recipes.md.
+package recipe
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/privatehosting-xyz/fleetd/proto"
+)
+
+// FormatVersion is the recipe format this package reads.
+const FormatVersion = 1
+
+// Limits on a recipe.
+const (
+	MaxSteps      = 64
+	MaxValues     = 16
+	MaxExecArgs   = 32
+	MaxEnv        = 32
+	MaxPathLen    = 512
+	MaxPathDepth  = 16
+	maxVersion    = 1 << 31
+	maxLiteralLen = 1024
+)
+
+// Action names.
+const (
+	ActFilePut       = "file.put"
+	ActAccountEnsure = "account.ensure"
+	ActUnitPut       = "unit.put"
+	ActUnitEnable    = "unit.enable"
+	ActUnitRestart   = "unit.restart"
+)
+
+// Value types.
+const (
+	TypeIPv4InCIDR          = "ipv4-in-cidr"
+	TypeHostnameUnderSuffix = "hostname-under-suffix"
+	TypePort                = "port"
+)
+
+// Template formats of file.put content.
+const (
+	TemplateNone = "none" // literal content, never substituted
+	TemplateConf = "conf" // line-based config; a value may hold only [A-Za-z0-9._-]
+	TemplateJSON = "json" // a slot sits inside a JSON string; the value is JSON-escaped
+)
+
+// Recipe is a parsed, checked recipe file.
+type Recipe struct {
+	Format  int         `json:"format"`
+	Name    string      `json:"name"`
+	Class   string      `json:"class"`
+	Version int         `json:"version"`
+	Values  []ValueDecl `json:"values"`
+	Steps   []Step      `json:"steps"`
+}
+
+// ValueDecl declares one value Fleet must supply. CIDR is set for ipv4-in-cidr, Suffix for
+// hostname-under-suffix, neither for port.
+type ValueDecl struct {
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	CIDR   string `json:"cidr,omitempty"`
+	Suffix string `json:"suffix,omitempty"`
+}
+
+// Step is one step. Exactly the field its action takes is set.
+type Step struct {
+	ID      string       `json:"id"`
+	Action  string       `json:"action"`
+	File    *FileSpec    `json:"file,omitempty"`
+	Account *AccountSpec `json:"account,omitempty"`
+	Unit    *UnitSpec    `json:"unit,omitempty"`
+	Name    string       `json:"name,omitempty"` // unit.enable and unit.restart: the unit
+}
+
+// FileSpec is the argument of file.put.
+type FileSpec struct {
+	Path     string `json:"path"`
+	Mode     string `json:"mode"`  // four octal digits, such as "0644"
+	Owner    string `json:"owner"` // "root" or an account an earlier account.ensure step made
+	Template string `json:"template"`
+	Content  string `json:"content"`
+	SHA256   string `json:"sha256"` // of Content as written in the recipe, before substitution
+}
+
+// AccountSpec is the argument of account.ensure.
+type AccountSpec struct {
+	Name string `json:"name"`
+	Home string `json:"home"`
+}
+
+// UnitSpec is the argument of unit.put. The unit file is built from these fields; nothing in it is
+// substituted.
+type UnitSpec struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	User        string   `json:"user"`
+	Exec        []string `json:"exec"`
+	Environment []EnvVar `json:"environment"`
+	Restart     string   `json:"restart"`
+	// Credentials is reserved for a later release and must be empty.
+	Credentials []string `json:"credentials"`
+}
+
+// EnvVar is one Environment= entry of a unit.
+type EnvVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+var (
+	valueNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+	accountRe   = regexp.MustCompile(`^fleet-[a-z0-9][a-z0-9-]{0,24}$`)
+	unitRe      = regexp.MustCompile(`^fleet-[a-z0-9][a-z0-9-]{0,47}\.service$`)
+	componentRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	modeRe      = regexp.MustCompile(`^0[0-7]{3}$`)
+	envNameRe   = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
+	labelRe     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
+
+// Roots that file.put and unit.put may write under. Fixed is how many leading path components
+// must already exist; the rest may be made.
+const (
+	rootEtcFleet = "/etc/fleet"
+	rootOpt      = "/opt/fleet"
+	rootUnits    = "/etc/systemd/system"
+	rootVarLib   = "/var/lib/fleet"
+)
+
+// Parse checks recipe bytes. It reads strict JSON: unknown, duplicate or wrong-case keys, invalid
+// UTF-8 and trailing data are refused.
+func Parse(data []byte) (*Recipe, error) {
+	if len(data) == 0 || len(data) > proto.MaxRecipeBytes {
+		return nil, errors.New("recipe: empty or too large")
+	}
+	var r Recipe
+	if err := proto.UnmarshalStrict(data, &r); err != nil {
+		return nil, fmt.Errorf("recipe: %w", err)
+	}
+	if err := r.check(); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (r *Recipe) check() error {
+	switch {
+	case r.Format != FormatVersion:
+		return fmt.Errorf("recipe: format %d not supported", r.Format)
+	case !proto.ValidRecipeName(r.Name):
+		return errors.New("recipe: bad name")
+	case !proto.ValidClass(r.Class):
+		return errors.New("recipe: bad class")
+	case r.Version < 1 || r.Version > maxVersion:
+		return errors.New("recipe: bad version")
+	case len(r.Values) > MaxValues:
+		return errors.New("recipe: too many values")
+	case len(r.Steps) == 0 || len(r.Steps) > MaxSteps:
+		return errors.New("recipe: no steps or too many")
+	}
+	decl := map[string]ValueDecl{}
+	for _, v := range r.Values {
+		if _, dup := decl[v.Name]; dup || !valueNameRe.MatchString(v.Name) {
+			return fmt.Errorf("recipe: bad or repeated value name %q", v.Name)
+		}
+		if err := v.check(); err != nil {
+			return err
+		}
+		decl[v.Name] = v
+	}
+	ids := map[string]bool{}
+	accounts := map[string]bool{}
+	units := map[string]bool{}
+	paths := map[string]bool{}
+	for i, s := range r.Steps {
+		if !proto.ValidStepID(s.ID) || ids[s.ID] {
+			return fmt.Errorf("recipe: step %d: bad or repeated id", i)
+		}
+		ids[s.ID] = true
+		if err := s.check(r.Name, decl, accounts, units, paths); err != nil {
+			return fmt.Errorf("recipe: step %s: %w", s.ID, err)
+		}
+	}
+	return nil
+}
+
+func (v ValueDecl) check() error {
+	switch v.Type {
+	case TypeIPv4InCIDR:
+		p, err := netip.ParsePrefix(v.CIDR)
+		if err != nil || !p.Addr().Is4() || p.Masked() != p || v.Suffix != "" {
+			return fmt.Errorf("recipe: value %s: bad cidr", v.Name)
+		}
+	case TypeHostnameUnderSuffix:
+		if !validHostname(v.Suffix) || v.CIDR != "" {
+			return fmt.Errorf("recipe: value %s: bad suffix", v.Name)
+		}
+	case TypePort:
+		if v.CIDR != "" || v.Suffix != "" {
+			return fmt.Errorf("recipe: value %s: port takes no parameters", v.Name)
+		}
+	default:
+		return fmt.Errorf("recipe: value %s: unknown type", v.Name)
+	}
+	return nil
+}
+
+func (s Step) check(recipe string, decl map[string]ValueDecl, accounts, units, paths map[string]bool) error {
+	set := 0
+	if s.File != nil {
+		set++
+	}
+	if s.Account != nil {
+		set++
+	}
+	if s.Unit != nil {
+		set++
+	}
+	if s.Name != "" {
+		set++
+	}
+	if set != 1 {
+		return errors.New("must set exactly the field its action takes")
+	}
+	switch s.Action {
+	case ActFilePut:
+		if s.File == nil {
+			return errors.New("file.put takes file")
+		}
+		if err := s.File.check(recipe, decl, accounts); err != nil {
+			return err
+		}
+		if paths[s.File.Path] {
+			return errors.New("path written twice")
+		}
+		paths[s.File.Path] = true
+	case ActAccountEnsure:
+		if s.Account == nil {
+			return errors.New("account.ensure takes account")
+		}
+		if err := s.Account.check(); err != nil {
+			return err
+		}
+		accounts[s.Account.Name] = true
+	case ActUnitPut:
+		if s.Unit == nil {
+			return errors.New("unit.put takes unit")
+		}
+		if err := s.Unit.check(recipe, accounts); err != nil {
+			return err
+		}
+		units[s.Unit.Name] = true
+	case ActUnitEnable, ActUnitRestart:
+		if !unitRe.MatchString(s.Name) || !units[s.Name] {
+			return errors.New("names a unit no earlier unit.put step writes")
+		}
+	default:
+		return errors.New("unknown action")
+	}
+	return nil
+}
+
+func (f *FileSpec) check(recipe string, decl map[string]ValueDecl, accounts map[string]bool) error {
+	if _, err := filePathRoot(recipe, f.Path); err != nil {
+		return err
+	}
+	if _, err := parseMode(f.Mode); err != nil {
+		return err
+	}
+	if f.Owner != "root" && !accounts[f.Owner] {
+		return errors.New("owner must be root or an account an earlier step ensures")
+	}
+	sum := sha256.Sum256([]byte(f.Content))
+	if f.SHA256 != hex.EncodeToString(sum[:]) {
+		return errors.New("sha256 does not match the content")
+	}
+	_, err := parseTemplate(f.Template, f.Content, decl)
+	return err
+}
+
+func (a *AccountSpec) check() error {
+	if !accountRe.MatchString(a.Name) {
+		return errors.New("account name must start with fleet-")
+	}
+	if !under(a.Home, rootOpt) && !under(a.Home, rootVarLib) {
+		return errors.New("account home must be under /opt/fleet/ or /var/lib/fleet/")
+	}
+	return checkPathSyntax(a.Home)
+}
+
+func (u *UnitSpec) check(recipe string, accounts map[string]bool) error {
+	switch {
+	case !unitRe.MatchString(u.Name):
+		return errors.New("unit name must be fleet-<name>.service")
+	case !accounts[u.User]:
+		return errors.New("unit user must be an account an earlier step ensures")
+	case !unitText(u.Description, 256) || u.Description == "":
+		return errors.New("bad unit description")
+	case len(u.Exec) == 0 || len(u.Exec) > MaxExecArgs:
+		return errors.New("bad exec")
+	case len(u.Environment) > MaxEnv:
+		return errors.New("too many environment entries")
+	case len(u.Credentials) != 0:
+		return errors.New("credentials are not supported yet")
+	}
+	switch u.Restart {
+	case "no", "on-failure", "always":
+	default:
+		return errors.New("restart must be no, on-failure or always")
+	}
+	if err := checkPathSyntax(u.Exec[0]); err != nil || !under(u.Exec[0], rootOpt+"/"+recipe) {
+		return errors.New("exec path must be under /opt/fleet/<recipe>/")
+	}
+	for _, a := range u.Exec[1:] {
+		if !unitText(a, maxLiteralLen) {
+			return errors.New("bad exec argument")
+		}
+	}
+	seen := map[string]bool{}
+	for _, e := range u.Environment {
+		if !envNameRe.MatchString(e.Name) || seen[e.Name] || !unitText(e.Value, maxLiteralLen) {
+			return errors.New("bad environment entry")
+		}
+		seen[e.Name] = true
+	}
+	return nil
+}
+
+// unitText reports whether s is printable ASCII, at most max bytes. Control characters, and so
+// newlines, can never reach a unit file.
+func unitText(s string, max int) bool {
+	if len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// parseMode reads four octal digits. Set-user-id, set-group-id and sticky bits, and files any
+// user may write, are refused.
+func parseMode(s string) (uint32, error) {
+	if !modeRe.MatchString(s) {
+		return 0, errors.New("mode must be four octal digits with no setuid, setgid or sticky bit")
+	}
+	m, _ := strconv.ParseUint(s, 8, 32)
+	if m&0o002 != 0 {
+		return 0, errors.New("mode must not let any user write the file")
+	}
+	return uint32(m), nil
+}
+
+// checkPathSyntax requires an absolute, clean path of plain components.
+func checkPathSyntax(p string) error {
+	if len(p) > MaxPathLen || !strings.HasPrefix(p, "/") || path.Clean(p) != p {
+		return errors.New("path must be absolute and clean")
+	}
+	comps := strings.Split(p[1:], "/")
+	if len(comps) > MaxPathDepth {
+		return errors.New("path too deep")
+	}
+	for _, c := range comps {
+		if !componentRe.MatchString(c) {
+			return fmt.Errorf("path component %q not allowed", c)
+		}
+	}
+	return nil
+}
+
+// under reports whether p lies strictly below dir.
+func under(p, dir string) bool { return strings.HasPrefix(p, dir+"/") && len(p) > len(dir)+1 }
+
+// filePathRoot checks a file.put path and returns how many of its leading components must
+// already exist. file.put may write under /etc/fleet/ and /opt/fleet/<recipe>/. Units under
+// /etc/systemd/system/ are written by unit.put only, so the hardening it adds cannot be bypassed.
+func filePathRoot(recipe, p string) (int, error) {
+	if err := checkPathSyntax(p); err != nil {
+		return 0, err
+	}
+	switch {
+	case under(p, rootEtcFleet):
+		return 1, nil // /etc must exist
+	case under(p, rootOpt+"/"+recipe):
+		return 1, nil // /opt must exist
+	}
+	return 0, errors.New("path is outside /etc/fleet/ and /opt/fleet/<recipe>/")
+}
+
+// unitPath returns the path of a unit file and how many leading components must exist.
+func unitPath(name string) (string, int) { return rootUnits + "/" + name, 3 }
+
+func validHostname(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(s, ".") {
+		if !labelRe.MatchString(l) {
+			return false
+		}
+	}
+	return true
+}

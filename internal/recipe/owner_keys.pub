@@ -1,0 +1,5 @@
+# Owner public keys that may sign recipes: one OpenSSH "ssh-ed25519 <base64> [comment]" line
+# each. Lines starting with # and blank lines are ignored. This file is built into the fleetd
+# binary; the daemon trusts no other key for recipes, and with no key here it refuses every recipe.
+#
+# This tree holds no key, so builds from it apply no recipe.

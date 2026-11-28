@@ -24,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
+	"github.com/privatehosting-xyz/fleetd/internal/recipe"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
@@ -56,6 +57,11 @@ type Config struct {
 
 	// OnSession, if set, is called with the session id after each Welcome.
 	OnSession func(session string)
+
+	// Recipes applies recipe.apply commands. Nil means the daemon does not know the action.
+	Recipes *recipe.Engine
+	// ApplyTimeout bounds one recipe.apply; default 15m. A step that has started is let finish.
+	ApplyTimeout time.Duration
 }
 
 func (c *Config) defaults() {
@@ -84,6 +90,7 @@ func (c *Config) defaults() {
 	def(&c.MaxHeartbeat, 120*time.Second)
 	def(&c.HandshakeTimeout, 15*time.Second)
 	def(&c.ActionTimeout, 30*time.Second)
+	def(&c.ApplyTimeout, 15*time.Minute)
 	if c.Workers <= 0 {
 		c.Workers = 2
 	}
@@ -119,8 +126,20 @@ func (c *Config) platform() proto.Platform {
 	return proto.Platform{Daemon: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}
 }
 
-// Actions are the actions this daemon runs, as listed in the hello.
+// Actions are the read-only actions this daemon runs, as listed in the hello.
 var Actions = []string{proto.ActionRef(proto.ActionPing, 1), proto.ActionRef(proto.ActionFacts, 1)}
+
+var refRecipeApply = proto.ActionRef(proto.ActionRecipeApply, 1)
+
+// actions lists Actions, and recipe.apply@1 when this daemon applies recipes: on Linux, with an
+// owner key built in.
+func (c *Config) actions() []string {
+	out := append([]string(nil), Actions...)
+	if c.Recipes != nil && c.Recipes.Advertise() {
+		out = append(out, refRecipeApply)
+	}
+	return out
+}
 
 // Agent runs the connection.
 type Agent struct {
@@ -263,7 +282,7 @@ func (a *Agent) handshake(ctx context.Context, c *conn) (proto.Welcome, error) {
 	if err != nil {
 		return w, err
 	}
-	h := proto.Hello{Protocol: proto.Version, Machine: a.cfg.Machine, Nonce: n, Platform: a.cfg.platform(), Actions: Actions}
+	h := proto.Hello{Protocol: proto.Version, Machine: a.cfg.Machine, Nonce: n, Platform: a.cfg.platform(), Actions: a.cfg.actions()}
 	if err := c.send(ctx, proto.TypeHello, h); err != nil {
 		return w, err
 	}
@@ -484,7 +503,8 @@ func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<
 		return nil // still running; the result will be sent once
 	}
 	s.mu.Unlock()
-	if cmd.Seq != 0 {
+	// Only recipe.apply changes the machine, so only it may carry a seq; the engine checks it.
+	if cmd.Seq != 0 && (proto.ActionRef(cmd.Action, cmd.Version) != refRecipeApply || s.a.cfg.Recipes == nil) {
 		return s.reply(ctx, cmd.ID, nil, &proto.ResultError{Code: proto.ErrCodeRefused, Message: "commands that change the machine are not supported"})
 	}
 	s.mu.Lock()
@@ -531,15 +551,44 @@ func safeID(id string) string {
 }
 
 func (s *session) runCommand(ctx context.Context, cmd proto.Command) {
-	actx, cancel := context.WithTimeout(ctx, s.a.cfg.ActionTimeout)
-	defer cancel()
-	data, rerr := s.a.do(actx, cmd)
+	var data json.RawMessage
+	var rerr *proto.ResultError
+	if proto.ActionRef(cmd.Action, cmd.Version) == refRecipeApply && s.a.cfg.Recipes != nil {
+		actx, cancel := context.WithTimeout(ctx, s.a.cfg.ApplyTimeout)
+		data, rerr = s.applyRecipe(actx, cmd)
+		cancel()
+	} else {
+		actx, cancel := context.WithTimeout(ctx, s.a.cfg.ActionTimeout)
+		data, rerr = s.a.do(actx, cmd)
+		cancel()
+	}
 	if ctx.Err() != nil {
 		return // the session is gone; this result belongs to it and is dropped
 	}
 	if err := s.reply(ctx, cmd.ID, data, rerr); err != nil {
 		s.a.cfg.Logger.Warn("sending result", "id", cmd.ID, "err", err)
 	}
+}
+
+// applyRecipe runs a recipe.apply command, sending a signed step report as each step finishes,
+// before the result.
+func (s *session) applyRecipe(ctx context.Context, cmd proto.Command) (json.RawMessage, *proto.ResultError) {
+	report := func(name string, version int, hash string, st proto.RecipeStepStatus) {
+		if ctx.Err() != nil {
+			return
+		}
+		ss, err := proto.SignRecipeStep(s.a.cfg.Key, proto.RecipeStep{
+			Machine: s.a.cfg.Machine, Session: s.id, Command: cmd.ID,
+			Recipe: name, Version: version, Hash: hash, Status: st,
+		})
+		if err == nil {
+			err = s.c.send(ctx, proto.TypeRecipeStep, ss)
+		}
+		if err != nil {
+			s.a.cfg.Logger.Warn("sending recipe step", "id", cmd.ID, "err", err)
+		}
+	}
+	return s.a.cfg.Recipes.Apply(ctx, recipe.Request{Seq: cmd.Seq, Args: cmd.Args}, report)
 }
 
 // resultRoom leaves space in a message for the envelope and signature around the data.

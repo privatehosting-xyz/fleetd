@@ -22,8 +22,13 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   on a signed "removed" from the server.
 - **Commands.** Every command is signed by the server identity, bound to this machine, this
   session and an expiry, and names an action and its version. Unknown fields, unknown actions and
-  oversized messages are refused. There are two read-only actions so far: `daemon.ping@1` and
-  `facts.report@1`.
+  oversized messages are refused. There are two read-only actions, `daemon.ping@1` and
+  `facts.report@1`, and one that changes the machine, `recipe.apply@1`.
+- **Recipes.** A recipe is an owner-signed list of steps from a fixed set of actions (write a file
+  under `/etc/fleet/` or `/opt/fleet/`, make a `fleet-*` account, write, enable and restart a
+  hardened `fleet-*` unit). The owner's SSH keys are built into the binary; this repository holds
+  none, so its builds refuse every recipe. Fleet chooses which signed recipe to apply and supplies
+  only the typed values it declares. Linux only. See [docs/recipes.md](docs/recipes.md).
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
   and whether a container is unprivileged), which systemd sandbox the daemon runs under, and the
