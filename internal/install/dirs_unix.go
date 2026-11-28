@@ -180,11 +180,15 @@ func (o *Options) checkParent(d, next string) (int, error) {
 		return 0, fmt.Errorf("install: %s: %w", d, err)
 	}
 	if fi.Mode()&fs.ModeSymlink != 0 {
-		// macOS has /etc and /var as links into /private. The link must be root's; what it points
-		// to is checked like any directory here, and every directory above the binary and the
-		// state is checked again, links resolved, just before enrollment.
+		// macOS has /etc and /var as links into /private. The link must be root's, and so must
+		// every directory on the way to what it points to, none of them writable by others:
+		// otherwise whoever can write one of those can swap what the link leads to. The target
+		// itself is checked below like any directory.
 		if uid, _ := owner(fi); uid != o.trustedUID() {
 			return 0, fmt.Errorf("install: %s is a link owned by uid %d, not root; fleetd will not install under it", d, uid)
+		}
+		if err := o.checkLinkChain(d, full); err != nil {
+			return 0, err
 		}
 		if fi, err = os.Stat(full); err != nil {
 			return 0, fmt.Errorf("install: %s: %w", d, err)
@@ -193,15 +197,10 @@ func (o *Options) checkParent(d, next string) (int, error) {
 	if !fi.IsDir() {
 		return 0, fmt.Errorf("install: %s is not a directory", d)
 	}
-	uid, gid := owner(fi)
-	m := fi.Mode().Perm()
-	if uid != o.trustedUID() {
-		return 0, fmt.Errorf("install: %s is owned by uid %d, not root; fleetd will not install under a directory another user controls", d, uid)
+	if err := o.checkOwned(d, fi); err != nil {
+		return 0, err
 	}
-	if m&0o002 != 0 || (m&0o020 != 0 && gid != 0 && gid != o.trustedGID()) {
-		return 0, fmt.Errorf("install: %s (mode %o, group %d) can be written by users other than root; fleetd will not install under it", d, m, gid)
-	}
-	if m&0o001 == 0 {
+	if m := fi.Mode().Perm(); m&0o001 == 0 {
 		if o.adoptable(d, m, next) {
 			return dirAdopt, nil
 		}
@@ -210,26 +209,96 @@ func (o *Options) checkParent(d, next string) (int, error) {
 	return dirOK, nil
 }
 
+// checkOwned refuses the directory d unless root owns it and no other user can write it.
+func (o *Options) checkOwned(d string, fi fs.FileInfo) error {
+	uid, gid := owner(fi)
+	m := fi.Mode().Perm()
+	if uid != o.trustedUID() {
+		return fmt.Errorf("install: %s is owned by uid %d, not root; fleetd will not install under a directory another user controls", d, uid)
+	}
+	if m&0o002 != 0 || (m&0o020 != 0 && gid != 0 && gid != o.trustedGID()) {
+		return fmt.Errorf("install: %s (mode %o, group %d) can be written by users other than root; fleetd will not install under it", d, m, gid)
+	}
+	return nil
+}
+
+// checkLinkChain checks every directory on the way to what the link d (at full) resolves to, from
+// / down to the target's parent: each must be root's, not writable by others, and passable.
+func (o *Options) checkLinkChain(d, full string) error {
+	target, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return fmt.Errorf("install: %s: %w", d, err)
+	}
+	top := "/"
+	if o.Root != "" {
+		if top, err = filepath.EvalSymlinks(o.Root); err != nil {
+			return err
+		}
+		if !strings.HasPrefix(target, top+"/") {
+			return fmt.Errorf("install: %s leads out of the install tree, to %s", d, target)
+		}
+	}
+	var dirs []string
+	for p := filepath.Dir(target); ; p = filepath.Dir(p) {
+		if o.Root != "" && p == top {
+			break // a test tree: its own directory is the tests' temporary one
+		}
+		dirs = append(dirs, p)
+		if p == "/" {
+			break
+		}
+	}
+	slices.Reverse(dirs)
+	for _, p := range dirs {
+		name := p
+		if o.Root != "" {
+			name = strings.TrimPrefix(p, top)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return fmt.Errorf("install: %s: %w", d, err)
+		}
+		if err := o.checkOwned(name, fi); err != nil {
+			return fmt.Errorf("%w (on the way to what %s links to)", err, d)
+		}
+		if m := fi.Mode().Perm(); m&0o001 == 0 {
+			return fmt.Errorf("install: %s is mode %o, so the daemon user cannot pass through it on the way to what %s links to", name, m, d)
+		}
+	}
+	return nil
+}
+
 // adoptable reports whether the root-owned directory d, which others cannot pass through, is one an
 // earlier fleetd install made: those made their missing parents with the umask of install.sh, so
-// 0700. Such a directory is exactly 0700 and holds nothing but names on install's own paths (next,
-// and for /etc on macOS also newsyslog.d). It is then opened to 0755, which shows only those names.
+// 0700. Such a directory is exactly 0700 and everything under it, all the way down, is fleetd's
+// own: directories on the way to install's paths (themselves not links) and install's own files
+// and directories, whose contents are not looked into. It is then opened to 0755.
 func (o *Options) adoptable(d string, m fs.FileMode, next string) bool {
 	if m != 0o700 || next == "" {
 		return false
 	}
-	ours := map[string]bool{next: true}
-	for _, p := range o.ownPaths() {
-		if rest, ok := strings.CutPrefix(p, d+"/"); ok {
-			ours[strings.SplitN(rest, "/", 2)[0]] = true
-		}
-	}
 	entries, err := os.ReadDir(o.path(d))
-	if err != nil || len(entries) == 0 {
-		return false
-	}
+	return err == nil && len(entries) > 0 && o.onlyOurs(d, entries)
+}
+
+// onlyOurs reports whether the entries of the directory d, and recursively of every directory in
+// it that leads to one of install's paths, are all fleetd's own.
+func (o *Options) onlyOurs(d string, entries []fs.DirEntry) bool {
+	own := o.ownPaths()
+	l := o.Layout
+	ownDirs := []string{filepath.Dir(l.Binary), l.PolicyDir, l.StateDir, l.LogDir}
 	for _, e := range entries {
-		if !ours[e.Name()] {
+		p := filepath.Join(d, e.Name())
+		switch {
+		case slices.Contains(own, p) || slices.Contains(ownDirs, p):
+			continue // fleetd's own; what is in it is install's business, not this check's
+		case !slices.ContainsFunc(own, func(q string) bool { return strings.HasPrefix(q, p+"/") }):
+			return false // nothing of install's is under it
+		case e.Type() != fs.ModeDir:
+			return false // on install's way, but a link or a file
+		}
+		sub, err := os.ReadDir(o.path(p))
+		if err != nil || !o.onlyOurs(p, sub) {
 			return false
 		}
 	}

@@ -838,10 +838,84 @@ func TestParentsThroughLinks(t *testing.T) {
 	// A link to a directory others can write is refused like that directory.
 	_, o, _ = setup(t, Darwin)
 	os.MkdirAll(filepath.Join(o.Root, "private/etc"), 0o755)
+	os.Chmod(filepath.Join(o.Root, "private"), 0o755)
 	os.Chmod(filepath.Join(o.Root, "private/etc"), 0o777)
 	os.Symlink("private/etc", filepath.Join(o.Root, "etc"))
 	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "/etc (mode 777") {
 		t.Fatalf("link to 777: %v", err)
+	}
+
+	// A link to a good directory under one others can write is refused too: whoever can write
+	// /evil can swap /evil/local, and with it everything install puts under /usr/local.
+	h, o, _ = setup(t, Darwin)
+	for _, d := range []string{"/usr", "/evil", "/evil/local"} {
+		os.Mkdir(filepath.Join(o.Root, d), 0o755)
+		os.Chmod(filepath.Join(o.Root, d), 0o755)
+	}
+	os.Chmod(filepath.Join(o.Root, "/evil"), 0o777)
+	os.Symlink("../evil/local", filepath.Join(o.Root, "/usr/local"))
+	err := Install(context.Background(), o)
+	if err == nil || !strings.Contains(err.Error(), "/evil (mode 777") || !strings.Contains(err.Error(), "what /usr/local links to") {
+		t.Fatalf("link under 777: %v", err)
+	}
+	if len(h.ran) != 0 {
+		t.Fatalf("install went ahead: %q", h.commands())
+	}
+	// And so is one that the daemon user could not pass through on the way, or that leads out of
+	// the install tree.
+	os.Chmod(filepath.Join(o.Root, "/evil"), 0o750)
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "/evil is mode 750") {
+		t.Fatalf("link under 750: %v", err)
+	}
+	os.Remove(filepath.Join(o.Root, "/usr/local"))
+	os.Symlink(t.TempDir(), filepath.Join(o.Root, "/usr/local"))
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "leads out of the install tree") {
+		t.Fatalf("link out: %v", err)
+	}
+}
+
+// TestAdoptionLooksAllTheWayDown: a 0700 directory is opened only if everything under it, down to
+// install's own paths, is fleetd's.
+func TestAdoptionLooksAllTheWayDown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		build func(root string)
+		ok    bool
+	}{
+		"only fleetd's": {func(root string) {}, true},
+		"something else further down": {func(root string) {
+			os.Mkdir(filepath.Join(root, "/usr/local/bin"), 0o755)
+		}, false},
+		"something else next to fleetd's directory": {func(root string) {
+			os.WriteFile(filepath.Join(root, "/usr/local/libexec/other"), nil, 0o644)
+		}, false},
+		"a link on the way": {func(root string) {
+			os.Rename(filepath.Join(root, "/usr/local"), filepath.Join(root, "/real-local"))
+			os.Symlink("../real-local", filepath.Join(root, "/usr/local"))
+		}, false},
+		"anything inside fleetd's own directory": {func(root string) {
+			os.WriteFile(filepath.Join(root, "/usr/local/libexec/fleetd/fleetd.old"), nil, 0o644)
+		}, true},
+	} {
+		h, o, _ := setup(t, Darwin)
+		for _, d := range []string{"/usr", "/usr/local", "/usr/local/libexec", "/usr/local/libexec/fleetd"} {
+			os.Mkdir(filepath.Join(o.Root, d), 0o755)
+			os.Chmod(filepath.Join(o.Root, d), 0o755)
+		}
+		tc.build(o.Root)
+		os.Chmod(filepath.Join(o.Root, "/usr"), 0o700)
+		err := Install(context.Background(), o)
+		if tc.ok {
+			if err != nil || perm(t, o.Root, "/usr") != 0o755 {
+				t.Errorf("%s: not opened: %v", name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "/usr is mode 700") || len(h.ran) != 0 {
+			t.Errorf("%s: opened: %v", name, err)
+		}
+		if perm(t, o.Root, "/usr") != 0o700 {
+			t.Errorf("%s: mode changed", name)
+		}
 	}
 }
 
