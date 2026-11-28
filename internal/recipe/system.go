@@ -39,6 +39,11 @@ type System interface {
 	// CreateAccount makes a system account with its own group, a no-login shell, the given home
 	// (not created) and no other group.
 	CreateAccount(ctx context.Context, name, home string) error
+	// UnitLinked reports whether /etc/systemd/system/<unit> is a link to path. It is an error
+	// (errUnitExists) when something else is there.
+	UnitLinked(unit, path string) (bool, error)
+	// LinkUnit asks systemd to link the unit file at path into /etc/systemd/system/.
+	LinkUnit(ctx context.Context, path string) error
 	// NologinShell reports whether shell refuses logins.
 	NologinShell(shell string) bool
 	DaemonReload(ctx context.Context) error
@@ -60,6 +65,7 @@ type hostSystem struct {
 	useradd string
 	nologin string
 	systemd string // systemctl
+	sdrun   string // systemd-run
 	euid    func() int
 }
 
@@ -80,10 +86,11 @@ func newHostSystem(root string, run runner) (*hostSystem, error) {
 		useradd: firstExisting(root, "/usr/sbin/useradd", "/sbin/useradd", "/usr/bin/useradd"),
 		nologin: firstExisting(root, "/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin"),
 		systemd: firstExisting(root, "/usr/bin/systemctl", "/bin/systemctl"),
+		sdrun:   firstExisting(root, "/usr/bin/systemd-run", "/bin/systemd-run"),
 		euid:    os.Geteuid,
 	}
-	if s.systemd == "" || s.useradd == "" || s.nologin == "" {
-		return nil, errors.New("recipe: systemctl, useradd or nologin not found")
+	if s.systemd == "" || s.sdrun == "" || s.useradd == "" || s.nologin == "" {
+		return nil, errors.New("recipe: systemctl, systemd-run, useradd or nologin not found")
 	}
 	return s, nil
 }
@@ -183,11 +190,89 @@ func (s *hostSystem) mustRun(ctx context.Context, argv ...string) error {
 	return nil
 }
 
-// CreateAccount runs useradd with --no-log-init: the daemon's sandbox keeps /var/log read-only,
-// and the lastlog and faillog entries are not needed for an account with no login.
+// AccountUnitPrefix starts the name of the transient unit useradd runs in.
+const AccountUnitPrefix = "fleetd-account-"
+
+// AccountUnitSandbox is the sandbox of the transient unit useradd runs in, one directive a line.
+// The daemon passes it as properties of the unit; fleetd install also writes it as a drop-in for
+// every fleetd-account-*.service, named to sort after a container's own drop-ins, which would
+// otherwise turn some of it off (LXC's turns off NoNewPrivileges for every service).
+//
+// useradd may write /etc only: it writes the account files there under lock, temporary and
+// backup names and renames them over. It keeps:
+//   - CAP_CHOWN, to give the new files the owner of the old ones (/etc/shadow is root:shadow on
+//     some distributions);
+//   - CAP_DAC_OVERRIDE, to read and write /etc/shadow and /etc/gshadow, which some distributions
+//     keep at mode 0000;
+//   - CAP_FOWNER, to set the mode of those files.
+var AccountUnitSandbox = []string{
+	"ProtectSystem=strict",
+	"ReadWritePaths=/etc",
+	"ProtectHome=yes",
+	"PrivateTmp=yes",
+	"PrivateDevices=yes",
+	"PrivateNetwork=yes",
+	"NoNewPrivileges=yes",
+	"CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER",
+	"AmbientCapabilities=",
+	"RestrictAddressFamilies=AF_UNIX",
+	"RestrictNamespaces=yes",
+	"RestrictRealtime=yes",
+	"RestrictSUIDSGID=yes",
+	"LockPersonality=yes",
+	"MemoryDenyWriteExecute=yes",
+	"ProtectKernelTunables=yes",
+	"ProtectKernelModules=yes",
+	"ProtectKernelLogs=yes",
+	"ProtectControlGroups=yes",
+	"SystemCallArchitectures=native",
+	"SystemCallFilter=@system-service",
+	"SystemCallErrorNumber=EPERM",
+	"UMask=0022",
+}
+
+// CreateAccount runs useradd in a transient unit of its own: the daemon's sandbox cannot write
+// /etc. systemd-run starts the oneshot unit and waits for it to finish, and exits non-zero if
+// useradd fails. --wait is not used: it needs the D-Bus system bus, which the daemon does not see.
+// useradd runs with --no-log-init, so it writes nothing to /var/log, which its sandbox keeps
+// read-only, and the lastlog and faillog entries are not needed for an account with no login.
 func (s *hostSystem) CreateAccount(ctx context.Context, name, home string) error {
-	return s.mustRun(ctx, s.useradd, "--system", "--user-group", "--no-create-home", "--no-log-init",
-		"--home-dir", home, "--shell", s.nologin, "--", name)
+	return s.mustRun(ctx, accountArgv(s.sdrun, s.useradd, s.nologin, name, home)...)
+}
+
+func accountArgv(sdrun, useradd, nologin, name, home string) []string {
+	argv := []string{sdrun, "--quiet", "--collect", "--no-ask-password", "--service-type=oneshot",
+		"--unit=" + AccountUnitPrefix + name + ".service", "--description=fleetd: make account " + name}
+	for _, p := range AccountUnitSandbox {
+		argv = append(argv, "--property="+p)
+	}
+	return append(argv, "--", useradd, "--system", "--user-group", "--no-create-home", "--no-log-init",
+		"--home-dir", home, "--shell", nologin, "--", name)
+}
+
+func (s *hostSystem) UnitLinked(unit, path string) (bool, error) {
+	fi, err := os.Lstat(filepath.Join(s.root, rootSystemd, unit))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return false, errUnitExists
+	}
+	target, err := os.Readlink(filepath.Join(s.root, rootSystemd, unit))
+	if err != nil {
+		return false, err
+	}
+	if target != path {
+		return false, errUnitExists
+	}
+	return true, nil
+}
+
+func (s *hostSystem) LinkUnit(ctx context.Context, path string) error {
+	return s.mustRun(ctx, s.systemd, "link", "--", path)
 }
 
 func (s *hostSystem) DaemonReload(ctx context.Context) error {

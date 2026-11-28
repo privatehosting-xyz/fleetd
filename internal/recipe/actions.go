@@ -13,6 +13,7 @@ var (
 	errAccountMismatch = errors.New("account_mismatch")
 	errSystem          = errors.New("system")
 	errTimeout         = errors.New("timeout")
+	errUnitExists      = errors.New("unit_exists")
 )
 
 // runState is one apply in progress.
@@ -23,6 +24,10 @@ type runState struct {
 	changed bool // whether any step of this run changed the machine
 	tree    *fileTree
 	root    Account
+	// files are the fingerprints of the files this recipe wrote, by path (see fileTree.same);
+	// dirty is set when one changed and the state must be saved.
+	files map[string]string
+	dirty bool
 }
 
 // begin finds the owner of system files, which owns the directories file.put walks through.
@@ -60,7 +65,7 @@ func (r *runState) step(ctx context.Context, i int, s Step, content []byte) prot
 // word turns an error into its fixed word; anything unexpected becomes "system".
 func word(err error) string {
 	for _, w := range []error{errSymlink, errNotDirectory, errNotRegular, errUnsafeDir, errMissingParent, errIO,
-		errNoAccount, errAccountMismatch, errTimeout} {
+		errNoAccount, errAccountMismatch, errTimeout, errUnitExists} {
 		if errors.Is(err, w) {
 			return w.Error()
 		}
@@ -82,7 +87,8 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		}
 		mode, _ := parseMode(f.Mode)
 		fixed, _ := filePathRoot(r.recipe.Name, f.Path)
-		return r.tree.put(f.Path, fixed, fileState{data: content, mode: mode, uid: owner.UID, gid: owner.GID})
+		res, err := r.put(f.Path, fixed, fileState{data: content, mode: mode, uid: owner.UID, gid: owner.GID})
+		return res.changed, res.hash, err
 	case ActAccountEnsure:
 		return r.ensureAccount(ctx, s.Account)
 	case ActUnitPut:
@@ -93,8 +99,25 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		if user.UID == 0 {
 			return false, "", errAccountMismatch
 		}
-		p, fixed := unitPath(s.Unit.Name)
-		return r.tree.put(p, fixed, fileState{data: content, mode: 0o644, uid: r.root.UID, gid: r.root.GID})
+		p, fixed := unitPath(r.recipe.Name, s.Unit.Name)
+		res, err := r.put(p, fixed, fileState{data: content, mode: 0o644, uid: r.root.UID, gid: r.root.GID})
+		if err != nil {
+			return false, "", err
+		}
+		// The daemon cannot write /etc/systemd/system; systemd makes the link there itself. A unit
+		// of that name that is not this link (a file someone else put there) is left alone.
+		linked, err := sys.UnitLinked(s.Unit.Name, p)
+		if err != nil {
+			return false, "", err
+		}
+		if !linked {
+			r.e.at("link")
+			if err := sys.LinkUnit(ctx, p); err != nil {
+				return false, "", err
+			}
+			res.changed = true
+		}
+		return res.changed, res.hash, nil
 	case ActUnitEnable:
 		// Reload first, so systemd knows the unit file an earlier step wrote.
 		if err := sys.DaemonReload(ctx); err != nil {
@@ -119,6 +142,20 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		return true, "", sys.RestartUnit(ctx, s.Name)
 	}
 	return false, "", errSystem
+}
+
+// put writes one file, keeping its fingerprint for the next run.
+func (r *runState) put(p string, fixed int, want fileState) (putResult, error) {
+	want.known = r.files[p]
+	res, err := r.tree.put(p, fixed, want)
+	if err != nil {
+		return res, err
+	}
+	if r.files[p] != res.fp {
+		r.files[p] = res.fp
+		r.dirty = true
+	}
+	return res, nil
 }
 
 // owner resolves a file owner or unit user: root, or an account an earlier step ensured.

@@ -25,7 +25,10 @@ func execRunner(ctx context.Context, argv []string) ([]byte, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
+	// The daemon's root is a sandbox of its own, which systemctl would take for a chroot and then
+	// refuse to ask systemd anything; SYSTEMD_IN_CHROOT=0 tells it otherwise.
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0",
+		"SYSTEMD_IN_CHROOT=0"}
 	cmd.Dir = "/"
 	var out bytes.Buffer
 	cmd.Stdout = &out
