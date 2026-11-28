@@ -23,8 +23,8 @@ const maxCodeLen = 1024
 
 // Code is what an administrator hands to a new machine: where the server is, which identity key it
 // must have, and a single-use secret. It is printed as CodePrefix plus unpadded base64url of its
-// canonical JSON. The server keeps only values derived from the secret (see EnrollKeys), and the
-// code expires.
+// canonical JSON. The server keeps only values derived from the secret (see EnrollVerifier), and
+// the code expires.
 type Code struct {
 	URL         string `json:"url"` // https://fleet.example.com, no path beyond "/"
 	Fingerprint string `json:"fp"`  // Fingerprint of the server identity key
@@ -166,31 +166,43 @@ func VerifyEnrollChallenge(c Code, h EnrollHello, ch EnrollChallenge) (ed25519.P
 	return pub, nil
 }
 
-// The code secret itself never leaves the machine. Both sides derive two values from it: CodeID,
-// which names the code, and a MAC key. The server stores only those two. The daemon sends CodeID and
-// an HMAC-SHA256, under the MAC key, of the whole exchange: both nonces, the server identity, the
-// server URL from the code, the code id, the machine key and the facts. Anyone in the middle (a TLS
-// terminator, a relay) learns nothing that lets it enroll another key, and cannot swap the machine
-// key or facts in a request it relays.
+// The code secret itself never leaves the machine. Both sides derive two values from it, each under
+// its own label: CodeID, which names the code, and an Ed25519 code key. The server stores only CodeID
+// and the code key's public half, so what it holds cannot make a request; only the secret can. The
+// daemon sends CodeID and a signature by the code key over the whole exchange: both nonces, the
+// server identity, the server URL from the code, the code id, the machine key and the facts. Anyone
+// in the middle (a TLS terminator, a relay) learns nothing that lets it enroll another key, and
+// cannot swap the machine key or facts in a request it relays.
 
-// EnrollKeys derives the code id and the MAC key from a code secret.
-func EnrollKeys(secret []byte) (codeID, macKey []byte) {
-	derive := func(label string) []byte {
-		m := hmac.New(sha256.New, secret)
-		m.Write([]byte(signingPrefix + label))
-		return m.Sum(nil)
-	}
-	return derive("enroll-code-id"), derive("enroll-mac-key")
+// deriveEnroll returns HMAC-SHA256 of the domain-separated label under the code secret.
+func deriveEnroll(secret []byte, label string) []byte {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte(signingPrefix + label))
+	return m.Sum(nil)
 }
 
-// EnrollRequest sends the code id, the MAC that proves the daemon holds the code secret, and the
-// new machine key. Sig is made with the machine key, to prove the daemon holds it, over the same
-// exchange. The request claims no role or class: Fleet tied those to the code when it was issued.
+// EnrollKeys derives the code id and the code key from a code secret. Only the daemon needs the
+// private key; the server keeps the id and the public key (see EnrollVerifier).
+func EnrollKeys(secret []byte) (codeID []byte, codeKey ed25519.PrivateKey) {
+	return deriveEnroll(secret, "enroll-code-id"), ed25519.NewKeyFromSeed(deriveEnroll(secret, "enroll-code-key"))
+}
+
+// EnrollVerifier returns what the server stores when it issues a code: the code id and the public
+// half of the code key.
+func EnrollVerifier(secret []byte) (codeID []byte, codePub ed25519.PublicKey) {
+	id, k := EnrollKeys(secret)
+	return id, k.Public().(ed25519.PublicKey)
+}
+
+// EnrollRequest sends the code id, the code key's signature that proves the daemon holds the code
+// secret, and the new machine key. Sig is made with the machine key, to prove the daemon holds it,
+// over the same exchange under another purpose. The request claims no role or class: Fleet tied
+// those to the code when it was issued.
 type EnrollRequest struct {
 	CodeID     []byte          `json:"code_id"`
 	MachineKey []byte          `json:"machine_key"`
 	Facts      json.RawMessage `json:"facts"`
-	MAC        []byte          `json:"mac"`
+	CodeSig    []byte          `json:"code_sig"`
 	Sig        []byte          `json:"sig"`
 }
 
@@ -204,28 +216,18 @@ type enrollTranscript struct {
 	FactsHash   []byte `json:"facts_hash"`
 }
 
-func enrollRequestTranscript(h EnrollHello, ch EnrollChallenge, serverURL string, r EnrollRequest) (enrollTranscript, error) {
+func enrollRequestTranscript(h EnrollHello, ch EnrollChallenge, codeURL string, r EnrollRequest) (enrollTranscript, error) {
 	facts, err := CanonicalizeJSON(r.Facts)
 	if err != nil {
 		return enrollTranscript{}, fmt.Errorf("enroll request: facts: %w", err)
 	}
 	fh := sha256.Sum256(facts)
-	return enrollTranscript{h.Nonce, ch.Nonce, ch.Identity, serverURL, r.CodeID, r.MachineKey, fh[:]}, nil
-}
-
-func enrollMAC(macKey []byte, t enrollTranscript) ([]byte, error) {
-	msg, err := SigningInput(PurposeEnrollMAC, t)
-	if err != nil {
-		return nil, err
-	}
-	m := hmac.New(sha256.New, macKey)
-	m.Write(msg)
-	return m.Sum(nil), nil
+	return enrollTranscript{h.Nonce, ch.Nonce, ch.Identity, codeURL, r.CodeID, r.MachineKey, fh[:]}, nil
 }
 
 // SignEnrollRequest builds the daemon's EnrollRequest for the server the code names.
 func SignEnrollRequest(machineKey ed25519.PrivateKey, c Code, h EnrollHello, ch EnrollChallenge, facts json.RawMessage) (EnrollRequest, error) {
-	codeID, macKey := EnrollKeys(c.Secret)
+	codeID, codeKey := EnrollKeys(c.Secret)
 	r := EnrollRequest{
 		CodeID:     codeID,
 		MachineKey: machineKey.Public().(ed25519.PublicKey),
@@ -235,29 +237,29 @@ func SignEnrollRequest(machineKey ed25519.PrivateKey, c Code, h EnrollHello, ch 
 	if err != nil {
 		return r, err
 	}
-	if r.MAC, err = enrollMAC(macKey, t); err != nil {
+	if r.CodeSig, err = Sign(codeKey, PurposeEnrollCode, t); err != nil {
 		return r, err
 	}
 	r.Sig, err = Sign(machineKey, PurposeEnrollRequest, t)
 	return r, err
 }
 
-// VerifyEnrollRequest checks a request against the server's own URL and the MAC key stored for
-// r.CodeID: its shape, the MAC and the machine key's signature. The server looks up the MAC key by
-// r.CodeID first; an unknown id is refused without calling this.
-func VerifyEnrollRequest(h EnrollHello, ch EnrollChallenge, serverURL string, macKey []byte, r EnrollRequest) error {
-	if len(r.CodeID) != sha256.Size || len(r.MAC) != sha256.Size || len(r.MachineKey) != ed25519.PublicKeySize || len(macKey) != sha256.Size {
+// VerifyEnrollRequest checks a request against what the server stored when it issued the code
+// r.CodeID names: the URL the code was issued under and the code's public key. It checks the
+// request's shape, the code key's signature and the machine key's signature. The server looks the
+// code up by r.CodeID first; an unknown id is refused without calling this.
+func VerifyEnrollRequest(h EnrollHello, ch EnrollChallenge, codeURL string, codePub ed25519.PublicKey, r EnrollRequest) error {
+	if len(r.CodeID) != sha256.Size || len(r.MachineKey) != ed25519.PublicKeySize || len(codePub) != ed25519.PublicKeySize {
 		return errors.New("enroll request: malformed")
 	}
-	t, err := enrollRequestTranscript(h, ch, serverURL, r)
+	if err := CheckServerURL(codeURL); err != nil {
+		return fmt.Errorf("enroll request: %w", err)
+	}
+	t, err := enrollRequestTranscript(h, ch, codeURL, r)
 	if err != nil {
 		return err
 	}
-	want, err := enrollMAC(macKey, t)
-	if err != nil {
-		return err
-	}
-	if !hmac.Equal(want, r.MAC) {
+	if Verify(codePub, PurposeEnrollCode, t, r.CodeSig) != nil {
 		return errors.New("enroll request: code does not check")
 	}
 	return Verify(ed25519.PublicKey(r.MachineKey), PurposeEnrollRequest, t, r.Sig)

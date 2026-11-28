@@ -28,7 +28,7 @@
 //  1. daemon -> server  EnrollHello      protocol version, fresh nonce, daemon version and platform
 //  2. server -> daemon  EnrollChallenge  fresh nonce, identity public key, identity signature
 //  3. daemon            checks the identity key against the fingerprint in the code; stops if not
-//  4. daemon -> server  EnrollRequest    code id, machine public key, first facts, MAC of the exchange
+//  4. daemon -> server  EnrollRequest    code id, machine public key, first facts, code-key signature of the exchange
 //     under a key derived from the code secret, machine signature
 //  5. server -> daemon  Enrolled         machine id, name, class and role (assigned by Fleet), identity signature
 //

@@ -326,8 +326,8 @@ func enrollExchange(t *testing.T, ik, mk ed25519.PrivateKey) (Code, EnrollHello,
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, macKey := EnrollKeys(c.Secret)
-	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r); err != nil {
+	_, codePub := EnrollVerifier(c.Secret)
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, r); err != nil {
 		t.Fatal(err)
 	}
 	return c, h, ch, r
@@ -345,7 +345,7 @@ func TestEnroll(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The request carries no role or class: an unknown field such as a role claim is refused.
-	if err := UnmarshalStrict([]byte(`{"code_id":"","machine_key":"","facts":{},"mac":"","sig":"","role":"server"}`), new(EnrollRequest)); err == nil {
+	if err := UnmarshalStrict([]byte(`{"code_id":"","machine_key":"","facts":{},"code_sig":"","sig":"","role":"server"}`), new(EnrollRequest)); err == nil {
 		t.Error("role claim in enroll request accepted")
 	}
 
@@ -369,13 +369,13 @@ func TestEnroll(t *testing.T) {
 	// A request whose facts were changed in transit is refused.
 	r2 := r
 	r2.Facts = json.RawMessage(`{"hostname":"y"}`)
-	_, macKey := EnrollKeys(c.Secret)
-	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r2); err == nil {
+	_, codePub := EnrollVerifier(c.Secret)
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, r2); err == nil {
 		t.Error("changed facts accepted")
 	}
 	r4 := r
 	r4.Facts = json.RawMessage(`{"a":1,"a":2}`)
-	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r4); err == nil {
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, r4); err == nil {
 		t.Error("duplicate key in facts accepted")
 	}
 	// The name must carry the class, and role and class must be well formed.
@@ -409,50 +409,91 @@ func TestEnroll(t *testing.T) {
 func TestEnrollRelay(t *testing.T) {
 	ik, mk, relayKey := key(t, 2), key(t, 1), key(t, 7)
 	c, h, ch, r := enrollExchange(t, ik, mk)
-	codeID, macKey := EnrollKeys(c.Secret)
+	codeID, codeKey := EnrollKeys(c.Secret)
+	_, codePub := EnrollVerifier(c.Secret)
 
-	// The secret never appears in what the daemon sends.
+	// The secret and the code key never appear in what the daemon sends.
 	wire, err := json.Marshal(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(wire, c.Secret) || bytes.Contains(wire, []byte(base64.StdEncoding.EncodeToString(c.Secret))) {
-		t.Fatal("secret on the wire")
-	}
-	if bytes.Contains(wire, macKey) || bytes.Contains(wire, []byte(base64.StdEncoding.EncodeToString(macKey))) {
-		t.Fatal("MAC key on the wire")
+	for _, b := range [][]byte{c.Secret, codeKey.Seed()} {
+		if bytes.Contains(wire, b) || bytes.Contains(wire, []byte(base64.StdEncoding.EncodeToString(b))) {
+			t.Fatal("secret material on the wire")
+		}
 	}
 	if !bytes.Equal(r.CodeID, codeID) {
 		t.Fatal("code id")
 	}
+	// The id and the key are derived under different labels.
+	if bytes.Equal(codeID, codeKey.Seed()) || bytes.Equal(codeID, codePub) {
+		t.Fatal("code id and code key not separated")
+	}
 
-	// Swap in the relay's machine key, signed by the relay, keeping the daemon's MAC.
+	// Swap in the relay's machine key, signed by the relay, keeping the daemon's code signature.
 	swapped := r
 	swapped.MachineKey = relayKey.Public().(ed25519.PublicKey)
 	tr, _ := enrollRequestTranscript(h, ch, c.URL, swapped)
 	swapped.Sig, _ = Sign(relayKey, PurposeEnrollRequest, tr)
-	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, swapped); err == nil {
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, swapped); err == nil {
 		t.Error("relay enrolled its own key")
+	}
+	// The machine key's signature cannot stand in for the code signature: the purposes differ.
+	mixed := r
+	mixed.CodeSig = r.Sig
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, mixed); err == nil {
+		t.Error("machine signature accepted as code signature")
+	}
+	// Nor can a code signature made by the code key under the machine purpose.
+	t0, _ := enrollRequestTranscript(h, ch, c.URL, r)
+	mixed.CodeSig, _ = Sign(codeKey, PurposeEnrollRequest, t0)
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, mixed); err == nil {
+		t.Error("code signature under another purpose accepted")
 	}
 	// Replay the daemon's request into a fresh exchange the relay opened with the server.
 	h2 := h
 	h2.Nonce = nonce(4)
 	ch2, _ := SignEnrollChallenge(ik, h2, nonce(5))
-	if err := VerifyEnrollRequest(h2, ch2, c.URL, macKey, r); err == nil {
+	if err := VerifyEnrollRequest(h2, ch2, c.URL, codePub, r); err == nil {
 		t.Error("replayed request accepted in another exchange")
 	}
-	// A request made for one URL does not check at another.
-	if err := VerifyEnrollRequest(h, ch, "https://other.example.com", macKey, r); err == nil {
+	// A request made for one URL does not check against a code issued under another.
+	if err := VerifyEnrollRequest(h, ch, "https://other.example.com", codePub, r); err == nil {
 		t.Error("request for another URL accepted")
 	}
-	// A wrong code (another MAC key) does not check.
-	_, otherKey := EnrollKeys(bytes.Repeat([]byte{9}, SecretSize))
-	if err := VerifyEnrollRequest(h, ch, c.URL, otherKey, r); err == nil {
+	if err := VerifyEnrollRequest(h, ch, "http://fleet.example.com", codePub, r); err == nil {
+		t.Error("bad issue URL accepted")
+	}
+	// A wrong code (another code key) does not check.
+	_, otherPub := EnrollVerifier(bytes.Repeat([]byte{9}, SecretSize))
+	if err := VerifyEnrollRequest(h, ch, c.URL, otherPub, r); err == nil {
 		t.Error("wrong code accepted")
+	}
+	// What the server stores (the id and the public key) cannot make a request for another key:
+	// the best it can do is sign with some other key, which does not check.
+	forged := swapped
+	forged.CodeSig, _ = Sign(relayKey, PurposeEnrollCode, tr)
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, forged); err == nil {
+		t.Error("code signature by another key accepted")
+	}
+	// Missing or short fields are refused.
+	for _, f := range []func(*EnrollRequest){
+		func(x *EnrollRequest) { x.CodeSig = nil },
+		func(x *EnrollRequest) { x.CodeID = x.CodeID[:8] },
+		func(x *EnrollRequest) { x.MachineKey = nil },
+	} {
+		bad := r
+		f(&bad)
+		if err := VerifyEnrollRequest(h, ch, c.URL, codePub, bad); err == nil {
+			t.Error("malformed request accepted")
+		}
+	}
+	if err := VerifyEnrollRequest(h, ch, c.URL, nil, r); err == nil {
+		t.Error("empty code key accepted")
 	}
 	// The relay may forward the request unchanged; that enrolls the daemon's own key, which the
 	// relay cannot use.
-	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r); err != nil {
+	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, r); err != nil {
 		t.Fatal(err)
 	}
 }

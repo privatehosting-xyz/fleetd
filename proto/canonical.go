@@ -182,7 +182,7 @@ func writeString(out *bytes.Buffer, s string) {
 const (
 	PurposeEnrollChallenge = "enroll-challenge"
 	PurposeEnrollRequest   = "enroll-request"
-	PurposeEnrollMAC       = "enroll-mac"
+	PurposeEnrollCode      = "enroll-code"
 	PurposeEnrolled        = "enrolled"
 	PurposeClientProof     = "client-proof"
 	PurposeWelcome         = "welcome"
