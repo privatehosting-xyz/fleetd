@@ -53,7 +53,8 @@
 // A command names the machine and the session it is for and carries an expiry. A read-only command
 // (Seq 0) is valid only in the session it names, so a recorded one cannot be played back on a later
 // connection. A command that changes the machine (recipe.apply, Seq above 0) is also bound to its
-// session and expiry, and its Seq must be above the last one the daemon accepted; the daemon keeps
+// session and expiry, and its Seq must be above the last one the daemon accepted (and at most
+// 2^20 above it); the daemon stores it once the recipe's owner signature has checked and keeps
 // that number on disk, so a recorded apply cannot run twice. While an apply runs the daemon sends a
 // SignedRecipeStep (TypeRecipeStep) for each step, then the SignedResult. See docs/recipes.md.
 package proto

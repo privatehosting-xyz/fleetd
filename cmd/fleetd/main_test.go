@@ -337,13 +337,23 @@ func TestSandboxFromProc(t *testing.T) {
 		}
 	}
 	// Full as the daemon's /proc shows it, the sandbox is not full while the helper counts a root
-	// thread the daemon could reach, could not count (-1), failed (no snapshot) or is of a fleetd
-	// that does not count (no field). The minimal sandbox does not ask the helper.
-	for name, s := range map[string]*snapshot.Snapshot{"one": count(1), "unknown": count(-1), "failed": nil, "old": {}} {
-		helper = s
+	// thread the daemon could reach (processes), or could not count (-1), failed (no snapshot) or
+	// is of a fleetd that does not count (no field) (helper). Either way it is not full, which
+	// refuses recipes. The minimal sandbox does not ask the helper.
+	for name, tc := range map[string]struct {
+		s   *snapshot.Snapshot
+		why string
+	}{
+		"one":     {count(1), install.NotFullProcesses},
+		"many":    {count(70000), install.NotFullProcesses},
+		"unknown": {count(-1), install.NotFullHelper},
+		"failed":  {nil, install.NotFullHelper},
+		"old":     {&snapshot.Snapshot{}, install.NotFullHelper},
+	} {
+		helper = tc.s
 		e := &env{goos: "linux", readProc: proc(full, string(vm), nil), listProcs: own, helperSnap: snap}
-		if got, why := e.sandbox(context.Background()); got != "" || why != install.NotFullProcesses {
-			t.Errorf("%s: %q %q", name, got, why)
+		if got, why := e.sandbox(context.Background()); got != "" || why != tc.why {
+			t.Errorf("%s: %q %q, want %q", name, got, why, tc.why)
 		}
 		if got, _ := e.ownSandbox(); got != "full" {
 			t.Errorf("%s: own %q", name, got)

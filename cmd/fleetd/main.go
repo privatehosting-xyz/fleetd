@@ -368,10 +368,11 @@ func (e *env) sandbox(ctx context.Context) (level, why string) {
 	return e.withThreads(ctx, level, why)
 }
 
-// withThreads takes the full sandbox for not full (install.NotFullProcesses) unless the snapshot
-// helper, which sees the host's whole /proc, counted no root thread the daemon could reach but
-// its own: one that dropped its capabilities in a process whose leader kept them, which the
-// daemon's /proc does not list. A helper that failed, or could not count, counts as one.
+// withThreads takes the full sandbox for not full unless the snapshot helper, which sees the
+// host's whole /proc, counted no root thread the daemon could reach but its own: one that dropped
+// its capabilities in a process whose leader kept them, which the daemon's /proc does not list.
+// A count above 0 is install.NotFullProcesses; a helper that failed or could not count, or a
+// snapshot without the count, is install.NotFullHelper.
 func (e *env) withThreads(ctx context.Context, level, why string) (string, string) {
 	if level != proto.SandboxFull {
 		return level, why
@@ -380,10 +381,15 @@ func (e *env) withThreads(ctx context.Context, level, why string) (string, strin
 	if snap == nil {
 		snap = helperSnapshot
 	}
-	if !snap(ctx).Clear() {
+	s := snap(ctx)
+	switch {
+	case s.Clear():
+		return level, why
+	case s == nil || s.RootThreads == nil || *s.RootThreads < 0:
+		return "", install.NotFullHelper
+	default:
 		return "", install.NotFullProcesses
 	}
-	return level, why
 }
 
 // ownSandbox is the sandbox as the daemon's own /proc shows it (install.CheckSandbox).
