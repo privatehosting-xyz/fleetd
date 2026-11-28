@@ -93,12 +93,14 @@ type RecipeApplyResult struct {
 
 var (
 	hexHashRe   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	recipeRe    = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+	recipeRe    = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
 	stepIDRe    = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 	stepStatRes = map[string]bool{StepChanged: true, StepUnchanged: true, StepFailed: true}
 )
 
-// ValidRecipeName reports whether s is a well-formed recipe name.
+// ValidRecipeName reports whether s is a well-formed recipe name: a lower-case letter, then up to
+// 15 letters and digits. It has no hyphen, so the accounts and units named after it
+// (fleet-<recipe>-<suffix>) say unambiguously which recipe they belong to.
 func ValidRecipeName(s string) bool { return recipeRe.MatchString(s) }
 
 // ValidStepID reports whether s is a well-formed step id.

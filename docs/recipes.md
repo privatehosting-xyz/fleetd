@@ -6,8 +6,11 @@ recipe to apply and supplies the values the recipe declares. A Fleet server that
 trustworthy can therefore make the daemon do only what the owner signed, with values inside the
 grammar the owner wrote.
 
-Recipes are applied on Linux only. On other systems the daemon does not offer the action and
-refuses it with `unsupported`.
+Recipes are applied on Linux only, and only by a daemon running as root. This release runs the
+daemon as its own unprivileged user under a systemd sandbox, so no apply can succeed yet: the
+daemon does not offer the action and refuses it with `unsupported` before it reads or writes any
+state, spends any seq or looks at the recipe. Running the daemon as root is a later change. On
+other systems the daemon likewise does not offer the action and refuses it with `unsupported`.
 
 ## Format
 
@@ -29,12 +32,12 @@ invalid UTF-8 and trailing data are refused.
     {"id": "account", "action": "account.ensure",
      "account": {"name": "fleet-web", "home": "/var/lib/fleet/web"}},
     {"id": "conf", "action": "file.put",
-     "file": {"path": "/etc/fleet/web.conf", "mode": "0640", "owner": "fleet-web",
+     "file": {"path": "/etc/fleet/web/web.conf", "mode": "0640", "owner": "fleet-web",
               "template": "conf", "content": "listen={{listen}}:{{port}}\nhost={{host}}\n",
               "sha256": "<hex sha256 of content>"}},
     {"id": "unit", "action": "unit.put",
      "unit": {"name": "fleet-web.service", "description": "Web", "user": "fleet-web",
-              "exec": ["/opt/fleet/web/bin/web", "--config", "/etc/fleet/web.conf"],
+              "exec": ["/opt/fleet/web/bin/web", "--config", "/etc/fleet/web/web.conf"],
               "environment": [{"name": "MODE", "value": "production"}],
               "restart": "on-failure", "credentials": []}},
     {"id": "enable", "action": "unit.enable", "name": "fleet-web.service"},
@@ -46,13 +49,26 @@ invalid UTF-8 and trailing data are refused.
 | Field | Rule |
 | --- | --- |
 | `format` | `1`. Any other format is refused. |
-| `name` | `[a-z][a-z0-9-]{0,31}` |
+| `name` | `[a-z][a-z0-9]{0,15}`: no hyphen, so the accounts and units named after it say which recipe they belong to |
 | `class` | a machine class, as at enrollment |
-| `version` | an integer from 1 to 2^31 |
+| `version` | an integer from 1 to 2^31 - 1 |
 | `values` | at most 16 declarations; names `[a-z][a-z0-9_]{0,31}`, each once |
 | `steps` | 1 to 64 steps; ids `[a-z][a-z0-9-]{0,31}`, each once |
 
 Each step sets exactly the one field its action takes: `file`, `account`, `unit` or `name`.
+
+A recipe may touch only what is named after it, so one signed recipe can never overwrite another's
+files, accounts or units:
+
+| Resource | Allowed |
+| --- | --- |
+| files | below `/etc/fleet/<recipe>/` or `/opt/fleet/<recipe>/` |
+| accounts | `fleet-<recipe>` or `fleet-<recipe>-<suffix>`, at most 32 bytes |
+| account homes | `/opt/fleet/<recipe>` or `/var/lib/fleet/<recipe>`, or below |
+| units | `fleet-<recipe>.service` or `fleet-<recipe>-<suffix>.service` |
+| unit programs | below `/opt/fleet/<recipe>/` |
+
+A suffix is lower-case letters and digits in hyphen-separated words.
 
 ## Signature
 
@@ -89,7 +105,9 @@ Unit fields take no values at all. A `file.put` step names a template format:
 - `none`: the content is written as it is; `{{` has no meaning.
 - `conf`: each `{{name}}` is a slot for a declared value, which may hold only `A-Z a-z 0-9 . _ -`.
   A value that could end a line, start a comment, quote or expand is refused.
-- `json`: each slot sits inside a JSON string and the value is escaped as the inside of one.
+- `json`: each slot must sit inside a JSON string literal of the surrounding text, and not
+  straight after a backslash; a template with a slot anywhere else is refused. The value is
+  escaped as the inside of a JSON string, so it can only ever be string content.
 
 In `conf` and `json` every `{{` must open a slot naming a declared value. `sha256` is the hex
 SHA-256 of `content` as written in the recipe, before any substitution.
@@ -99,7 +117,8 @@ SHA-256 of `content` as written in the recipe, before any substitution.
 An apply is checked in this order. Nothing on the machine changes until every check has passed,
 and each refusal is the error code `refused` with the fixed word shown.
 
-1. The platform applies recipes (`unsupported`) and the build has an owner key (`no_owner_key`).
+1. The platform applies recipes and the daemon runs as root (`unsupported`), and the build has an
+   owner key (`no_owner_key`). Neither refusal reads or writes any state.
 2. The command carries a seq (`seq_required`).
 3. No other apply is running, in this process or another (`apply_running`, code `busy`). A mutex
    and a non-blocking `flock` on `recipes.lock` in the state directory guard this.
@@ -128,15 +147,18 @@ that write a file, the SHA-256 of the file now in place. A failure is a fixed wo
 
 ### file.put
 
-Writes one file under `/etc/fleet/` or `/opt/fleet/<recipe>/`.
+Writes one file below `/etc/fleet/<recipe>/` or `/opt/fleet/<recipe>/`.
 
 - The path is absolute and clean, at most 16 components of `[A-Za-z0-9_][A-Za-z0-9._-]*`.
 - The mode is four octal digits with no setuid, setgid or sticky bit, and no write bit for others.
 - The owner is `root` or an account an earlier `account.ensure` step of the recipe makes.
 - The path is walked one component at a time with `openat` and `O_NOFOLLOW`, so no symbolic link
   is followed anywhere. Every directory walked through must be owned by root and not writable by
-  group or others. `/etc` or `/opt` must exist; directories below them are made, `0755` and owned
-  by root.
+  group or others, or the step fails with `unsafe_directory`. An existing directory is used as it
+  is and never changed: a tighter mode stays, and a looser one is refused rather than fixed.
+  `/etc` or `/opt` must exist; a missing directory below them is made `0755`, owned by root,
+  under a temporary name and then renamed into place without replacing anything, so it never
+  exists half set up. A temporary directory left by a crash is removed by the next run.
 - The file is written to a temporary name in the same directory, owned, moded and synced, then
   renamed over the target, and the directory is synced. A temporary file left by a crash is
   removed by the next write. Anything at the target that is not a regular file is refused.
@@ -145,16 +167,16 @@ Unit files are written only by `unit.put`, so its hardening cannot be left out.
 
 ### account.ensure
 
-Makes a system account `fleet-<name>` with its own group, no other group, the system's nologin
-shell and the given home, which must lie under `/opt/fleet/` or `/var/lib/fleet/`. The home is
-not created. An account of that name that already exists is never changed: if it is uid or gid 0,
-has a login shell, is in another group or has another home, the step fails with
-`account_mismatch`.
+Makes a system account named for the recipe (see above) with its own group as its primary group,
+no other group, the system's nologin shell and the given home. The home is not created. An
+account of that name that already exists is never changed: if it is uid or gid 0, its primary
+group is not a group of its own name (or shares its gid with another group), it has a login
+shell, is in another group or has another home, the step fails with `account_mismatch`.
 
 ### unit.put
 
-Writes `/etc/systemd/system/fleet-<name>.service`, mode `0644`, owned by root, built from typed
-fields; nothing in it is substituted.
+Writes `/etc/systemd/system/<unit>`, a unit named for the recipe (see above), mode `0644`, owned
+by root, built from typed fields; nothing in it is substituted.
 
 - `user`: an account an earlier step makes; never root. The group is the account's own.
 - `exec`: an absolute path under `/opt/fleet/<recipe>/`, then at most 31 arguments. Each word is
@@ -162,7 +184,8 @@ fields; nothing in it is substituted.
 - `environment`: at most 32 entries, names `[A-Z_][A-Z0-9_]*`, quoted, `%` doubled.
 - `restart`: `no`, `on-failure` or `always`.
 - `credentials`: reserved and must be empty.
-- Every field is printable ASCII, so no field can add a line.
+- Every field is printable ASCII and does not end in a backslash, so no field can add a line or
+  continue its line onto the next.
 
 Every unit gets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
 `PrivateTmp=yes` and empty `CapabilityBoundingSet=` and `AmbientCapabilities=`, after the

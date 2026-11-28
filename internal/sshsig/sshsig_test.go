@@ -13,7 +13,10 @@ import (
 
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig"
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig/sshsigtest"
+	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 const ns = "fleet-recipe"
 

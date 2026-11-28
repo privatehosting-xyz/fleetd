@@ -25,10 +25,13 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   oversized messages are refused. There are two read-only actions, `daemon.ping@1` and
   `facts.report@1`, and one that changes the machine, `recipe.apply@1`.
 - **Recipes.** A recipe is an owner-signed list of steps from a fixed set of actions (write a file
-  under `/etc/fleet/` or `/opt/fleet/`, make a `fleet-*` account, write, enable and restart a
-  hardened `fleet-*` unit). The owner's SSH keys are built into the binary; this repository holds
-  none, so its builds refuse every recipe. Fleet chooses which signed recipe to apply and supplies
-  only the typed values it declares. Linux only. See [docs/recipes.md](docs/recipes.md).
+  under `/etc/fleet/<recipe>/` or `/opt/fleet/<recipe>/`, make a `fleet-<recipe>` account, write,
+  enable and restart a hardened `fleet-<recipe>` unit). The owner's SSH keys are built into the
+  binary; this repository holds none, so its builds refuse every recipe. Fleet chooses which
+  signed recipe to apply and supplies only the typed values it declares. Applying needs Linux and
+  a daemon running as root. This release does not run as root (see Privilege), so it does not
+  offer `recipe.apply` and refuses it as `unsupported` without touching any state; running the
+  daemon as root is a later change. See [docs/recipes.md](docs/recipes.md).
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
   and whether a container is unprivileged), which systemd sandbox the daemon runs under, and the
@@ -37,12 +40,13 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.
 - **Privilege.** The daemon runs as its own unprivileged user (`fleetd` on Linux, `_fleetd` on
-  macOS), and refuses to run as root. An existing user of that name is used only if it is not uid
+  macOS), and refuses to run as root, so it cannot apply recipes, which need root and write
+  outside the sandbox; that comes with a later change. An existing user of that name is used only if it is not uid
   or gid 0, has no login shell and is in no other group. Under systemd it runs sandboxed. With
   `--sandbox auto` (the default), if systemd cannot set up the namespaces the full sandbox needs,
   as in some containers, the installer falls back to a minimal one that keeps the system call,
   address family and memory restrictions, and the daemon reports which one it has.
-- **What the sandbox does not do.** This release only reads. The daemon is an unprivileged user
+- **What the sandbox does not do.** This release only reads: it cannot apply recipes. The daemon is an unprivileged user
   in no group, and file permissions alone keep it out of the data on the mounts it reports on
   (it can read what any user could); it needs only to `statfs` them, and the sandbox does not
   hide them, because hiding a path mounts

@@ -88,8 +88,7 @@ func parseTemplate(format, content string, decl map[string]ValueDecl) (*template
 	for {
 		i := strings.Index(rest, "{{")
 		if i < 0 {
-			t.parts = append(t.parts, tpart{lit: rest})
-			return t, nil
+			break
 		}
 		t.parts = append(t.parts, tpart{lit: rest[:i]})
 		rest = rest[i+2:]
@@ -104,6 +103,39 @@ func parseTemplate(format, content string, decl map[string]ValueDecl) (*template
 		t.parts = append(t.parts, tpart{slot: name})
 		rest = rest[j+2:]
 	}
+	t.parts = append(t.parts, tpart{lit: rest})
+	if format == TemplateJSON && !jsonSlotsInStrings(t.parts) {
+		return nil, errors.New("template: a json slot must sit inside a JSON string")
+	}
+	return t, nil
+}
+
+// jsonSlotsInStrings reports whether every slot lies inside a JSON string literal of the text
+// around it, and not straight after a backslash, so the escaped value can only ever be string
+// content. It follows strings and their escapes through the literal text; it does not otherwise
+// check the JSON.
+func jsonSlotsInStrings(parts []tpart) bool {
+	inString, escaped := false, false
+	for _, p := range parts {
+		if p.slot != "" {
+			if !inString || escaped {
+				return false
+			}
+			continue
+		}
+		for i := 0; i < len(p.lit); i++ {
+			c := p.lit[i]
+			switch {
+			case escaped:
+				escaped = false
+			case inString && c == '\\':
+				escaped = true
+			case c == '"':
+				inString = !inString
+			}
+		}
+	}
+	return true
 }
 
 // render fills the slots, escaping each value for the template's format.

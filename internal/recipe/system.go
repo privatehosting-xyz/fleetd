@@ -22,6 +22,7 @@ type Account struct {
 	GID    int // primary group
 	Home   string
 	Shell  string
+	Group  string   // the name of the primary group, or "" when no single group has that gid
 	Groups []string // supplementary groups
 }
 
@@ -30,6 +31,9 @@ type Account struct {
 // No method takes a value Fleet supplied: every argument comes from the signed recipe and was
 // checked by Parse.
 type System interface {
+	// Privileged reports whether this process may change the machine: it runs as root. Applying
+	// needs the root daemon; until then every apply is refused as unsupported.
+	Privileged() bool
 	// LookupAccount finds an account by name. "root" must resolve to the owner of system files.
 	LookupAccount(name string) (Account, bool, error)
 	// CreateAccount makes a system account with its own group, a no-login shell, the given home
@@ -56,6 +60,7 @@ type hostSystem struct {
 	useradd string
 	nologin string
 	systemd string // systemctl
+	euid    func() int
 }
 
 // firstExisting returns the first of paths (under root) that exists, or "".
@@ -75,6 +80,7 @@ func newHostSystem(root string, run runner) (*hostSystem, error) {
 		useradd: firstExisting(root, "/usr/sbin/useradd", "/sbin/useradd", "/usr/bin/useradd"),
 		nologin: firstExisting(root, "/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin"),
 		systemd: firstExisting(root, "/usr/bin/systemctl", "/bin/systemctl"),
+		euid:    os.Geteuid,
 	}
 	if s.systemd == "" || s.useradd == "" || s.nologin == "" {
 		return nil, errors.New("recipe: systemctl, useradd or nologin not found")
@@ -129,6 +135,16 @@ func (s *hostSystem) LookupAccount(name string) (Account, bool, error) {
 	if err != nil {
 		return Account{}, false, err
 	}
+	primary := 0
+	for _, f := range gr {
+		if len(f) == 4 && f[2] == strconv.Itoa(a.GID) {
+			a.Group = f[0]
+			primary++
+		}
+	}
+	if primary != 1 {
+		a.Group = "" // two groups sharing a gid share its files too
+	}
 	for _, f := range gr {
 		if len(f) != 4 || f[3] == "" {
 			continue
@@ -141,6 +157,8 @@ func (s *hostSystem) LookupAccount(name string) (Account, bool, error) {
 	}
 	return a, true, nil
 }
+
+func (s *hostSystem) Privileged() bool { return s.euid() == 0 }
 
 func (s *hostSystem) NologinShell(shell string) bool {
 	switch shell {

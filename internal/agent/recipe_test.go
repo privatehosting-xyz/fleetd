@@ -36,10 +36,11 @@ func (a *accounts) LookupAccount(n string) (recipe.Account, bool, error) {
 func (a *accounts) CreateAccount(_ context.Context, n, home string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.m[n] = recipe.Account{Name: n, UID: os.Getuid(), GID: os.Getgid(), Home: home, Shell: "/usr/sbin/nologin"}
+	a.m[n] = recipe.Account{Name: n, UID: os.Getuid(), GID: os.Getgid(), Group: n, Home: home, Shell: "/usr/sbin/nologin"}
 	return nil
 }
 
+func (a *accounts) Privileged() bool                                  { return true }
 func (a *accounts) NologinShell(s string) bool                        { return s == "/usr/sbin/nologin" }
 func (a *accounts) DaemonReload(context.Context) error                { return nil }
 func (a *accounts) UnitEnabled(context.Context, string) (bool, error) { return true, nil }
@@ -84,7 +85,7 @@ func (r *recipeRig) args(t *testing.T, port string) json.RawMessage {
 		Values: []recipe.ValueDecl{{Name: "port", Type: recipe.TypePort}},
 		Steps: []recipe.Step{
 			{ID: "account", Action: recipe.ActAccountEnsure, Account: &recipe.AccountSpec{Name: "fleet-app", Home: "/var/lib/fleet/app"}},
-			{ID: "conf", Action: recipe.ActFilePut, File: &recipe.FileSpec{Path: "/etc/fleet/app.conf", Mode: "0640", Owner: "fleet-app",
+			{ID: "conf", Action: recipe.ActFilePut, File: &recipe.FileSpec{Path: "/etc/fleet/app/app.conf", Mode: "0640", Owner: "fleet-app",
 				Template: recipe.TemplateConf, Content: content, SHA256: hex.EncodeToString(h[:])}},
 		},
 	})
@@ -118,7 +119,7 @@ func TestRecipeApply(t *testing.T) {
 			t.Fatal("no step report")
 		}
 	}
-	if b, _ := os.ReadFile(filepath.Join(r.root, "etc/fleet/app.conf")); string(b) != "port=8080\n" {
+	if b, _ := os.ReadFile(filepath.Join(r.root, "etc/fleet/app/app.conf")); string(b) != "port=8080\n" {
 		t.Fatalf("file %q", b)
 	}
 

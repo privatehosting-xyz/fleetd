@@ -37,6 +37,8 @@ type fakeSystem struct {
 	events   *[]string
 	hook     func(string)
 	failOn   string // a method name that fails
+	// unprivileged makes Privileged false, as for a daemon not running as root.
+	unprivileged bool
 }
 
 func newFakeSystem(events *[]string) *fakeSystem {
@@ -78,13 +80,14 @@ func (f *fakeSystem) CreateAccount(_ context.Context, name, home string) error {
 	f.mu.Lock()
 	// The test runs as an ordinary user, so the accounts it makes are that user: the files they
 	// own can then be written.
-	f.accounts[name] = Account{Name: name, UID: os.Getuid(), GID: os.Getgid(), Home: home, Shell: "/usr/sbin/nologin"}
+	f.accounts[name] = Account{Name: name, UID: os.Getuid(), GID: os.Getgid(), Group: name, Home: home, Shell: "/usr/sbin/nologin"}
 	f.mu.Unlock()
 	f.event("useradd " + name)
 	return nil
 }
 
 func (f *fakeSystem) NologinShell(s string) bool { return s == "/usr/sbin/nologin" }
+func (f *fakeSystem) Privileged() bool           { return !f.unprivileged }
 
 func (f *fakeSystem) DaemonReload(context.Context) error {
 	if err := f.fail("DaemonReload"); err != nil {
@@ -447,9 +450,9 @@ func TestRefusals(t *testing.T) {
 		return m
 	}
 	for _, bad := range []map[string]string{
-		vals("addr", "192.0.3.1"), vals("addr", "192.0.2.010"), vals("addr", "::1"), vals("addr", "192.0.2.1\n"),
+		vals("addr", "198.51.100.1"), vals("addr", "192.0.2.010"), vals("addr", "::1"), vals("addr", "192.0.2.1\n"),
 		vals("addr", "192.0.2.1/32"), vals("port", "0"), vals("port", "65536"), vals("port", "080"), vals("port", "+80"),
-		vals("port", "80 "), vals("host", "example.com"), vals("host", "a.example.org"), vals("host", "a.badexample.com"),
+		vals("port", "80 "), vals("host", "example.com"), vals("host", "a.example.org"), vals("host", "a.example.net"),
 		vals("host", "a\nb.example.com"), vals("host", "../x.example.com"), vals("host", "a/b.example.com"),
 		vals("host", "A.example.com"), vals("host", "a..example.com"), vals("host", ""), vals("extra", "1"),
 	} {
@@ -611,6 +614,28 @@ func TestParseRefuses(t *testing.T) {
 		"port with params":     mod(func(r *Recipe) { r.Values[1].CIDR = "192.0.2.0/24" }),
 		"repeated value":       mod(func(r *Recipe) { r.Values[1].Name = "addr" }),
 		"same path twice":      mod(func(r *Recipe) { r.Steps[3].File.Path = r.Steps[2].File.Path }),
+		// Each recipe owns only its own files, accounts and units.
+		"etc fleet shared":       setPath("/etc/fleet/a"),
+		"etc fleet other recipe": setPath("/etc/fleet/other/a"),
+		"etc fleet prefix name":  setPath("/etc/fleet/webx/a"),
+		"opt fleet prefix name":  setPath("/opt/fleet/webx/a"),
+		"other account":          mod(func(r *Recipe) { r.Steps[0].Account.Name = "fleet-other" }),
+		"account prefix name":    mod(func(r *Recipe) { r.Steps[0].Account.Name = "fleet-webx" }),
+		"account bad suffix":     mod(func(r *Recipe) { r.Steps[0].Account.Name = "fleet-web-" }),
+		"account too long":       mod(func(r *Recipe) { r.Steps[0].Account.Name = "fleet-web-" + strings.Repeat("a", 23) }),
+		"other home":             mod(func(r *Recipe) { r.Steps[0].Account.Home = "/var/lib/fleet/other" }),
+		"shared home":            mod(func(r *Recipe) { r.Steps[0].Account.Home = "/var/lib/fleet" }),
+		"other unit":             mod(func(r *Recipe) { r.Steps[4].Unit.Name = "fleet-other.service" }),
+		"unit prefix name":       mod(func(r *Recipe) { r.Steps[4].Unit.Name = "fleet-webx.service" }),
+		"unit other type":        mod(func(r *Recipe) { r.Steps[4].Unit.Name = "fleet-web.socket" }),
+		"recipe name hyphen":     mod(func(r *Recipe) { r.Name = "web-a" }),
+		"recipe name too long":   mod(func(r *Recipe) { r.Name = strings.Repeat("a", 17) }),
+		// A trailing backslash would continue a unit line onto the next.
+		"description backslash": mod(func(r *Recipe) { r.Steps[4].Unit.Description = `a\` }),
+		"exec arg backslash":    mod(func(r *Recipe) { r.Steps[4].Unit.Exec[1] = `a\` }),
+		"env backslash":         mod(func(r *Recipe) { r.Steps[4].Unit.Environment[0].Value = `a\` }),
+		"json slot bare":        mod(func(r *Recipe) { setContent(r, 3, `{"port":{{port}}}`) }),
+		"version too large":     mod(func(r *Recipe) { r.Version = 1 << 31 }),
 	}
 	for name, rec := range cases {
 		if _, err := Parse(encode(t, rec)); err == nil {
@@ -629,6 +654,129 @@ func TestParseRefuses(t *testing.T) {
 	}
 	if _, err := Parse(encode(t, webRecipe(1))); err != nil {
 		t.Fatalf("good recipe: %v", err)
+	}
+	// Names with a suffix, a home below the recipe's own, the largest version and a backslash
+	// inside a field are all fine.
+	ok := mod(func(r *Recipe) {
+		r.Version = 1<<31 - 1
+		r.Steps[0].Account = &AccountSpec{Name: "fleet-web-worker", Home: "/opt/fleet/web/home"}
+		r.Steps[1].File.Owner = "fleet-web-worker"
+		r.Steps[4].Unit.Name = "fleet-web-worker.service"
+		r.Steps[4].Unit.User = "fleet-web-worker"
+		r.Steps[4].Unit.Description = `a\b`
+		r.Steps[5].Name = "fleet-web-worker.service"
+		r.Steps[6].Name = "fleet-web-worker.service"
+	})
+	if _, err := Parse(encode(t, ok)); err != nil {
+		t.Fatalf("suffixed names: %v", err)
+	}
+}
+
+func setContent(r *Recipe, i int, c string) {
+	r.Steps[i].File.Content = c
+	r.Steps[i].File.SHA256 = sum(c)
+}
+
+func TestContentHash(t *testing.T) {
+	r := webRecipe(1)
+	c := r.Steps[1].File.Content
+	r.Steps[1].File.SHA256 = sum(c)
+	if _, err := Parse(encode(t, r)); err != nil {
+		t.Fatalf("matching sha256 refused: %v", err)
+	}
+	for _, bad := range []string{strings.ToUpper(sum(c)), sum(c)[:63], "", sum(c + "\n")} {
+		r.Steps[1].File.SHA256 = bad
+		if _, err := Parse(encode(t, r)); err == nil {
+			t.Errorf("sha256 %q parsed", bad)
+		}
+	}
+}
+
+func TestJSONSlots(t *testing.T) {
+	decl := map[string]ValueDecl{"port": {Name: "port", Type: TypePort}, "host": {Name: "host", Type: TypeHostnameUnderSuffix, Suffix: "example.net"}}
+	for _, c := range []string{
+		`{"port":"{{port}}"}`,
+		`{"a":"x{{port}}y","b":["{{host}}"]}`,
+		`{"a":"\"{{port}}"}`,        // after an escaped quote, still inside the string
+		`{"a":"\\{{port}}"}`,        // after an escaped backslash
+		`{"a":"}"}{"b":"{{port}}"}`, // braces inside strings do not count
+	} {
+		if _, err := parseTemplate(TemplateJSON, c, decl); err != nil {
+			t.Errorf("%s: %v", c, err)
+		}
+	}
+	for _, c := range []string{
+		`{"port":{{port}}}`,
+		`{{{port}}:1}`,
+		`{"a":"x"{{port}}}`,
+		`{"a":"\{{port}}"}`,  // the value would finish an escape
+		`{"a":"\\"}{{port}}`, // an escaped backslash, then the string ends
+		`[{{port}}, "{{host}}"]`,
+	} {
+		if _, err := parseTemplate(TemplateJSON, c, decl); err == nil {
+			t.Errorf("%s: parsed", c)
+		}
+	}
+	tp, _ := parseTemplate(TemplateJSON, `{"h":"{{host}}"}`, decl)
+	out, err := tp.render(map[string]string{"host": "a\"\n<b>"})
+	if err != nil || string(out) != `{"h":"a\"\n\u003cb\u003e"}` {
+		t.Fatalf("render %s %v", out, err)
+	}
+	var v map[string]string
+	if json.Unmarshal(out, &v) != nil || v["h"] != "a\"\n<b>" {
+		t.Fatalf("not one string: %s", out)
+	}
+}
+
+func TestUnprivileged(t *testing.T) {
+	r := newRig(t)
+	r.sys.unprivileged = true
+	e := r.engine(nil)
+	if e.Advertise() {
+		t.Fatal("advertised while not root")
+	}
+	args := r.args(encode(t, webRecipe(1)), goodValues)
+	_, rerr := e.Apply(context.Background(), Request{Seq: 5, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
+	r.untouched()
+	if b, _ := r.dir.ReadRecipeState(); b != nil {
+		t.Fatalf("state written: %s", b)
+	}
+	if _, err := os.Stat(r.dir.RecipeLockPath()); err == nil {
+		t.Fatal("lock file made")
+	}
+	// The seq was not spent and no version floor was set.
+	r.sys.unprivileged = false
+	if _, rerr := e.Apply(context.Background(), Request{Seq: 5, Args: args}, nil); rerr != nil {
+		t.Fatalf("after: %+v", rerr)
+	}
+}
+
+func TestExistingDirsKept(t *testing.T) {
+	r := newRig(t)
+	for d, m := range map[string]os.FileMode{"etc/fleet": 0o700, "etc/fleet/web": 0o750, "opt/fleet": 0o711} {
+		os.MkdirAll(filepath.Join(r.root, d), 0o700)
+		os.Chmod(filepath.Join(r.root, d), m)
+	}
+	res, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	if rerr != nil || !res.Done {
+		t.Fatalf("%v %s", rerr, statuses(res))
+	}
+	for d, m := range map[string]os.FileMode{"etc/fleet": 0o700, "etc/fleet/web": 0o750, "opt/fleet": 0o711, "opt/fleet/web": 0o755} {
+		if fi, _ := os.Stat(filepath.Join(r.root, d)); fi.Mode().Perm() != m {
+			t.Errorf("%s: mode %v, want %v", d, fi.Mode().Perm(), m)
+		}
+	}
+	// A group-writable directory is refused, not tightened.
+	r = newRig(t)
+	os.MkdirAll(filepath.Join(r.root, "etc/fleet"), 0o700)
+	os.Chmod(filepath.Join(r.root, "etc/fleet"), 0o770)
+	res, _ = r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	if !strings.Contains(statuses(res), "failed:unsafe_directory") {
+		t.Fatalf("group-writable: %s", statuses(res))
+	}
+	if fi, _ := os.Stat(filepath.Join(r.root, "etc/fleet")); fi.Mode().Perm() != 0o770 {
+		t.Fatalf("mode changed to %v", fi.Mode().Perm())
 	}
 }
 
@@ -728,11 +876,13 @@ func TestUnsafeTree(t *testing.T) {
 
 func TestAccountMismatch(t *testing.T) {
 	for name, a := range map[string]Account{
-		"login shell": {Name: "fleet-web", UID: 500, GID: 500, Home: "/var/lib/fleet/web", Shell: "/bin/bash"},
-		"other home":  {Name: "fleet-web", UID: 500, GID: 500, Home: "/home/web", Shell: "/usr/sbin/nologin"},
-		"in a group":  {Name: "fleet-web", UID: 500, GID: 500, Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin", Groups: []string{"sudo"}},
-		"uid 0":       {Name: "fleet-web", UID: 0, GID: 500, Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
-		"gid 0":       {Name: "fleet-web", UID: 500, GID: 0, Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
+		"login shell":   {Name: "fleet-web", UID: 500, GID: 500, Group: "fleet-web", Home: "/var/lib/fleet/web", Shell: "/bin/bash"},
+		"other home":    {Name: "fleet-web", UID: 500, GID: 500, Group: "fleet-web", Home: "/home/web", Shell: "/usr/sbin/nologin"},
+		"in a group":    {Name: "fleet-web", UID: 500, GID: 500, Group: "fleet-web", Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin", Groups: []string{"sudo"}},
+		"uid 0":         {Name: "fleet-web", UID: 0, GID: 500, Group: "fleet-web", Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
+		"gid 0":         {Name: "fleet-web", UID: 500, GID: 0, Group: "fleet-web", Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
+		"other primary": {Name: "fleet-web", UID: 500, GID: 100, Group: "users", Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
+		"shared gid":    {Name: "fleet-web", UID: 500, GID: 500, Group: "", Home: "/var/lib/fleet/web", Shell: "/usr/sbin/nologin"},
 	} {
 		r := newRig(t)
 		r.sys.accounts["fleet-web"] = a
@@ -947,8 +1097,9 @@ func TestHostSystem(t *testing.T) {
 		os.WriteFile(filepath.Join(root, p), nil, 0o755)
 	}
 	os.MkdirAll(filepath.Join(root, "etc"), 0o755)
-	os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("root:x:0:0:root:/root:/bin/bash\n# c\nfleet-web:x:998:997::/var/lib/fleet/web:/usr/sbin/nologin\n"), 0o644)
-	os.WriteFile(filepath.Join(root, "etc/group"), []byte("root:x:0:\nsudo:x:27:alice,fleet-web\nfleet-web:x:997:\n"), 0o644)
+	os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("root:x:0:0:root:/root:/bin/bash\n# c\nfleet-web:x:998:997::/var/lib/fleet/web:/usr/sbin/nologin\n"+
+		"fleet-db:x:996:995::/var/lib/fleet/db:/usr/sbin/nologin\n"), 0o644)
+	os.WriteFile(filepath.Join(root, "etc/group"), []byte("root:x:0:\nsudo:x:27:alice,fleet-web\nfleet-web:x:997:\nfleet-db:x:995:\nshare:x:995:\n"), 0o644)
 	var calls []string
 	s, err := newHostSystem(root, func(_ context.Context, argv []string) ([]byte, int, error) {
 		calls = append(calls, strings.Join(argv, " "))
@@ -961,8 +1112,20 @@ func TestHostSystem(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, ok, err := s.LookupAccount("fleet-web")
-	if err != nil || !ok || a.UID != 998 || a.GID != 997 || a.Home != "/var/lib/fleet/web" || fmt.Sprint(a.Groups) != "[sudo]" {
+	if err != nil || !ok || a.UID != 998 || a.GID != 997 || a.Group != "fleet-web" || a.Home != "/var/lib/fleet/web" || fmt.Sprint(a.Groups) != "[sudo]" {
 		t.Fatalf("%+v %v %v", a, ok, err)
+	}
+	// A primary gid that two groups share names no single group.
+	if a, _, _ := s.LookupAccount("fleet-db"); a.Group != "" {
+		t.Fatalf("shared gid: %+v", a)
+	}
+	s.euid = func() int { return 1000 }
+	if s.Privileged() {
+		t.Fatal("privileged as uid 1000")
+	}
+	s.euid = func() int { return 0 }
+	if !s.Privileged() {
+		t.Fatal("not privileged as root")
 	}
 	if _, ok, _ := s.LookupAccount("fleet-none"); ok {
 		t.Fatal("found a missing account")
@@ -996,7 +1159,7 @@ func TestNoTempFilesLeft(t *testing.T) {
 	r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
 	var names []string
 	for p := range r.tree() {
-		if strings.Contains(p, ".fleet-tmp") {
+		if strings.Contains(p, ".fleet-tmp") || strings.Contains(p, ".fleet-dir") {
 			names = append(names, p)
 		}
 	}

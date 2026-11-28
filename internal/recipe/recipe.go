@@ -30,7 +30,7 @@ const (
 	MaxEnv        = 32
 	MaxPathLen    = 512
 	MaxPathDepth  = 16
-	maxVersion    = 1 << 31
+	maxVersion    = 1<<31 - 1
 	maxLiteralLen = 1024
 )
 
@@ -123,8 +123,7 @@ type EnvVar struct {
 
 var (
 	valueNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
-	accountRe   = regexp.MustCompile(`^fleet-[a-z0-9][a-z0-9-]{0,24}$`)
-	unitRe      = regexp.MustCompile(`^fleet-[a-z0-9][a-z0-9-]{0,47}\.service$`)
+	suffixRe    = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	componentRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 	modeRe      = regexp.MustCompile(`^0[0-7]{3}$`)
 	envNameRe   = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
@@ -251,7 +250,7 @@ func (s Step) check(recipe string, decl map[string]ValueDecl, accounts, units, p
 		if s.Account == nil {
 			return errors.New("account.ensure takes account")
 		}
-		if err := s.Account.check(); err != nil {
+		if err := s.Account.check(recipe); err != nil {
 			return err
 		}
 		accounts[s.Account.Name] = true
@@ -264,7 +263,7 @@ func (s Step) check(recipe string, decl map[string]ValueDecl, accounts, units, p
 		}
 		units[s.Unit.Name] = true
 	case ActUnitEnable, ActUnitRestart:
-		if !unitRe.MatchString(s.Name) || !units[s.Name] {
+		if !units[s.Name] {
 			return errors.New("names a unit no earlier unit.put step writes")
 		}
 	default:
@@ -291,20 +290,47 @@ func (f *FileSpec) check(recipe string, decl map[string]ValueDecl, accounts map[
 	return err
 }
 
-func (a *AccountSpec) check() error {
-	if !accountRe.MatchString(a.Name) {
-		return errors.New("account name must start with fleet-")
+func (a *AccountSpec) check(recipe string) error {
+	if !ownName(recipe, a.Name, maxAccountLen) {
+		return errors.New("account name must be fleet-<recipe> or fleet-<recipe>-<suffix>")
 	}
-	if !under(a.Home, rootOpt) && !under(a.Home, rootVarLib) {
-		return errors.New("account home must be under /opt/fleet/ or /var/lib/fleet/")
+	if !atOrUnder(a.Home, rootOpt+"/"+recipe) && !atOrUnder(a.Home, rootVarLib+"/"+recipe) {
+		return errors.New("account home must be /opt/fleet/<recipe> or /var/lib/fleet/<recipe>, or below")
 	}
 	return checkPathSyntax(a.Home)
 }
 
+// Longest account name (the useradd limit) and unit name before ".service".
+const (
+	maxAccountLen = 32
+	maxUnitLen    = 64
+)
+
+// ownName reports whether n is fleet-<recipe> or fleet-<recipe>-<suffix>, at most max bytes. A
+// recipe name has no hyphen, so the recipe a name belongs to is always the text between "fleet-"
+// and the next hyphen: one recipe can never name another's account or unit.
+func ownName(recipe, n string, max int) bool {
+	base := "fleet-" + recipe
+	if len(n) > max {
+		return false
+	}
+	if n == base {
+		return true
+	}
+	rest, ok := strings.CutPrefix(n, base+"-")
+	return ok && suffixRe.MatchString(rest)
+}
+
+// ownUnit reports whether n is a unit name the recipe may write: fleet-<recipe>[-<suffix>].service.
+func ownUnit(recipe, n string) bool {
+	base, ok := strings.CutSuffix(n, ".service")
+	return ok && ownName(recipe, base, maxUnitLen)
+}
+
 func (u *UnitSpec) check(recipe string, accounts map[string]bool) error {
 	switch {
-	case !unitRe.MatchString(u.Name):
-		return errors.New("unit name must be fleet-<name>.service")
+	case !ownUnit(recipe, u.Name):
+		return errors.New("unit name must be fleet-<recipe>.service or fleet-<recipe>-<suffix>.service")
 	case !accounts[u.User]:
 		return errors.New("unit user must be an account an earlier step ensures")
 	case !unitText(u.Description, 256) || u.Description == "":
@@ -339,10 +365,11 @@ func (u *UnitSpec) check(recipe string, accounts map[string]bool) error {
 	return nil
 }
 
-// unitText reports whether s is printable ASCII, at most max bytes. Control characters, and so
-// newlines, can never reach a unit file.
+// unitText reports whether s is printable ASCII, at most max bytes, not ending in a backslash.
+// Control characters, and so newlines, can never reach a unit file, and no field can end its line
+// with a backslash, which systemd would read as a continuation onto the next line.
 func unitText(s string, max int) bool {
-	if len(s) > max {
+	if len(s) > max || strings.HasSuffix(s, `\`) {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -386,20 +413,23 @@ func checkPathSyntax(p string) error {
 // under reports whether p lies strictly below dir.
 func under(p, dir string) bool { return strings.HasPrefix(p, dir+"/") && len(p) > len(dir)+1 }
 
+// atOrUnder reports whether p is dir or lies below it.
+func atOrUnder(p, dir string) bool { return p == dir || under(p, dir) }
+
 // filePathRoot checks a file.put path and returns how many of its leading components must
-// already exist. file.put may write under /etc/fleet/ and /opt/fleet/<recipe>/. Units under
+// already exist. file.put may write under /etc/fleet/<recipe>/ and /opt/fleet/<recipe>/. Units under
 // /etc/systemd/system/ are written by unit.put only, so the hardening it adds cannot be bypassed.
 func filePathRoot(recipe, p string) (int, error) {
 	if err := checkPathSyntax(p); err != nil {
 		return 0, err
 	}
 	switch {
-	case under(p, rootEtcFleet):
+	case under(p, rootEtcFleet+"/"+recipe):
 		return 1, nil // /etc must exist
 	case under(p, rootOpt+"/"+recipe):
 		return 1, nil // /opt must exist
 	}
-	return 0, errors.New("path is outside /etc/fleet/ and /opt/fleet/<recipe>/")
+	return 0, errors.New("path is outside /etc/fleet/<recipe>/ and /opt/fleet/<recipe>/")
 }
 
 // unitPath returns the path of a unit file and how many leading components must exist.

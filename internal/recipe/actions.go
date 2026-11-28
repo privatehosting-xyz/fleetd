@@ -139,10 +139,10 @@ func (r *runState) owner(name string) (Account, error) {
 	return a, nil
 }
 
-// checkAccount reports whether a is an account this package would have made: not root, no
-// login, no other group, and (when home is set) that home.
+// checkAccount reports whether a is an account this package would have made: not root, its own
+// primary group, no login, no other group, and (when home is set) that home.
 func (r *runState) checkAccount(a Account, home string) error {
-	if a.UID == 0 || a.GID == 0 || !r.e.cfg.System.NologinShell(a.Shell) ||
+	if a.UID == 0 || a.GID == 0 || a.Group != a.Name || !r.e.cfg.System.NologinShell(a.Shell) ||
 		len(a.Groups) != 0 || (home != "" && a.Home != home) {
 		return errAccountMismatch
 	}

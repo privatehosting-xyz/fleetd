@@ -67,8 +67,10 @@ func NewEngine(cfg Config) *Engine {
 }
 
 // Advertise reports whether this daemon lists recipe.apply@1 in its hello: only where recipes are
-// applied and an owner key is built in.
-func (e *Engine) Advertise() bool { return e.cfg.System != nil && len(e.cfg.OwnerKeys) > 0 }
+// applied (Linux, as root) and an owner key is built in.
+func (e *Engine) Advertise() bool {
+	return e.cfg.System != nil && e.cfg.System.Privileged() && len(e.cfg.OwnerKeys) > 0
+}
 
 // Request is one recipe.apply command, already checked by the agent: signed by Fleet, for this
 // machine and session, and not expired.
@@ -115,7 +117,8 @@ func (e *Engine) at(point string) {
 // any point, converges on the same result.
 func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.RawMessage, *proto.ResultError) {
 	log := e.cfg.Logger
-	if e.cfg.System == nil {
+	// Nothing is read or written, and no seq is spent, where an apply could not succeed.
+	if e.cfg.System == nil || !e.cfg.System.Privileged() {
 		return nil, refuse(proto.RecipeUnsupported)
 	}
 	if len(e.cfg.OwnerKeys) == 0 {

@@ -88,8 +88,9 @@ func (t *fileTree) put(p string, fixed int, want fileState) (bool, string, error
 }
 
 // openDir opens the directory c in dir without following a link. If it is missing and create is
-// set, it makes it. A directory not owned by DirUID, or writable by group or others, is refused:
-// whoever controls it could swap what lies below.
+// set, it makes it. An existing directory is used as it is, never changed: it must be owned by
+// DirUID and not writable by group or others, or it is refused, because whoever controls it could
+// swap what lies below.
 func (t *fileTree) openDir(dir int, c string, create bool) (int, bool, error) {
 	made := false
 	fd, err := unix.Openat(dir, c, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -97,9 +98,8 @@ func (t *fileTree) openDir(dir int, c string, create bool) (int, bool, error) {
 		if !create {
 			return -1, false, errMissingParent
 		}
-		t.at("mkdir")
-		if err := unix.Mkdirat(dir, c, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
-			return -1, false, errIO
+		if err := t.mkdir(dir, c); err != nil {
+			return -1, false, err
 		}
 		made = true
 		fd, err = unix.Openat(dir, c, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -120,20 +120,55 @@ func (t *fileTree) openDir(dir int, c string, create bool) (int, bool, error) {
 		unix.Close(fd)
 		return -1, false, errUnsafeDir
 	}
-	// A directory this walk may make is brought to what it would have made, so one left half
-	// set up by a crash converges.
-	if create && (int(st.Gid) != t.DirGID || st.Mode&0o7777 != 0o755) {
-		if unix.Fchown(fd, t.DirUID, t.DirGID) != nil || unix.Fchmod(fd, 0o755) != nil {
-			unix.Close(fd)
-			return -1, false, errIO
-		}
-		made = true
-	}
-	if made && unix.Fsync(dir) != nil {
-		unix.Close(fd)
-		return -1, false, errIO
-	}
 	return fd, made, nil
+}
+
+// mkdir makes the directory c in dir, mode 0755 and owned by DirUID:DirGID, atomically: it is made
+// and set up under a temporary name, then renamed into place, so c never exists half set up. A
+// temporary directory left by a crash is removed first.
+func (t *fileTree) mkdir(dir int, c string) error {
+	tmp := "." + c + ".fleet-dir"
+	if err := unix.Unlinkat(dir, tmp, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+		return errIO
+	}
+	t.at("mkdir")
+	if err := unix.Mkdirat(dir, tmp, 0o700); err != nil {
+		return errIO
+	}
+	fail := func() error {
+		unix.Unlinkat(dir, tmp, unix.AT_REMOVEDIR)
+		return errIO
+	}
+	fd, err := unix.Openat(dir, tmp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fail()
+	}
+	// Owner first, then mode: a chown may clear mode bits.
+	err = unix.Fchown(fd, t.DirUID, t.DirGID)
+	if err == nil {
+		err = unix.Fchmod(fd, 0o755)
+	}
+	if err == nil {
+		err = unix.Fsync(fd)
+	}
+	unix.Close(fd)
+	if err != nil {
+		return fail()
+	}
+	t.at("mkdir-rename")
+	// The rename never replaces a name that appeared meanwhile; the caller then opens and checks
+	// what is there.
+	if err := renameNoReplace(dir, tmp, c); err != nil {
+		fail()
+		if errors.Is(err, unix.EEXIST) {
+			return nil
+		}
+		return errIO
+	}
+	if unix.Fsync(dir) != nil {
+		return errIO
+	}
+	return nil
 }
 
 // classify says why an openat of c in dir failed.
