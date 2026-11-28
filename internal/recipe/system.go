@@ -56,6 +56,11 @@ type System interface {
 	EnableUnit(ctx context.Context, unit string) error
 	UnitActive(ctx context.Context, unit string) (bool, error)
 	RestartUnit(ctx context.Context, unit string) error
+	// StopUnit stops the unit. A unit systemd has not loaded is already stopped: that is no error.
+	StopUnit(ctx context.Context, unit string) error
+	// DisableUnit removes every link to the unit's file from /etc/systemd/system: the ones
+	// enabling it and the one LinkUnit asked for. systemctl has no separate unlink; disable is it.
+	DisableUnit(ctx context.Context, unit string) error
 }
 
 // runner runs one command with a fixed argument list and returns its standard output and exit
@@ -319,4 +324,22 @@ func (s *hostSystem) UnitActive(ctx context.Context, unit string) (bool, error) 
 
 func (s *hostSystem) RestartUnit(ctx context.Context, unit string) error {
 	return s.mustRun(ctx, s.systemd, "restart", "--", unit)
+}
+
+// systemctlNotLoaded is the exit status of systemctl stop for a unit systemd has not loaded.
+const systemctlNotLoaded = 5
+
+func (s *hostSystem) StopUnit(ctx context.Context, unit string) error {
+	_, code, err := s.exec(ctx, s.systemd, "stop", "--", unit)
+	if err != nil {
+		return err
+	}
+	if code != 0 && code != systemctlNotLoaded {
+		return errors.New("recipe: systemctl exited " + strconv.Itoa(code))
+	}
+	return nil
+}
+
+func (s *hostSystem) DisableUnit(ctx context.Context, unit string) error {
+	return s.mustRun(ctx, s.systemd, "disable", "--", unit)
 }

@@ -98,8 +98,8 @@ invalid UTF-8 and trailing data are refused.
 | `values` | at most 16 declarations; names `[a-z][a-z0-9_]{0,31}`, each once |
 | `steps` | 1 to 64 steps; ids `[a-z][a-z0-9-]{0,31}`, each once |
 
-Each step sets exactly the one field its action takes: `file`, `fetch`, `account`, `unit` or
-`name`.
+Each step sets exactly the one field its action takes: `file`, `fetch`, `account`, `unit`, or
+`name` for `unit.enable`, `unit.restart` and `unit.remove`.
 
 A recipe may touch only what is named after it, so one signed recipe can never overwrite another's
 files, accounts or units:
@@ -110,7 +110,11 @@ files, accounts or units:
 | accounts | `fleet-<recipe>` or `fleet-<recipe>-<suffix>`, at most 32 bytes |
 | account homes | `/opt/fleet/<recipe>` or `/var/lib/fleet/<recipe>`, or below |
 | units | `fleet-<recipe>.service` or `fleet-<recipe>-<suffix>.service` |
-| unit programs | below `/opt/fleet/<recipe>/` |
+| unit programs | below `/opt/fleet/<recipe>/`, not in its `data` directory |
+
+`/opt/fleet/<recipe>/data` is the recipe's data directory: only the recipe's service writes in it
+(see `data_dir` under `unit.put`). No `file.put` path, `file.fetch` path or unpack directory may be
+it or below it, in any recipe, whether or not a unit asks for the directory.
 
 A suffix is lower-case letters and digits in hyphen-separated words.
 
@@ -202,7 +206,7 @@ Each action looks at the machine first and changes only what differs, so running
 nothing. A step reports only its status (`changed`, `unchanged` or `failed`) and, for the actions
 that write a file, the SHA-256 of the file now in place. A failure is a fixed word: `symlink`,
 `not_directory`, `not_regular`, `unsafe_directory`, `missing_parent`, `io`, `no_account`,
-`account_mismatch`, `unit_changed`, `download`, `size_mismatch`, `hash_mismatch`, `no_space`,
+`account_mismatch`, `unit_exists`, `unit_changed`, `download`, `size_mismatch`, `hash_mismatch`, `no_space`,
 `bad_archive`, `archive_too_large`, `timeout` or `system`.
 
 ### file.put
@@ -330,13 +334,28 @@ and systemd is not asked.
   quoted, with `%` and `$` doubled so systemd expands no specifier or variable.
 - `environment`: at most 32 entries, names `[A-Z_][A-Z0-9_]*`, quoted, `%` doubled.
 - `restart`: `no`, `on-failure` or `always`.
+- `data_dir`: `true` or omitted. With `true`, the unit gets
+  `ReadWritePaths=/opt/fleet/<recipe>/data`, the one path it may write, and the step makes that
+  directory before it writes the unit file: owned by `user` and its group, mode `0700`. A missing
+  directory is made under a temporary name and renamed into place, as `file.put` makes one. A
+  symbolic link or anything else that is not a directory at that path fails the step (`symlink`,
+  `not_directory`) and is left alone, and the unit file is not written. An existing directory
+  whose owner, group or mode differs gets them back (the step is then `changed`); what is in it
+  is never looked at or changed. Every unit of a recipe with `data_dir` runs as the same account.
+- `network`: omitted, empty, or `loopback`. With `loopback` the unit gets `IPAddressDeny=any` and
+  `IPAddressAllow=localhost`, so the kernel drops its packets to and from anything but the
+  machine itself. systemd enforces these with cgroup BPF and skips them without an error where
+  that is missing (some containers), so a service under `loopback` must also bind to
+  `127.0.0.1` itself. `PrivateNetwork` is not used: the service stays reachable on `127.0.0.1`.
 - `credentials`: reserved and must be empty.
 - Every field is printable ASCII and does not end in a backslash, so no field can add a line or
   continue its line onto the next.
 
 Every unit gets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
 `PrivateTmp=yes` and empty `CapabilityBoundingSet=` and `AmbientCapabilities=`, after the
-recipe's own lines.
+recipe's own lines. No unit gets a device or memory rule (`PrivateDevices`, `DevicePolicy`,
+`DeviceAllow`, `MemoryDenyWriteExecute`): a service may need the machine's devices, such as a
+GPU, and to generate code at run time.
 
 A unit running as root with no capabilities would pass the ptrace check behind the daemon's
 `/proc`, so the machine would report `sandbox_processes` and refuse recipes while it ran (see
@@ -357,6 +376,23 @@ holds; otherwise it is `unchanged`:
 - this exact recipe and values never got past this step (an apply stopped by a crash after its
   changes but before the restart restarts on the next run);
 - the unit is not active.
+
+### unit.remove
+
+Takes out a unit an earlier version of the recipe put, named in `name` (a unit named for the
+recipe, see above). If `/etc/systemd/system/<unit>` is the recipe's link, the step stops the unit
+if it is active (`systemctl stop`), then runs `systemctl disable`, which removes the enablement
+links and the link `unit.put` made; it fails with `system` if the unit is still active or still
+linked after. It then deletes `/etc/fleet/<recipe>/units/<unit>` and any temporary file a crash
+left beside it, drops the file's fingerprint from the recipe state and runs
+`systemctl daemon-reload`. Anything else of that name in `/etc/systemd/system` fails the step with
+`unit_exists` before anything is stopped. A unit that is not linked and has no file is
+`unchanged`; a directory at the file's path fails with `not_regular`.
+
+The data directory and the unit's account stay: `unit.remove` deletes neither.
+
+A recipe cannot both `unit.put` and `unit.remove` one unit, remove it twice, or `unit.enable` or
+`unit.restart` it after removing it.
 
 Commands are run with a fixed environment (`PATH`, `LC_ALL=C`, no pager, no colour), from `/`,
 with every name after `--`. Each step has its own deadline, two minutes by default (a
@@ -387,7 +423,8 @@ apply with `state_error`; it is never reset on its own.
 The record is stored before the first step and after each step. Each action is idempotent and
 every write is atomic, so if the daemon is killed at any instant, applying the same recipe again
 converges on the same machine, and the restart rule above makes sure a pending restart is not
-lost.
+lost. `unit.remove` looks at each part afresh (the link, whether the unit runs, the file), so a
+removal stopped at any point is finished by the next apply.
 
 `file.fetch` leaves `.<name>.fleet-fetch` files and `.<dir>.fleet-unpack` directories only while
 it runs. One a killed daemon leaves behind is removed at the next start of the daemon and at the
@@ -396,7 +433,8 @@ of its path. At start the daemon also looks for them anywhere below `/opt/fleet/
 recipe in the state, so one left by a crash during the very first fetch of a path, before the state
 names it, is removed too (the recipe is in the state before its first step runs). That search
 enters only directories owned by root and not writable by group or others, never through a link,
-does not enter the unpacked trees the state names, and stops after 65536 names.
+does not enter the unpacked trees the state names or any recipe's data directory, and stops after
+65536 names.
 
 ## Wire messages
 

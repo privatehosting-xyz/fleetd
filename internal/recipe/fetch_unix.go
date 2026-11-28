@@ -381,9 +381,12 @@ func freeSpace(fd int) (uint64, error) {
 
 // sweep removes the temporary download and unpacked tree a crash or a failed run may have left
 // beside each of paths. The directories are walked as put walks them; one that is missing or not
-// safe is skipped.
+// safe is skipped, and so is anything in a recipe's data directory, which is the service's.
 func (t *fileTree) sweep(paths map[string]string, log interface{ Warn(string, ...any) }) {
 	for p := range paths {
+		if inDataDir(p) {
+			continue
+		}
 		dir, name, _, err := t.walkParent(p, 0, false)
 		if err != nil {
 			continue
@@ -409,7 +412,8 @@ const (
 // first fetch of a file). Only directories put would write in are entered: owned by DirUID, not
 // writable by group or others, and never through a link. The trees in skip (the unpacked
 // directories the state names) are not entered, so the sweep reads only the recipe's own
-// directories, and it stops after sweepMaxEntries names.
+// directories, and it stops after sweepMaxEntries names. The recipe's data directory is never
+// entered: what is in it is the service's.
 func (t *fileTree) sweepRecipe(recipe string, skip map[string]string, log interface{ Warn(string, ...any) }) {
 	dir, _, _, err := t.walkParent(rootOpt+"/"+recipe+"/x", 0, false)
 	if err != nil {
@@ -453,7 +457,7 @@ func (t *fileTree) sweepDir(dir int, path string, depth int, skip map[string]str
 					log.Warn("recipe: unpacked tree left behind", "path", path+"/"+n, "err", err)
 				}
 			case isDir && depth+1 < sweepMaxDepth:
-				if _, ok := skip[path+"/"+n]; ok {
+				if _, ok := skip[path+"/"+n]; ok || inDataDir(path+"/"+n) {
 					continue
 				}
 				sub, _, err := t.openDir(dir, n, false)
@@ -468,4 +472,14 @@ func (t *fileTree) sweepDir(dir int, path string, depth int, skip map[string]str
 			return
 		}
 	}
+}
+
+// inDataDir reports whether p is a recipe's data directory or below one.
+func inDataDir(p string) bool {
+	rest, ok := strings.CutPrefix(p, rootOpt+"/")
+	if !ok {
+		return false
+	}
+	_, rest, ok = strings.Cut(rest, "/")
+	return ok && (rest == dataName || strings.HasPrefix(rest, dataName+"/"))
 }

@@ -25,12 +25,25 @@ func renderUnit(recipe string, u *UnitSpec) []byte {
 		b.WriteString("Environment=" + quote(e.Name+"="+e.Value, false) + "\n")
 	}
 	b.WriteString("Restart=" + u.Restart + "\n")
+	// The data directory is the one path the unit may write; ProtectSystem=strict below keeps
+	// everything else read-only.
+	if u.DataDir {
+		b.WriteString("ReadWritePaths=" + dataDir(recipe) + "\n")
+	}
+	// The kernel drops the unit's packets to and from anything but the machine itself. systemd
+	// skips these lines where cgroup BPF is missing, so the service must bind to 127.0.0.1 too.
+	// PrivateNetwork is not used: the daemon reaches the service on 127.0.0.1.
+	if u.Network == NetworkLoopback {
+		b.WriteString("IPAddressDeny=any\nIPAddressAllow=localhost\n")
+	}
 	b.WriteString(hardening)
 	b.WriteString("\n[Install]\nWantedBy=multi-user.target\n")
 	return []byte(b.String())
 }
 
-// hardening is added to every unit a recipe writes.
+// hardening is added to every unit a recipe writes. It holds no device or memory rule
+// (PrivateDevices, DevicePolicy, DeviceAllow, MemoryDenyWriteExecute): a recipe's service may need
+// the machine's device nodes and to generate code at run time, as a GPU program does.
 const hardening = `NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

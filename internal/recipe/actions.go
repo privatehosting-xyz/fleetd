@@ -131,12 +131,22 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		if user.UID == 0 {
 			return false, "", errAccountMismatch
 		}
+		// The data directory comes first, so the unit file never names a directory that is not
+		// there: systemd refuses to start a unit whose ReadWritePaths= is missing.
+		dataChanged := false
+		if s.Unit.DataDir {
+			dataChanged, err = r.tree.ensureDataDir(dataDir(r.recipe.Name), 1, user.UID, user.GID)
+			if err != nil {
+				return false, "", err
+			}
+		}
 		p, fixed := unitPath(r.recipe.Name, s.Unit.Name)
 		want := fileState{data: content, mode: 0o644, uid: r.root.UID, gid: r.root.GID}
 		res, err := r.put(p, fixed, want)
 		if err != nil {
 			return false, "", err
 		}
+		res.changed = res.changed || dataChanged
 		if r.units == nil {
 			r.units = map[string]unitFile{}
 		}
@@ -193,8 +203,74 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 			return false, "", err
 		}
 		return true, "", sys.RestartUnit(ctx, s.Name)
+	case ActUnitRemove:
+		return r.removeUnit(ctx, s.Name)
 	}
 	return false, "", errSystem
+}
+
+// removeUnit stops, disables and unlinks the recipe's unit, deletes its file and has systemd
+// reload. Each part checks the machine first and does nothing when it is done already, so a run
+// after a crash at any point finishes the job. The data directory and the account stay.
+func (r *runState) removeUnit(ctx context.Context, name string) (bool, string, error) {
+	sys := r.e.cfg.System
+	p, _ := unitPath(r.recipe.Name, name)
+	// A unit of that name that is not this recipe's link is someone else's: the step fails before
+	// anything is stopped. A unit that is not linked is not one systemd can run from this
+	// recipe's file, so only the file is left to delete.
+	linked, err := sys.UnitLinked(name, p)
+	if err != nil {
+		return false, "", err
+	}
+	changed := false
+	if linked {
+		active, err := sys.UnitActive(ctx, name)
+		if err != nil {
+			return false, "", err
+		}
+		if active {
+			r.e.at("stop")
+			if err := sys.StopUnit(ctx, name); err != nil {
+				return false, "", err
+			}
+			if active, err = sys.UnitActive(ctx, name); err != nil {
+				return false, "", err
+			}
+			if active {
+				return false, "", errSystem
+			}
+		}
+		r.e.at("disable")
+		// disable removes the enablement links and the link LinkUnit made.
+		if err := sys.DisableUnit(ctx, name); err != nil {
+			return false, "", err
+		}
+		if err := sys.Refresh(ctx); err != nil {
+			return false, "", err
+		}
+		if linked, err = sys.UnitLinked(name, p); err != nil {
+			return false, "", err
+		}
+		if linked {
+			return false, "", errSystem
+		}
+		changed = true
+	}
+	removed, err := r.tree.remove(p)
+	if err != nil {
+		return false, "", err
+	}
+	changed = changed || removed
+	if _, ok := r.files[p]; ok {
+		delete(r.files, p)
+		r.dirty = true
+	}
+	delete(r.units, name)
+	r.e.at("reload")
+	if err := sys.DaemonReload(ctx); err != nil {
+		return false, "", err
+	}
+	return changed, "", nil
 }
 
 // put writes one file, keeping its fingerprint for the next run.

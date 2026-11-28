@@ -159,7 +159,7 @@ func (r *rig) fetchEngine(b *blobServer, hook func(string)) *Engine {
 	return e
 }
 
-const blobPath = "/opt/fleet/web/data/blob"
+const blobPath = "/opt/fleet/web/blobs/blob"
 
 func fetchStep(url string, content []byte, unpack *UnpackSpec) Step {
 	return Step{ID: "fetch", Action: ActFileFetch, Fetch: &FetchSpec{
@@ -355,7 +355,7 @@ func TestFetchSymlinkDestination(t *testing.T) {
 	blob := randomBytes(t, 1000)
 	b.files["blob"] = blob
 	r := newRig(t)
-	os.MkdirAll(filepath.Join(r.root, "opt/fleet/web/data"), 0o755)
+	os.MkdirAll(filepath.Join(r.root, "opt/fleet/web/blobs"), 0o755)
 	target := filepath.Join(t.TempDir(), "elsewhere")
 	os.Symlink(target, filepath.Join(r.root, blobPath))
 	res, _ := r.applyRecipe(r.fetchEngine(b, nil), fetchRecipe(1, fetchStep(b.url("/f/blob"), blob, nil)))
@@ -415,7 +415,7 @@ func TestFetchParseRefuses(t *testing.T) {
 		"dir outside":        mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/other/tree" }),
 		"dir recipe root":    mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/web" }),
 		"dir etc":            mod(func(f *FetchSpec) { f.Unpack.Dir = "/etc/fleet/web/tree" }),
-		"dir holds archive":  mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/web/data" }),
+		"dir holds archive":  mod(func(f *FetchSpec) { f.Unpack.Dir = "/opt/fleet/web/blobs" }),
 		"dir is archive":     mod(func(f *FetchSpec) { f.Unpack.Dir = blobPath }),
 	}
 	acct := fetchRecipe(1,
@@ -754,7 +754,7 @@ func TestFetchLeftovers(t *testing.T) {
 	b.files["a"] = arch
 	rec := fetchRecipe(1, fetchStep(b.url("/f/a"), arch, unpackSpec(FormatTarGz)))
 	plant := func(r *rig) {
-		os.WriteFile(filepath.Join(r.root, "opt/fleet/web/data/.blob.fleet-fetch"), []byte("partial"), 0o600)
+		os.WriteFile(filepath.Join(r.root, "opt/fleet/web/blobs/.blob.fleet-fetch"), []byte("partial"), 0o600)
 		os.MkdirAll(filepath.Join(r.root, "opt/fleet/web/.tree.fleet-unpack/deep/er"), 0o700)
 		os.WriteFile(filepath.Join(r.root, "opt/fleet/web/.tree.fleet-unpack/deep/er/f"), []byte("x"), 0o600)
 		os.Symlink("/", filepath.Join(r.root, "opt/fleet/web/.tree.fleet-unpack/root"))
@@ -789,7 +789,7 @@ func TestFetchLeftovers(t *testing.T) {
 	})
 	t.Run("first apply", func(t *testing.T) {
 		r := newRig(t)
-		os.MkdirAll(filepath.Join(r.root, "opt/fleet/web/data"), 0o755)
+		os.MkdirAll(filepath.Join(r.root, "opt/fleet/web/blobs"), 0o755)
 		plant(r)
 		res, rerr := r.applyRecipe(r.fetchEngine(b, nil), rec)
 		if rerr != nil || statuses(res) != "changed" {
