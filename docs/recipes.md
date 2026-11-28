@@ -35,12 +35,16 @@ its state. So:
   where the account files are root's with an owner write bit (the Debian family, mode 0640, and
   Arch, 0600). Where they are mode 0000 (the Red Hat family) useradd fails and the step with it:
   making accounts there is not supported. A home under `/var/lib/fleet` is named, never created.
+  systemd stops useradd after 90 seconds.
 - The daemon learns which accounts and `fleet-*` units exist from a snapshot: a helper,
   `fleetd snapshot`, run in its own transient unit `fleetd-snapshot.service` with no capability
 but the unused `CAP_BLOCK_SUSPEND`,
   reads `/etc/passwd`, `/etc/group` (password fields dropped) and the `fleet-*` names in
   `/etc/systemd/system`, and writes them to `/run/fleetd`. It runs before each apply and after
-  each account it makes.
+  each account it makes. systemd stops it after 45 seconds.
+- A transient unit that fails, or whose `systemd-run` the daemon gives up on, is stopped and its
+  failed state cleared (`systemctl stop` and `reset-failed`), so the next run under the same
+  name is not blocked.
 
 ## Format
 
@@ -230,6 +234,11 @@ and systemd is not asked.
 Every unit gets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
 `PrivateTmp=yes` and empty `CapabilityBoundingSet=` and `AmbientCapabilities=`, after the
 recipe's own lines.
+
+A unit running as root with no capabilities would pass the ptrace check behind the daemon's
+`/proc`, so the machine would report `sandbox_processes` and refuse recipes while it ran (see
+Other processes in the README). `unit.put` cannot write one: `user` is always a `fleet-*`
+account, never root, and a process of another uid is out of the daemon's sight.
 
 ### unit.enable
 

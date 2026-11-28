@@ -109,10 +109,7 @@ func newHostSystem(root, binary string, run runner) (*hostSystem, error) {
 // lookup fails until a Refresh succeeds.
 func (s *hostSystem) Refresh(ctx context.Context) error {
 	s.snap = nil
-	snap, err := snapshot.Refresh(ctx, func(ctx context.Context, argv []string) (int, error) {
-		_, code, err := s.run(ctx, argv)
-		return code, err
-	}, s.sdrun, s.binary, filepath.Join(s.root, snapshot.Dir))
+	snap, err := snapshot.Refresh(ctx, s.runCode, s.sdrun, s.systemd, s.binary, filepath.Join(s.root, snapshot.Dir))
 	if err != nil {
 		return err
 	}
@@ -177,6 +174,12 @@ func (s *hostSystem) NologinShell(shell string) bool {
 	return false
 }
 
+// runCode runs argv and returns its exit status only.
+func (s *hostSystem) runCode(ctx context.Context, argv []string) (int, error) {
+	_, code, err := s.run(ctx, argv)
+	return code, err
+}
+
 func (s *hostSystem) exec(ctx context.Context, argv ...string) ([]byte, int, error) {
 	return s.run(ctx, argv)
 }
@@ -236,15 +239,26 @@ var AccountUnitSandbox = []string{
 	"SystemCallFilter=@system-service",
 	"SystemCallErrorNumber=EPERM",
 	"UMask=0022",
+	// A oneshot has no start timeout of its own: useradd stuck on a lock or a dead name service
+	// would stay active under the account's unit name. systemd kills it after this, before the
+	// daemon gives up on systemd-run (two minutes).
+	"TimeoutStartSec=" + AccountUnitTimeout,
 }
+
+// AccountUnitTimeout is how long systemd lets useradd run.
+const AccountUnitTimeout = "90s"
 
 // CreateAccount runs useradd in a transient unit of its own: the daemon's sandbox cannot write
 // /etc. systemd-run starts the oneshot unit and waits for it to finish, and exits non-zero if
 // useradd fails. --wait is not used: it needs the D-Bus system bus, which the daemon does not see.
 // useradd runs with --no-log-init, so it writes nothing to /var/log, which its sandbox keeps
 // read-only, and the lastlog and faillog entries are not needed for an account with no login.
+//
+// When it does not finish well, the unit is stopped and its failed state cleared, so a retry is
+// not blocked by a unit of the same name.
 func (s *hostSystem) CreateAccount(ctx context.Context, name, home string) error {
 	if err := s.mustRun(ctx, accountArgv(s.sdrun, s.useradd, s.nologin, name, home)...); err != nil {
+		snapshot.Stop(ctx, s.runCode, s.systemd, AccountUnitPrefix+name+".service")
 		return err
 	}
 	return s.Refresh(ctx)

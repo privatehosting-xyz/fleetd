@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -134,7 +135,14 @@ var Sandbox = []string{
 	"SystemCallFilter=~@privileged @resources",
 	"SystemCallErrorNumber=EPERM",
 	"UMask=0077",
+	// A oneshot has no start timeout of its own: a helper stuck on a dead network mount would stay
+	// active under the fixed name, and every later run would fail. systemd kills it after this,
+	// before the daemon gives up on systemd-run (a minute for the facts, two for a step).
+	"TimeoutStartSec=" + Timeout,
 }
+
+// Timeout is how long systemd lets the helper run.
+const Timeout = "45s"
 
 // Take reads the snapshot under root ("/" in the helper, a temporary directory in tests). measure
 // sizes one mount.
@@ -311,12 +319,30 @@ func Argv(sdrun, binary string) []string {
 	return append(argv, "--", binary, "snapshot")
 }
 
+// StopArgv are the commands that stop unit and clear a failed state, so a run that went wrong
+// (systemd-run killed while the unit runs on, or the unit failed) leaves nothing that blocks the
+// next run under the same name. Both may fail: the unit is often gone already.
+func StopArgv(systemctl, unit string) [][]string {
+	return [][]string{{systemctl, "stop", "--", unit}, {systemctl, "reset-failed", "--", unit}}
+}
+
+// Stop runs StopArgv for unit with a context of its own, so it runs when ctx has already ended.
+func Stop(ctx context.Context, run Runner, systemctl, unit string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	for _, argv := range StopArgv(systemctl, unit) {
+		_, _ = run(ctx, argv)
+	}
+}
+
 // mu keeps to one helper at a time in this process: the unit has a fixed name.
 var mu sync.Mutex
 
 // Refresh runs the helper and reads what it wrote to dir. The old snapshot is removed first, so a
 // helper that wrote nothing is never taken for one that did.
-func Refresh(ctx context.Context, run Runner, sdrun, binary, dir string) (*Snapshot, error) {
+//
+// When the helper does not finish well, the unit is stopped and its failed state cleared.
+func Refresh(ctx context.Context, run Runner, sdrun, systemctl, binary, dir string) (*Snapshot, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if err := checkDir(dir); err != nil {
@@ -326,11 +352,12 @@ func Refresh(ctx context.Context, run Runner, sdrun, binary, dir string) (*Snaps
 		return nil, err
 	}
 	code, err := run(ctx, Argv(sdrun, binary))
-	if err != nil {
-		return nil, err
+	if err == nil && code != 0 {
+		err = errors.New("snapshot: the helper exited " + strconv.Itoa(code))
 	}
-	if code != 0 {
-		return nil, errors.New("snapshot: the helper exited " + strconv.Itoa(code))
+	if err != nil {
+		Stop(ctx, run, systemctl, Unit)
+		return nil, err
 	}
 	return Read(dir)
 }

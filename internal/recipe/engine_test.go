@@ -1417,7 +1417,7 @@ func TestHostSystem(t *testing.T) {
 	// useradd keeps CAP_CHOWN, and the marker that puts it out of the daemon's reach, and nothing
 	// else. Drop-ins add to a capability set, so none may name more.
 	if all := strings.Join(AccountUnitSandbox, "\n"); !strings.Contains(all, "CapabilityBoundingSet=CAP_CHOWN "+snapshot.MarkerCap+"\n") ||
-		strings.Count(all, "CAP_") != 2 {
+		strings.Count(all, "CAP_") != 2 || !strings.Contains(all, "\nTimeoutStartSec="+AccountUnitTimeout) {
 		t.Fatalf("useradd capabilities: %v", AccountUnitSandbox)
 	}
 	props := ""
@@ -1470,14 +1470,23 @@ func TestHostSystem(t *testing.T) {
 	// useradd's unit failing is CreateAccount failing, and nothing is refreshed after it.
 	useraddFails = true
 	calls = nil
-	if err := s.CreateAccount(ctx, "fleet-x", "/var/lib/fleet/x"); err == nil || len(calls) != 1 {
+	// Its unit is then stopped and its failed state cleared, even when ctx has ended, so a retry
+	// under the same name is not blocked.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.CreateAccount(cctx, "fleet-x", "/var/lib/fleet/x"); err == nil || len(calls) != 3 ||
+		calls[1] != "/usr/bin/systemctl stop -- fleetd-account-fleet-x.service" ||
+		calls[2] != "/usr/bin/systemctl reset-failed -- fleetd-account-fleet-x.service" {
 		t.Fatalf("a failing useradd: %v, calls %v", err, calls)
 	}
 	useraddFails = false
-	// A helper that fails leaves no snapshot, so nothing is looked up from an old one.
+	// A helper that fails leaves no snapshot, so nothing is looked up from an old one, and its
+	// unit is stopped and cleared too.
 	helperFails = true
-	if err := s.Refresh(ctx); err == nil {
-		t.Fatal("refresh with a failing helper")
+	calls = nil
+	if err := s.Refresh(ctx); err == nil || fmt.Sprint(calls) != "["+snapArgv+" /usr/bin/systemctl stop -- "+snapshot.Unit+
+		" /usr/bin/systemctl reset-failed -- "+snapshot.Unit+"]" {
+		t.Fatalf("refresh with a failing helper: %v %v", err, calls)
 	}
 	if _, _, err := s.LookupAccount("root"); !errors.Is(err, errNoSnapshot) {
 		t.Fatalf("lookup after a failed refresh: %v", err)

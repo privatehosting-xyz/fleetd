@@ -141,29 +141,58 @@ func TestRefresh(t *testing.T) {
 		}
 		return code, nil
 	}
-	s, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/usr/lib/fleetd/fleetd", dir)
+	s, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/usr/bin/systemctl", "/usr/lib/fleetd/fleetd", dir)
 	if err != nil || len(s.Passwd) != 2 {
 		t.Fatalf("%v %v", s, err)
 	}
 	// The helper's command line is fixed and ends with the bare subcommand.
 	a := argvs[0]
 	if !strings.HasPrefix(a, "/usr/bin/systemd-run --quiet --collect --no-ask-password --service-type=oneshot --unit="+Unit+" ") ||
-		!strings.HasSuffix(a, " --property=UMask=0077 -- /usr/lib/fleetd/fleetd snapshot") || !strings.Contains(a, "--property=CapabilityBoundingSet=CAP_BLOCK_SUSPEND ") {
+		!strings.HasSuffix(a, " --property=TimeoutStartSec=45s -- /usr/lib/fleetd/fleetd snapshot") || !strings.Contains(a, "--property=CapabilityBoundingSet=CAP_BLOCK_SUSPEND ") {
 		t.Fatalf("argv %s", a)
+	}
+	if len(argvs) != 1 {
+		t.Fatalf("a helper that did well was stopped: %v", argvs)
+	}
+	stopped := func() bool {
+		n := len(argvs)
+		return n >= 3 && argvs[n-2] == "/usr/bin/systemctl stop -- "+Unit && argvs[n-1] == "/usr/bin/systemctl reset-failed -- "+Unit
 	}
 	// A helper that wrote nothing is not taken for one that did: the old file is gone first.
 	write = false
-	if _, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/x", dir); err == nil {
+	if _, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/usr/bin/systemctl", "/x", dir); err == nil {
 		t.Fatal("an old snapshot was read")
 	}
 	// A helper that failed is an error, whatever it wrote.
 	write, code = true, 1
-	if _, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/x", dir); err == nil {
+	if _, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/usr/bin/systemctl", "/x", dir); err == nil {
 		t.Fatal("a failed helper was taken")
 	}
-	run = func(context.Context, []string) (int, error) { return 0, errors.New("no systemd-run") }
-	if _, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/x", dir); err == nil {
-		t.Fatal("a helper that did not start was taken")
+	// A failed helper's unit is stopped and its failed state cleared.
+	if !stopped() {
+		t.Fatalf("a failed helper left its unit: %v", argvs)
+	}
+	// So is one whose systemd-run did not finish: killed when ctx ended, the unit may run on. The
+	// stop runs with a context of its own.
+	argvs = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	run = func(c context.Context, argv []string) (int, error) {
+		argvs = append(argvs, strings.Join(argv, " "))
+		if strings.Contains(argvs[len(argvs)-1], "systemd-run") {
+			cancel()
+			return 0, c.Err()
+		}
+		if c.Err() != nil {
+			t.Errorf("stopped with an ended context: %v", argv)
+		}
+		return 5, nil // the unit is gone already: systemctl fails, which is fine
+	}
+	if _, err := Refresh(ctx, run, "/usr/bin/systemd-run", "/usr/bin/systemctl", "/x", dir); err == nil || !stopped() {
+		t.Fatalf("a helper that did not finish: %v %v", err, argvs)
+	}
+	// The helper's unit has a time limit, as a oneshot has none of its own.
+	if !strings.Contains(strings.Join(Sandbox, "\n"), "TimeoutStartSec="+Timeout) {
+		t.Fatalf("no time limit: %v", Sandbox)
 	}
 }
 

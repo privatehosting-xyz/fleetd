@@ -144,8 +144,17 @@ its `/proc/<pid>` (`root`, `cwd`, `fd`, `environ`, `cmdline`) cannot be opened. 
 capabilities in the daemon do not do this on their own: a same-uid process with fewer
 capabilities passes the check.
 
-- Processes outside the sandbox (systemd, services, logins) keep capabilities the daemon has not,
-  so it does not see them.
+- Most processes outside the sandbox (systemd, most services, logins) keep capabilities the
+  daemon has not, so it does not see them. Not all do: a root process with no capabilities, or
+  `CAP_CHOWN` alone, passes the check. Common ones are services with an empty bounding set,
+  such as `systemd-localed` (started on demand over D-Bus, for `localectl`, and gone again
+  after a short idle time), and root containers started with every capability dropped (for
+  example `--cap-drop=ALL` without a user namespace). While such a process runs, the machine
+  reports `sandbox_processes` (see below) and recipes are refused.
+- A unit a recipe writes never runs as root: its user must be a `fleet-*` account the recipe
+  makes, so the uid differs and the daemon does not see it.
+- Being uid 0, the daemon can send a signal to any other root process on the machine, seen in
+  `/proc` or not, which needs code execution in the daemon.
 - The two transient units are root and see more than the daemon (useradd writes `/etc`, the
   helper reads all of it), so each holds `CAP_BLOCK_SUSPEND`, which the daemon's bounding set
   lacks and none of the units' directives take away (`ProtectClock` takes `CAP_SYS_TIME` and
@@ -184,6 +193,11 @@ capabilities passes the check.
 - The process check runs at each report, under the apply lock and before each step, not in
   between: a container process that starts after a check is in the daemon's reach until the next
   check calls the sandbox not full.
+- The check sees only what `/proc` lists, and `/proc` lists a process by its main thread. A
+  thread that drops its capabilities on its own, in a process whose main thread keeps them, is
+  not listed (nor under that process's `task`), yet its `/proc/<tid>` can be opened, `root`
+  included. Finding such threads means trying every pid up to `pid_max` (about 2.5 seconds for
+  4194304 in the test VM), which the daemon does not do.
 - With SELinux enforcing, `NoNewPrivileges=yes` stops domain transitions, so `useradd` runs in
   the daemon's domain; a policy that needs the transition makes account steps fail.
 - `useradd` on a system set to create mail spools tries `/var/spool/mail`, which it may not
