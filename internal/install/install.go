@@ -119,6 +119,11 @@ type Options struct {
 	Mounts   []string
 	Services []string
 	Sandbox  string // linux: auto, full or minimal
+
+	// made are the directories this run made on the way to install's own (see parents).
+	made []string
+	// saving is set while saveDirs writes the list, whose own parents may be recorded meanwhile.
+	saving bool
 }
 
 func (o *Options) path(p string) string {
@@ -199,14 +204,26 @@ func (o *Options) fchown(f *os.File, owner string) error {
 	return f.Chown(uid, gid)
 }
 
+// mkdir makes p, one of install's own directories, with mode and owner set explicitly; the
+// directories above it are made or checked by parents.
 func (o *Options) mkdir(p string, mode fs.FileMode, owner string) error {
+	if err := o.parents(filepath.Dir(p), filepath.Base(p)); err != nil {
+		return err
+	}
 	o.say("  dir   %s %o %s", p, mode, owner)
 	if o.DryRun {
 		return nil
 	}
 	full := o.path(p)
-	if err := os.MkdirAll(full, mode); err != nil {
+	if err := os.Mkdir(full, mode); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
+	}
+	fi, err := os.Lstat(full)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("install: %s is not a directory", p)
 	}
 	if err := os.Chmod(full, mode); err != nil {
 		return err
@@ -216,14 +233,14 @@ func (o *Options) mkdir(p string, mode fs.FileMode, owner string) error {
 
 // write puts data at p atomically.
 func (o *Options) write(p string, data []byte, mode fs.FileMode, owner string) error {
+	if err := o.parents(filepath.Dir(p), filepath.Base(p)); err != nil {
+		return err
+	}
 	o.say("  file  %s %o %s", p, mode, owner)
 	if o.DryRun {
 		return nil
 	}
 	full := o.path(p)
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return err
-	}
 	tmp, err := os.CreateTemp(filepath.Dir(full), "."+filepath.Base(full)+".tmp-*")
 	if err != nil {
 		return err
@@ -330,7 +347,14 @@ func Install(ctx context.Context, o Options) error {
 	}
 
 	o.say("installing fleetd")
+	if err := o.checkAllParents(); err != nil {
+		return err
+	}
 	if err := o.mkdir(l.PolicyDir, 0o755, "root"); err != nil {
+		return err
+	}
+	// Any directory made above the policy directory is recorded now that it can hold the list.
+	if err := o.saveDirs(); err != nil {
 		return err
 	}
 	if err := o.write(l.PolicyFile, pol, 0o644, "root"); err != nil {
@@ -357,6 +381,9 @@ func Install(ctx context.Context, o Options) error {
 		if err := o.logFile(filepath.Join(l.LogDir, "fleetd.log"), l.User); err != nil {
 			return err
 		}
+	}
+	if err := o.checkDaemonReach(); err != nil {
+		return err
 	}
 	// Enrollment runs as the daemon user, so the machine key is made by and for that user only.
 	out, err := o.run(ctx, Cmd{
@@ -448,6 +475,7 @@ func Uninstall(ctx context.Context, o Options) error {
 	o.say("removing fleetd")
 	// Read before the policy directory, which holds the marker, goes.
 	created := o.userCreated()
+	made := o.madeDirs()
 	var errs []error
 	switch l.OS {
 	case "linux":
@@ -464,6 +492,8 @@ func Uninstall(ctx context.Context, o Options) error {
 		errs = append(errs, o.remove(l.Service), o.remove(filepath.Dir(l.Binary)), o.remove(l.LogDir), o.remove(l.NewsysConf))
 	}
 	errs = append(errs, o.remove(l.StateDir), o.remove(l.PolicyDir))
+	// Then the directories install made above those, only if nothing else is in them now.
+	errs = append(errs, o.removeMadeDirs(made))
 	if created {
 		errs = append(errs, o.removeUser(ctx))
 	} else if o.DryRun || o.userExists() {

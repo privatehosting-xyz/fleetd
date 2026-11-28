@@ -1,0 +1,446 @@
+//go:build unix
+
+package install
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+)
+
+// What parents does with each directory on the way to one of install's own.
+const (
+	dirOK    = iota // there, root's, and passable: left exactly as it is
+	dirMake         // not there: made 0755 root and recorded
+	dirAdopt        // left 0700 by an earlier install: made 0755 and recorded
+)
+
+type dirStep struct {
+	path   string // unprefixed
+	action int
+}
+
+// trustedUID is the owner the directories on install's paths must have: root, or in a test tree
+// the user running the tests.
+func (o *Options) trustedUID() int {
+	if o.Root == "" {
+		return 0
+	}
+	return os.Getuid()
+}
+
+func (o *Options) trustedGID() int {
+	if o.Root == "" {
+		return 0
+	}
+	return os.Getgid()
+}
+
+// owner returns the uid and gid of a file.
+func owner(fi fs.FileInfo) (int, int) {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return int(st.Uid), int(st.Gid)
+	}
+	return -1, -1
+}
+
+// parents makes sure every directory from / down to dir, dir included, is a directory that root
+// owns, that no other user can write, and that the daemon user can pass through. A directory that
+// is not there is made 0755 root:0, with the mode set explicitly so the umask (install.sh runs
+// with 077) does not matter, and recorded so uninstall can take it away again. A directory that is
+// there is never changed, except one an earlier install left 0700 (see adoptable); anything else
+// that does not qualify stops the install before anything is made. entry is the name install puts
+// in dir.
+func (o *Options) parents(dir, entry string) error {
+	steps, err := o.planParents(dir, entry)
+	if err != nil {
+		if o.DryRun {
+			o.say("  note  a real install would stop: %v", err)
+			return nil
+		}
+		return err
+	}
+	for _, s := range steps {
+		switch s.action {
+		case dirOK:
+			continue
+		case dirMake:
+			o.say("  dir   %s 755 root", s.path)
+		case dirAdopt:
+			o.say("  dir   %s 755 root (was 700, left so by an earlier install)", s.path)
+		}
+		if o.DryRun {
+			continue
+		}
+		full := o.path(s.path)
+		if s.action == dirMake {
+			// Recorded first, so a directory made by a run that stops part way is still known to
+			// be install's. One that is not there cannot be above the list itself, so writing the
+			// list here does not come back to it.
+			if err := o.recordDir(s.path); err != nil {
+				return err
+			}
+			if err := os.Mkdir(full, 0o755); err != nil {
+				return fmt.Errorf("install: making %s: %w", s.path, err)
+			}
+		}
+		if err := os.Chmod(full, 0o755); err != nil {
+			return err
+		}
+		if err := o.chown(full, "root"); err != nil {
+			return err
+		}
+		if s.action == dirAdopt {
+			// Recorded once opened: it may be above the list (an /etc left 0700), and writing the
+			// list goes through parents again. A run that stops in between leaves it unrecorded,
+			// which only means uninstall keeps it.
+			if err := o.recordDir(s.path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// planParents looks at every directory from / down to dir and says what parents is to do with
+// each, changing nothing; it fails on the first one that does not qualify.
+func (o *Options) planParents(dir, entry string) ([]dirStep, error) {
+	dir = filepath.Clean(dir)
+	if !filepath.IsAbs(dir) {
+		return nil, fmt.Errorf("install: %s is not an absolute path", dir)
+	}
+	var chain []string
+	for d := dir; d != "/"; d = filepath.Dir(d) {
+		chain = append(chain, d)
+	}
+	if o.Root == "" {
+		// In a test tree the tree's own directory is not checked: it is the tests' temporary one.
+		chain = append(chain, "/")
+	}
+	slices.Reverse(chain)
+
+	steps := make([]dirStep, 0, len(chain))
+	missing := false
+	for i, d := range chain {
+		if missing {
+			steps = append(steps, dirStep{d, dirMake})
+			continue
+		}
+		next := entry
+		if i+1 < len(chain) {
+			next = filepath.Base(chain[i+1])
+		}
+		action, err := o.checkParent(d, next)
+		if err != nil {
+			return nil, err
+		}
+		missing = action == dirMake
+		steps = append(steps, dirStep{d, action})
+	}
+	return steps, nil
+}
+
+// checkAllParents runs planParents for every path install writes, so a directory that does not
+// qualify stops the install before anything at all is made.
+func (o *Options) checkAllParents() error {
+	l := o.Layout
+	paths := []string{l.PolicyDir, filepath.Dir(l.Binary), l.StateDir, l.Service, o.userMarker()}
+	switch l.OS {
+	case "linux":
+		paths = append(paths, l.Sysusers)
+	case "darwin":
+		paths = append(paths, l.LogDir, l.NewsysConf)
+	}
+	for _, p := range paths {
+		if _, err := o.planParents(filepath.Dir(p), filepath.Base(p)); err != nil {
+			if o.DryRun {
+				o.say("  note  a real install would stop: %v", err)
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// checkParent says what to do with the directory d on the way to one of install's paths; next is
+// the name in d that install goes on to.
+func (o *Options) checkParent(d, next string) (int, error) {
+	full := o.path(d)
+	fi, err := os.Lstat(full)
+	if errors.Is(err, fs.ErrNotExist) {
+		return dirMake, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("install: %s: %w", d, err)
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		// macOS has /etc and /var as links into /private. The link must be root's; what it points
+		// to is checked like any directory here, and every directory above the binary and the
+		// state is checked again, links resolved, just before enrollment.
+		if uid, _ := owner(fi); uid != o.trustedUID() {
+			return 0, fmt.Errorf("install: %s is a link owned by uid %d, not root; fleetd will not install under it", d, uid)
+		}
+		if fi, err = os.Stat(full); err != nil {
+			return 0, fmt.Errorf("install: %s: %w", d, err)
+		}
+	}
+	if !fi.IsDir() {
+		return 0, fmt.Errorf("install: %s is not a directory", d)
+	}
+	uid, gid := owner(fi)
+	m := fi.Mode().Perm()
+	if uid != o.trustedUID() {
+		return 0, fmt.Errorf("install: %s is owned by uid %d, not root; fleetd will not install under a directory another user controls", d, uid)
+	}
+	if m&0o002 != 0 || (m&0o020 != 0 && gid != 0 && gid != o.trustedGID()) {
+		return 0, fmt.Errorf("install: %s (mode %o, group %d) can be written by users other than root; fleetd will not install under it", d, m, gid)
+	}
+	if m&0o001 == 0 {
+		if o.adoptable(d, m, next) {
+			return dirAdopt, nil
+		}
+		return 0, fmt.Errorf("install: %s is mode %o, so the daemon user cannot pass through it; make it searchable (for example chmod 755 %s) and run install again", d, m, d)
+	}
+	return dirOK, nil
+}
+
+// adoptable reports whether the root-owned directory d, which others cannot pass through, is one an
+// earlier fleetd install made: those made their missing parents with the umask of install.sh, so
+// 0700. Such a directory is exactly 0700 and holds nothing but names on install's own paths (next,
+// and for /etc on macOS also newsyslog.d). It is then opened to 0755, which shows only those names.
+func (o *Options) adoptable(d string, m fs.FileMode, next string) bool {
+	if m != 0o700 || next == "" {
+		return false
+	}
+	ours := map[string]bool{next: true}
+	for _, p := range o.ownPaths() {
+		if rest, ok := strings.CutPrefix(p, d+"/"); ok {
+			ours[strings.SplitN(rest, "/", 2)[0]] = true
+		}
+	}
+	entries, err := os.ReadDir(o.path(d))
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	for _, e := range entries {
+		if !ours[e.Name()] {
+			return false
+		}
+	}
+	return true
+}
+
+// ownPaths are the paths install puts its own files and directories at.
+func (o *Options) ownPaths() []string {
+	l := o.Layout
+	var out []string
+	for _, p := range []string{l.Binary, l.PolicyFile, l.StateDir, l.LogDir, l.Service, l.NewsysConf, l.Sysusers} {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// dirMarker lists the directories install made on the way to its own, one per line, so uninstall
+// removes those and no others. It lives in the root-owned policy directory.
+func (o *Options) dirMarker() string { return filepath.Join(o.Layout.PolicyDir, "created-dirs") }
+
+// recordDir adds d to the directories install made. Until the policy directory is there to hold
+// the list, they are kept in memory and written by saveDirs.
+func (o *Options) recordDir(d string) error {
+	if !slices.Contains(o.made, d) {
+		o.made = append(o.made, d)
+	}
+	if _, err := os.Lstat(o.path(o.Layout.PolicyDir)); err != nil {
+		return nil
+	}
+	return o.saveDirs()
+}
+
+// saveDirs writes the directories install made, with those an earlier run recorded, to the marker.
+func (o *Options) saveDirs() error {
+	if o.DryRun || len(o.made) == 0 || o.saving {
+		return nil
+	}
+	o.saving = true
+	defer func() { o.saving = false }()
+	// Writing the list goes through parents, which may record a directory above it; that one is
+	// kept in made and written by the next pass. The second pass finds those directories done.
+	for range 3 {
+		old := o.madeDirs()
+		all := append(slices.Clone(old), o.made...)
+		slices.Sort(all)
+		all = slices.Compact(all)
+		if slices.Equal(all, old) {
+			return nil
+		}
+		if err := o.write(o.dirMarker(), []byte(strings.Join(all, "\n")+"\n"), 0o644, "root"); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("install: could not record the directories made in %s", o.dirMarker())
+}
+
+// madeDirs reads the marker, sorted. Only entries that are directories above one of install's own
+// paths are taken; anything else in the file is ignored.
+func (o *Options) madeDirs() []string {
+	b, err := os.ReadFile(o.path(o.dirMarker()))
+	if err != nil {
+		return nil
+	}
+	ours := o.ownPaths()
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		d := strings.TrimSpace(line)
+		if d == "" || d == "/" || !filepath.IsAbs(d) || filepath.Clean(d) != d {
+			continue
+		}
+		for _, p := range ours {
+			if strings.HasPrefix(p, d+"/") {
+				out = append(out, d)
+				break
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// removeMadeDirs removes the directories install made, deepest first, each only if it is empty
+// now: whatever else was put there since keeps it.
+func (o *Options) removeMadeDirs(dirs []string) error {
+	dirs = slices.Clone(dirs)
+	slices.SortFunc(dirs, func(a, b string) int { return strings.Count(b, "/") - strings.Count(a, "/") })
+	for _, d := range dirs {
+		o.say("  rmdir %s (if empty)", d)
+		if o.DryRun {
+			continue
+		}
+		full := o.path(d)
+		fi, err := os.Lstat(full)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() {
+			o.say("  keep  %s: no longer a directory", d)
+			continue
+		}
+		err = os.Remove(full)
+		switch {
+		case err == nil, errors.Is(err, fs.ErrNotExist):
+		case errors.Is(err, syscall.ENOTEMPTY), errors.Is(err, syscall.EEXIST):
+			o.say("  keep  %s: not empty", d)
+		default:
+			return err
+		}
+	}
+	return nil
+}
+
+// checkDaemonReach makes sure, just before enrollment, that the daemon user can get to and run the
+// binary and get to and use its state directory, following links, so a directory it cannot pass
+// through is named here rather than met as "permission denied" from enroll or the service.
+func (o *Options) checkDaemonReach() error {
+	l := o.Layout
+	o.say("  check %s can run %s and use %s", l.User, l.Binary, l.StateDir)
+	if o.DryRun {
+		return nil
+	}
+	uid, gid, err := o.lookup(l.User)
+	if err != nil {
+		return fmt.Errorf("install: user %s: %w", l.User, err)
+	}
+	if err := o.reach(l.Binary, uid, gid, 0o1, "run"); err != nil {
+		return err
+	}
+	if err := o.reach(l.StateDir, uid, gid, 0o7, "use"); err != nil {
+		return err
+	}
+	if l.LogDir != "" {
+		return o.reach(l.LogDir, uid, gid, 0o1, "reach")
+	}
+	return nil
+}
+
+// reach checks that the user uid:gid (with no other groups, as the daemon runs) can pass through
+// every directory above p, links resolved, and has the need bits (rwx as 0-7) on p itself.
+func (o *Options) reach(p string, uid, gid int, need fs.FileMode, verb string) error {
+	user := o.Layout.User
+	full, err := filepath.EvalSymlinks(o.path(p))
+	if err != nil {
+		return fmt.Errorf("install: the daemon user %s cannot %s %s: %w", user, verb, p, err)
+	}
+	top := "/"
+	if o.Root != "" {
+		if top, err = filepath.EvalSymlinks(o.Root); err != nil {
+			return err
+		}
+		if !strings.HasPrefix(full, top+"/") {
+			return fmt.Errorf("install: %s leads out of the install tree, to %s", p, full)
+		}
+	}
+	show := func(d string) string {
+		if o.Root == "" {
+			return d
+		}
+		return strings.TrimPrefix(d, top)
+	}
+	var dirs []string
+	for d := filepath.Dir(full); ; d = filepath.Dir(d) {
+		if o.Root != "" && d == top {
+			break
+		}
+		dirs = append(dirs, d)
+		if d == "/" {
+			break
+		}
+	}
+	slices.Reverse(dirs)
+	for _, d := range dirs {
+		fi, err := os.Stat(d)
+		if err != nil {
+			return fmt.Errorf("install: the daemon user %s cannot %s %s: %w", user, verb, p, err)
+		}
+		if !allows(fi, uid, gid, 0o1) {
+			du, dg := owner(fi)
+			return fmt.Errorf("install: the daemon user %s cannot %s %s: %s (mode %o, owner %d:%d) does not let it pass through; make it searchable (for example chmod 755 %s) and run install again",
+				user, verb, p, show(d), fi.Mode().Perm(), du, dg, show(d))
+		}
+	}
+	fi, err := os.Stat(full)
+	if err != nil {
+		return fmt.Errorf("install: the daemon user %s cannot %s %s: %w", user, verb, p, err)
+	}
+	if !allows(fi, uid, gid, need) {
+		du, dg := owner(fi)
+		return fmt.Errorf("install: the daemon user %s cannot %s %s: it is mode %o, owner %d:%d", user, verb, p, fi.Mode().Perm(), du, dg)
+	}
+	return nil
+}
+
+// allows reports whether the mode bits of fi give uid:gid every bit of need (rwx as 0-7), the way
+// the kernel picks one class: owner, else group, else other.
+func allows(fi fs.FileInfo, uid, gid int, need fs.FileMode) bool {
+	u, g := owner(fi)
+	m := fi.Mode().Perm()
+	var have fs.FileMode
+	switch {
+	case u == uid:
+		have = m >> 6 & 7
+	case g == gid:
+		have = m >> 3 & 7
+	default:
+		have = m & 7
+	}
+	return have&need == need
+}
