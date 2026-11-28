@@ -1,65 +1,42 @@
 name: release
 
+# Every push to master publishes one release, build-<first 12 digits of the commit>, once the
+# tests pass and the Linux and macOS runners have built byte-identical files. The release is
+# created as a draft, given all its files and then published, after which it is never changed: the
+# repository is meant to run with immutable releases on. Running this again for a commit that
+# already has a published release does nothing.
 on:
   push:
-    tags: ['v*']
+    branches: [master]
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - run: go vet ./...
-      - run: go test -race ./...
-      - run: shellcheck -s sh scripts/*.sh
-      - run: scripts/install_test.sh
+    uses: ./.github/workflows/test.yml
 
-  release:
+  publish:
     needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: release-${{ github.sha }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          go-version-file: .go-version
-          cache: false
-      - name: build
-        env:
-          TAG: ${{ github.ref_name }}
-        run: scripts/release-build.sh "$TAG"
+          name: dist-ubuntu-latest
+          path: ${{ runner.temp }}/out
       - name: publish
         env:
-          TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          {
-            echo "Built with $(go env GOVERSION) from $(git rev-parse HEAD) by scripts/release-build.sh."
-            echo "See the README for how to verify and reproduce these files."
-            echo
-            echo '```'
-            cat dist/sha256sum.txt
-            echo '```'
-          } > notes.md
-          prerelease=
-          case $TAG in *-*) prerelease=--prerelease ;; esac
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "fleetd $TAG" \
-            --notes-file notes.md $prerelease \
-            dist/fleetd-darwin-amd64 dist/fleetd-darwin-arm64 dist/fleetd-linux-amd64 \
-            dist/fleetd-linux-arm64 dist/install.sh dist/sha256sum.txt
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          OUT: ${{ runner.temp }}/out
+        run: scripts/release-publish.sh "$REPO" "$SHA" "$OUT"
