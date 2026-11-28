@@ -33,7 +33,7 @@ func TestCrossBuild(t *testing.T) {
 }
 
 // TestVersionStamp builds fleetd for this machine with the flags scripts/release-build.sh uses and
-// checks that fleetd version prints the stamped tag and commit and the Go version that built it.
+// checks that fleetd version prints the stamped commit, short and full, and the Go version.
 func TestVersionStamp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("build skipped in -short mode")
@@ -43,9 +43,9 @@ func TestVersionStamp(t *testing.T) {
 		t.Skip("go tool not found")
 	}
 	out := filepath.Join(t.TempDir(), "fleetd")
-	const tag, commit = "v1.2.3-rc.1", "0123456789abcdef0123456789abcdef01234567"
+	const commit = "0123456789abcdef0123456789abcdef01234567"
 	cmd := exec.Command(gobin, "build", "-mod=vendor", "-trimpath", "-buildvcs=false",
-		"-ldflags", "-s -w -buildid= -X main.version="+tag+" -X main.commit="+commit, "-o", out, ".")
+		"-ldflags", "-s -w -buildid= -X main.commit="+commit, "-o", out, ".")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off", "GOFLAGS=")
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, b)
@@ -54,7 +54,7 @@ func TestVersionStamp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "fleetd " + tag + " commit " + commit + " " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + "\n"
+	want := "fleetd build 0123456789ab commit " + commit + " " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + "\n"
 	if string(got) != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}

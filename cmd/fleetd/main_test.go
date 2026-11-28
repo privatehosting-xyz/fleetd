@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -80,7 +81,7 @@ func (b *box) enroll(code proto.Code) {
 func TestVersionAndUsage(t *testing.T) {
 	b := newBox(t)
 	for _, arg := range []string{"version", "--version", "-v"} {
-		want := "fleetd 0.0.0-dev commit unknown " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + "\n"
+		want := "fleetd build dev commit dev " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + "\n"
 		if st := b.env("").main(context.Background(), []string{arg}); st != exitOK || b.out.String() != want {
 			t.Fatalf("%s: %d %q, want %q", arg, st, b.out.String(), want)
 		}
@@ -415,5 +416,43 @@ func TestReadCodeFromDevNull(t *testing.T) {
 	c, err := e.readCode()
 	if err != nil || c != "" || stderr.Len() != 0 {
 		t.Fatalf("%q %v %q", c, err, stderr.String())
+	}
+}
+
+// TestInstallGivesARealRunnerThatWorks drives fleetd install as root (faked) on both systems far
+// enough to get the runner it hands to the installer, and runs that runner: a plain command runs,
+// and a command meant for the daemon user that did not come through the installer's user lookup
+// is refused. fleetd install used to hand over a runner that crashed on any such command.
+func TestInstallGivesARealRunnerThatWorks(t *testing.T) {
+	b := newBox(t)
+	code := b.srv.NewCode("worker", "worker-node", time.Hour)
+	for _, goos := range []string{"linux", "darwin"} {
+		e := b.env(code.String())
+		e.goos = goos
+		e.geteuid = func() int { return 0 }
+		self := filepath.Join(t.TempDir(), "fleetd")
+		os.WriteFile(self, []byte("binary"), 0o755)
+		e.openSelf = func() (*os.File, error) { return os.Open(self) }
+		checked := false
+		e.installOpts = func(o *install.Options) {
+			if o.Run == nil {
+				t.Fatalf("%s: no runner", goos)
+			}
+			sh := []string{"/bin/sh", "-c", "exit 0"}
+			if _, err := o.Run(context.Background(), install.Cmd{Argv: sh}); err != nil {
+				t.Fatalf("%s: plain command: %v", goos, err)
+			}
+			if _, err := o.Run(context.Background(), install.Cmd{Argv: sh, AsUser: "fleetd"}); err == nil || !strings.Contains(err.Error(), "not looked up") {
+				t.Fatalf("%s: unresolved user: %v", goos, err)
+			}
+			checked = true
+			// Stop before anything else runs on this machine.
+			o.Root = t.TempDir()
+			o.Run = func(context.Context, install.Cmd) ([]byte, error) { return nil, errors.New("stopped by the test") }
+		}
+		e.main(context.Background(), []string{"install"})
+		if !checked {
+			t.Fatalf("%s: install did not reach the installer: %s", goos, b.errOut.String())
+		}
 	}
 }

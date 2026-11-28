@@ -33,12 +33,13 @@ import (
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
-// version and commit are set at build time by scripts/release-build.sh, with
-// -ldflags "-X main.version=... -X main.commit=...".
-var (
-	version = "0.0.0-dev"
-	commit  = "unknown"
-)
+// commit is the full hash of the commit this binary was built from, set at build time by
+// scripts/release-build.sh with -ldflags "-X main.commit=...". There are no version numbers: a
+// build is named by its commit, and that is also the version the daemon reports to Fleet.
+var commit = "dev"
+
+// version is what the daemon reports as its version: the commit it was built from.
+var version = commit
 
 // Exit statuses.
 const (
@@ -112,11 +113,19 @@ func (e *env) main(ctx context.Context, args []string) int {
 	return exitUsage
 }
 
-// versionLine is what fleetd version prints: the release tag, the commit it was built from, the Go
-// version that built it and the target. Each part is fixed at build time, so two builds of one tag
-// with one Go version print the same line.
+// versionLine is what fleetd version prints: the build (the short commit, which names its release),
+// the full commit, the Go version that built it and the target. Each part is fixed at build time,
+// so two builds of one commit with one Go version print the same line.
 func versionLine() string {
-	return fmt.Sprintf("fleetd %s commit %s %s %s/%s", version, commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	return fmt.Sprintf("fleetd build %s commit %s %s %s/%s", shortCommit(commit), commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+}
+
+// shortCommit is the first 12 characters of a commit hash, as in a release's build-<short> tag.
+func shortCommit(c string) string {
+	if len(c) > 12 {
+		return c[:12]
+	}
+	return c
 }
 
 func (e *env) usage() {
@@ -366,7 +375,7 @@ func (e *env) installOptions(name string, args []string, forInstall bool) (insta
 		return o, true, errors.New(name + " must run as root (or use --dry-run)")
 	}
 	if !o.DryRun {
-		o.Run = install.Exec(nil)
+		o.Run = install.Exec()
 	}
 	return o, true, nil
 }
