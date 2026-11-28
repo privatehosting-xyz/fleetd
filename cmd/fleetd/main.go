@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,8 @@ type env struct {
 	openSelf func() (*os.File, error)
 	// readProc reads a file of /proc/self ("status", "mountinfo"); nil means the real one.
 	readProc func(name string) ([]byte, error)
+	// listProcs lists the processes /proc shows, with the daemon's pid; nil means the real ones.
+	listProcs func() (self int, procs []install.Proc, err error)
 	// noDump makes the snapshot helper not dumpable; nil means the real one.
 	noDump func() error
 }
@@ -295,14 +298,19 @@ func (e *env) run(ctx context.Context, args []string) int {
 	}
 	// The sandbox is read from /proc again for each report and each recipe: a mount that appears
 	// later where none may be ends recipes from then on.
-	sandboxed := func() bool { return e.sandbox() == proto.SandboxFull }
+	sandboxed := func() bool { sb, _ := e.sandbox(); return sb == proto.SandboxFull }
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
 		Facts: func(ctx context.Context) proto.Facts {
-			sb := e.sandbox()
+			sb, why := e.sandbox()
 			f := e.facts(ctx, req, sb == proto.SandboxFull && sysErr == nil)
 			f.Privileged = root
 			f.Sandbox = sb
+			if why != "" {
+				// Why the full sandbox is not in force, as a fixed word: sandbox_processes and so on.
+				f.Errors = append(f.Errors, "sandbox_"+why)
+				sort.Strings(f.Errors)
+			}
 			return f
 		},
 		Logger:  log,
@@ -333,11 +341,12 @@ func (e *env) run(ctx context.Context, args []string) int {
 	return exitOK
 }
 
-// sandbox is the systemd sandbox the daemon runs under, as /proc/self shows it: proto.SandboxFull,
-// proto.SandboxMinimal or "". Nothing the unit says is believed. It is "" on macOS.
-func (e *env) sandbox() string {
+// sandbox is the systemd sandbox the daemon runs under, as /proc shows it: proto.SandboxFull,
+// proto.SandboxMinimal or "", and for "" on Linux why (install.NotFull...). Nothing the unit says
+// is believed. It is "" on macOS.
+func (e *env) sandbox() (level, why string) {
 	if e.goos != "linux" {
-		return ""
+		return "", ""
 	}
 	read := e.readProc
 	if read == nil {
@@ -345,13 +354,20 @@ func (e *env) sandbox() string {
 	}
 	status, err := read("status")
 	if err != nil {
-		return ""
+		return "", install.NotFullFilter
 	}
 	mountinfo, err := read("mountinfo")
 	if err != nil {
-		return ""
+		return "", install.NotFullMounts
 	}
-	return install.Linux.CheckSandbox(status, mountinfo)
+	list := e.listProcs
+	if list == nil {
+		list = func() (int, []install.Proc, error) {
+			procs, err := install.ReadProcs("/proc")
+			return os.Getpid(), procs, err
+		}
+	}
+	return install.Linux.CheckSandbox(status, mountinfo, list)
 }
 
 // snapshot is the helper the daemon runs in a transient unit: it writes what the sandbox hides

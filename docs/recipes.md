@@ -11,10 +11,10 @@ sandbox (see Privilege in the [README](../README.md)). The daemon offers the act
 also has an owner key built in. A build with no owner key, as every build of this repository is,
 does not offer it and refuses every apply with `no_owner_key`, so a Fleet server can make it
 change nothing. On other systems, on Linux when the daemon is not root, and on Linux when
-`/proc/self` does not show the full sandbox in force (the daemon was installed with
-`--sandbox minimal`, started by hand or by an edited unit, or a mount has appeared where none may
-be), the daemon does not offer the action and refuses it with `unsupported`. The sandbox is read
-from `/proc/self` again for every apply, again once the apply lock is held and again before each
+`/proc` does not show the full sandbox in force (the daemon was installed with
+`--sandbox minimal`, started by hand or by an edited unit, a mount has appeared where none may
+be, or `/proc` lists a process that is not the daemon's own, such as one in a container), the daemon does not offer the action and refuses it with `unsupported`. The sandbox is read
+from `/proc` again for every apply, again once the apply lock is held and again before each
 step; a step it fails before stops the apply as `failed` with `unsupported`. Each refusal comes before the daemon reads or writes any
 state, spends any seq or looks at the recipe.
 

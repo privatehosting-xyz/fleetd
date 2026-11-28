@@ -109,7 +109,12 @@ tmpfs, `/usr` and the policy are read-only, `/proc` is a procfs mounted `hidepid
 read-only, `/sys` is the read-only skeleton and not sysfs, and every mount point is one of the
 allowlist above, with none read-write at or under a read-only tree (`/proc` and `/sys` included,
 so a later `binfmt_misc`, `efivarfs`, `bpffs` or `configfs` mount there counts) or in `/etc`
-outside `/etc/fleet`. Only then does it offer and accept `recipe.apply`; the facts report `sandbox: full`.
+outside `/etc/fleet`, and `/proc` lists no process but the daemon and those it started (see
+[Other processes](#other-processes)). Only then does it offer and accept `recipe.apply`; the facts
+report `sandbox: full`. Otherwise the facts have no `sandbox` key and their `errors` carry one
+word for the first check that failed: `sandbox_filter` (no_new_privs, seccomp or `/proc/self/status`
+unreadable), `sandbox_capabilities`, `sandbox_mounts`, `sandbox_proc`, `sandbox_sys` or
+`sandbox_processes`. The same checks run under the apply lock before each step.
 
 Two transient units the daemon starts with `systemd-run` have their own sandbox, set as unit
 properties and again as drop-ins: `fleetd-account-<name>.service` runs `useradd` with a fixed
@@ -149,6 +154,16 @@ capabilities passes the check.
   in its bounding set.
 - A non-root user for the helper (`DynamicUser=`) is not used: the daemon, without
   `CAP_DAC_OVERRIDE`, could not read what it writes, and it could not read root's files.
+- A process in an unprivileged container on the machine (a user namespace root owns) passes the
+  check: the daemon would see it in `/proc` and could reach its files through
+  `/proc/<pid>/root`. So the daemon calls the sandbox full only while `/proc` lists no process
+  but itself and those it started (and theirs); any other process listed, or `/proc` that cannot
+  be read, makes it not full with `sandbox_processes`, and recipes are refused until it is gone.
+  A plain VM, or a container with nothing nested in it, stays full; a host running unprivileged
+  containers, or a container running a nested one, is not full while they run.
+- `PrivatePIDs=yes` would hide such processes, but it is not set: in a PID namespace of its own
+  the daemon sees no pid for systemd, and `systemctl` and `systemd-run` (systemd 262 tested)
+  then refuse the private socket, so no unit could be managed.
 
 ### What the sandbox does not guarantee
 
@@ -166,10 +181,9 @@ capabilities passes the check.
   `/etc/fleet` or `/opt/fleet` that is allowed; anywhere else in the allowlist, or read-write under
   a read-only tree, the daemon stops calling the sandbox full and refuses recipes until it is
   gone. A file system mounted later outside the bound trees is not seen.
-- Other processes in the same user namespace are hidden, but a process in an unprivileged
-  container on the machine (a user namespace root owns) passes the ptrace check, so the daemon
-  sees it in `/proc` and can reach its files through `/proc/<pid>/root`. `PrivatePIDs=yes`
-  (systemd 257 and later) would hide those too; it is not set.
+- The process check runs at each report, under the apply lock and before each step, not in
+  between: a container process that starts after a check is in the daemon's reach until the next
+  check calls the sandbox not full.
 - With SELinux enforcing, `NoNewPrivileges=yes` stops domain transitions, so `useradd` runs in
   the daemon's domain; a policy that needs the transition makes account steps fail.
 - `useradd` on a system set to create mail spools tries `/var/spool/mail`, which it may not

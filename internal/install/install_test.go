@@ -704,9 +704,10 @@ func TestSystemdUnit(t *testing.T) {
 		}
 	}
 	// Neither the host's /proc nor all of /sys is bound, and neither the sysfs tunables nor the
-	// cgroup tree is in it (ProtectKernelTunables and ProtectControlGroups would need it).
+	// cgroup tree is in it (ProtectKernelTunables and ProtectControlGroups would need it). No PID
+	// namespace either: systemctl refuses the private socket from inside one.
 	for _, bad := range []string{"BindReadOnlyPaths=/proc", " /proc ", "/sys ", "/sys/fs", "/sys/kernel/debug", "/sys/firmware/efi",
-		"ProtectKernelTunables=yes", "ProtectControlGroups=yes", "ProcSubset"} {
+		"ProtectKernelTunables=yes", "ProtectControlGroups=yes", "ProcSubset", "PrivatePIDs"} {
 		if strings.Contains(directives(full), bad) {
 			t.Errorf("full sandbox has %q", bad)
 		}

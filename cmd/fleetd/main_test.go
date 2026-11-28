@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,7 +120,9 @@ func TestEnrollRunAndRemove(t *testing.T) {
 	defer cancel()
 	done := make(chan int, 1)
 	re := b.env("")
-	re.readProc = func(name string) ([]byte, error) { return []byte(sandboxedStatus), nil }
+	var status atomic.Value
+	status.Store(sandboxedStatus)
+	re.readProc = func(name string) ([]byte, error) { return []byte(status.Load().(string)), nil }
 	go func() { done <- re.main(ctx, b.args("run")) }()
 	sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 	defer scancel()
@@ -131,6 +134,12 @@ func TestEnrollRunAndRemove(t *testing.T) {
 	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") || !strings.Contains(string(r.Result.Data), `"sandbox":"minimal"`) ||
 		!strings.Contains(string(r.Result.Data), `"privileged":true`) {
 		t.Fatalf("facts: %v %+v", err, r)
+	}
+	// Not full: the facts say why in a fixed word, and report no sandbox.
+	status.Store(strings.Replace(sandboxedStatus, "0000000000000000", "0000000000000001", 1))
+	r, err = s.Do(sctx, s.NewCommand(proto.ActionFacts, 1, nil))
+	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), `"sandbox_mounts"`) || strings.Contains(string(r.Result.Data), `"sandbox":`) {
+		t.Fatalf("facts, not full: %v %+v", err, r)
 	}
 
 	// Removal in Fleet stops the daemon for good, with status 0 so the service manager leaves it.
@@ -278,32 +287,49 @@ func TestRunNeedsRootOnLinuxOnly(t *testing.T) {
 // sandbox leaves it: no capability.
 const sandboxedStatus = "Name:\tfleetd\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n"
 
-// TestSandboxFromProc: the sandbox is what /proc/self shows (install.CheckSandbox, tested there);
-// no environment or unit is asked. It is none on macOS and when /proc cannot be read.
+// TestSandboxFromProc: the sandbox is what /proc shows (install.CheckSandbox, tested there); no
+// environment or unit is asked. It is none on macOS and when /proc cannot be read, and not full
+// while /proc lists a process that is not the daemon's own.
 func TestSandboxFromProc(t *testing.T) {
-	proc := func(status string, err error) func(string) ([]byte, error) {
+	vm, err := os.ReadFile("../../internal/install/testdata/mountinfo-vm.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := strings.Replace(sandboxedStatus, "0000000000000000", "0000000000000001", 1)
+	proc := func(status, mountinfo string, err error) func(string) ([]byte, error) {
 		return func(name string) ([]byte, error) {
 			if name == "mountinfo" {
-				return []byte("21 1 8:1 / / rw - ext4 /dev/root rw\n"), err
+				return []byte(mountinfo), err
 			}
 			return []byte(status), err
 		}
 	}
+	own := func() (int, []install.Proc, error) {
+		return 40, []install.Proc{{PID: 40, PPID: 1}, {PID: 41, PPID: 40}, {PID: 42, PPID: 41}}, nil
+	}
+	foreign := func() (int, []install.Proc, error) {
+		return 40, []install.Proc{{PID: 40, PPID: 1}, {PID: 900, PPID: 899}}, nil
+	}
+	failing := func() (int, []install.Proc, error) { return 40, nil, os.ErrPermission }
 	t.Setenv("FLEETD_SANDBOX", "full")
 	for _, tc := range []struct {
-		goos, status string
-		err          error
-		want         string
+		goos, status, mountinfo string
+		err                     error
+		procs                   func() (int, []install.Proc, error)
+		want, why               string
 	}{
-		{"linux", sandboxedStatus, nil, "minimal"},
-		{"linux", strings.Replace(sandboxedStatus, "0000000000000000", "0000000000000001", 1), nil, ""},
-		{"linux", strings.Replace(sandboxedStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1), nil, ""},
-		{"linux", sandboxedStatus, os.ErrNotExist, ""},
-		{"darwin", sandboxedStatus, nil, ""},
+		{"linux", sandboxedStatus, "", nil, own, "minimal", ""},
+		{"linux", full, string(vm), nil, own, "full", ""},
+		{"linux", full, string(vm), nil, foreign, "", install.NotFullProcesses},
+		{"linux", full, string(vm), nil, failing, "", install.NotFullProcesses},
+		{"linux", full, "21 1 8:1 / / rw - ext4 /dev/root rw\n", nil, own, "", install.NotFullMounts},
+		{"linux", strings.Replace(sandboxedStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1), string(vm), nil, own, "", install.NotFullFilter},
+		{"linux", sandboxedStatus, "", os.ErrNotExist, own, "", install.NotFullFilter},
+		{"darwin", full, string(vm), nil, own, "", ""},
 	} {
-		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.err)}
-		if got := e.sandbox(); got != tc.want {
-			t.Errorf("%s %q %v: %q, want %q", tc.goos, tc.status, tc.err, got, tc.want)
+		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.mountinfo, tc.err), listProcs: tc.procs}
+		if got, why := e.sandbox(); got != tc.want || why != tc.why {
+			t.Errorf("%s %q %v: %q %q, want %q %q", tc.goos, tc.status, tc.err, got, why, tc.want, tc.why)
 		}
 	}
 }

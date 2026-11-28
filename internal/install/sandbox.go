@@ -1,11 +1,15 @@
 package install
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
@@ -179,6 +183,10 @@ BindReadOnlyPaths=%s
 # capability the daemon lacks (see snapshot.MarkerCap), so they are not among them.
 ProtectProc=ptraceable
 ReadOnlyPaths=/proc
+# No PrivatePIDs: in a PID namespace of its own, PID 1 has no pid there, so systemctl and
+# systemd-run refuse the private socket (its peer credentials carry no pid) and the daemon could
+# not manage a unit. CheckSandbox instead says the sandbox is not full while /proc lists any
+# process that is not the daemon's own.
 InaccessiblePaths=-/proc/kallsyms -/proc/kcore
 # /sys is an empty skeleton of directories, read-only, with only the parts of sysfs the facts read
 # bound onto it. Without the skeleton systemd binds all of /sys, and CheckSandbox says so.
@@ -276,8 +284,23 @@ func (l Layout) allowedMount(p string) bool {
 // sandboxCap is the one capability the full sandbox keeps: CAP_CHOWN.
 const sandboxCap = 1 << 0
 
-// CheckSandbox returns the sandbox /proc/self shows the daemon of layout l in: proto.SandboxFull,
-// proto.SandboxMinimal or "". It believes nothing the unit says; it reads what is in force.
+// Why the full sandbox is not in force, as CheckSandbox says it: a fixed word the facts report.
+const (
+	NotFullFilter       = "filter"       // no_new_privs or the seccomp filter is missing
+	NotFullCapabilities = "capabilities" // the bounding set is not CAP_CHOWN alone
+	NotFullMounts       = "mounts"       // a mount point outside the allowlist, read-write where it may not be, or / not a read-only tmpfs
+	NotFullProc         = "proc"         // /proc is not a procfs of its own with hidepid=ptraceable
+	NotFullSys          = "sys"          // /sys is sysfs, not the skeleton
+	NotFullProcesses    = "processes"    // /proc lists a process that is not the daemon's own
+)
+
+// Proc is a process /proc lists: its pid and its parent's.
+type Proc struct{ PID, PPID int }
+
+// CheckSandbox returns the sandbox /proc shows the daemon of layout l in: proto.SandboxFull,
+// proto.SandboxMinimal or "", and for "" one of the NotFull words. It believes nothing the unit
+// says; it reads what is in force. procs returns the daemon's pid and the processes /proc shows
+// (ReadProcs); it is called only when everything else holds.
 //
 // Both sandboxes have no_new_privs set and a seccomp filter. The minimal one has no capability.
 // The full one keeps no capability but CAP_CHOWN, has a read-only tmpfs at /, has the system and
@@ -286,7 +309,12 @@ const sandboxCap = 1 << 0
 // so the daemon stops applying recipes when one appears where none may be. /proc must be a procfs
 // of its own with hidepid=ptraceable, and it and every mount below it read-only; /sys must be the
 // skeleton, with read-only sysfs mounts only at the parts bound onto it.
-func (l Layout) CheckSandbox(status, mountinfo []byte) string {
+//
+// Last, /proc must list no process but the daemon and those it started (and theirs). Under
+// hidepid=ptraceable it lists what the daemon could ptrace, so a process listed is one whose
+// files the daemon could reach through /proc/<pid>/root. A process in a container on the machine
+// (a user namespace root owns) is listed, and while there is one the sandbox is not full.
+func (l Layout) CheckSandbox(status, mountinfo []byte, procs func() (self int, list []Proc, err error)) (level, why string) {
 	nnp, seccomp, bnd := false, false, uint64(1<<63)
 	for _, line := range strings.Split(string(status), "\n") {
 		k, v, ok := strings.Cut(line, ":")
@@ -307,42 +335,116 @@ func (l Layout) CheckSandbox(status, mountinfo []byte) string {
 	}
 	switch {
 	case !nnp || !seccomp:
-		return ""
+		return "", NotFullFilter
 	case bnd == 0:
-		return proto.SandboxMinimal
+		return proto.SandboxMinimal, ""
 	case bnd&^sandboxCap != 0:
-		return ""
+		return "", NotFullCapabilities
 	}
 	mounts, ok := parseMountinfo(mountinfo)
 	if !ok || len(mounts) == 0 {
-		return ""
+		return "", NotFullMounts
 	}
 	last := map[string]mount{}
 	for _, m := range mounts {
 		if !l.allowedMount(m.point) || (!m.ro && l.mustBeReadOnly(m.point)) {
-			return ""
+			return "", NotFullMounts
 		}
 		last[m.point] = m
 	}
 	if root := last["/"]; root.fstype != "tmpfs" || !root.ro {
-		return ""
+		return "", NotFullMounts
 	}
 	for _, p := range append(slices.Clone(readOnlyPoints), l.PolicyDir) {
 		if m, ok := last[p]; !ok || !m.ro {
-			return ""
+			return "", NotFullMounts
 		}
 	}
 	// /proc is a procfs of the sandbox's own that hides the processes the daemon may not ptrace.
 	// Where systemd could not mount one (a container that forbids it), it binds the host's /proc,
 	// which hides nothing.
 	if m := last["/proc"]; m.fstype != "proc" || !slices.Contains(m.super, procHidePid) {
-		return ""
+		return "", NotFullProc
 	}
 	// /sys is the skeleton, not sysfs: where it is missing, systemd binds all of the host's /sys.
 	if last["/sys"].fstype == "sysfs" {
-		return ""
+		return "", NotFullSys
 	}
-	return proto.SandboxFull
+	if procs == nil {
+		return "", NotFullProcesses
+	}
+	self, list, err := procs()
+	if err != nil || self <= 0 || !onlyOwn(self, list) {
+		return "", NotFullProcesses
+	}
+	return proto.SandboxFull, ""
+}
+
+// onlyOwn reports whether every process in list is self or descends from it.
+func onlyOwn(self int, list []Proc) bool {
+	parent := make(map[int]int, len(list))
+	for _, p := range list {
+		parent[p.PID] = p.PPID
+	}
+	for _, p := range list {
+		pid := p.PID
+		for steps := 0; pid != self; steps++ {
+			pp, ok := parent[pid]
+			if !ok || steps > len(list) {
+				return false
+			}
+			pid = pp
+		}
+	}
+	return true
+}
+
+// ReadProcs lists the processes in the procfs at dir, with their parents, from each
+// <pid>/stat. A process that ends while it is read is left out; any other error is returned.
+func ReadProcs(dir string) ([]Proc, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []Proc
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 || strconv.Itoa(pid) != e.Name() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name(), "stat"))
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		ppid, ok := parseStatPPID(b, pid)
+		if !ok {
+			return nil, fmt.Errorf("install: cannot read %s/%d/stat", dir, pid)
+		}
+		out = append(out, Proc{PID: pid, PPID: ppid})
+	}
+	return out, nil
+}
+
+// parseStatPPID reads the parent from a /proc/<pid>/stat line, "pid (comm) state ppid ...". comm
+// may hold spaces and parentheses, so the fields are counted from the last ")".
+func parseStatPPID(b []byte, pid int) (int, bool) {
+	s := string(b)
+	open, end := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+	if open < 1 || end < open || strings.TrimSpace(s[:open]) != strconv.Itoa(pid) {
+		return 0, false
+	}
+	f := strings.Fields(s[end+1:])
+	if len(f) < 2 {
+		return 0, false
+	}
+	ppid, err := strconv.Atoi(f[1])
+	if err != nil || ppid < 0 {
+		return 0, false
+	}
+	return ppid, true
 }
 
 // mount is one line of /proc/self/mountinfo.
