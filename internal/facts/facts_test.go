@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 func TestParseOSRelease(t *testing.T) {
 	r := ParseOSRelease([]byte("NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\nBUILD_ID=rolling\n# c\n"))
@@ -91,6 +94,14 @@ func TestParseDarwin(t *testing.T) {
 	if s := ParseLaunchctlPrint([]byte("system/com.example.job = {\n\tactive count = 1\n\tstate = running\n\tpid = 99\n}\n")); s != "running" {
 		t.Fatalf("%q", s)
 	}
+	// A state line inside a nested block (endpoints, environment) is not the job's state.
+	nested := "system/com.example.job = {\n\tenvironment = {\n\t\tstate = evil\n\t}\n\tendpoints = {\n\t\t\"x\" = {\n\t\t\tstate = active\n\t\t}\n\t}\n\tstate = not running\n}\n"
+	if s := ParseLaunchctlPrint([]byte(nested)); s != "not running" {
+		t.Fatalf("nested: %q", s)
+	}
+	if s := ParseLaunchctlPrint([]byte("state = running\n")); s != "unknown" {
+		t.Fatalf("top level outside the block: %q", s)
+	}
 }
 
 func TestCollectWithFakes(t *testing.T) {
@@ -147,12 +158,6 @@ func TestExecCapsAndCleans(t *testing.T) {
 }
 
 func TestParseVirtInputs(t *testing.T) {
-	if d := ParseEnvironContainer([]byte("PATH=/bin\x00container=lxc\x00HOME=/")); d != "lxc" {
-		t.Fatalf("%q", d)
-	}
-	if d := ParseEnvironContainer([]byte("container=$(evil)\x00")); d != "" {
-		t.Fatalf("hostile value kept: %q", d)
-	}
 	for in, want := range map[string][2]bool{
 		"         0          0 4294967295\n": {false, true},
 		"         0     100000      65536\n": {true, true},
@@ -200,9 +205,11 @@ func TestLinuxVirt(t *testing.T) {
 			files: map[string]string{"/run/systemd/container": "lxc\n", "/proc/self/uid_map": userNS, "/usr/bin/systemd-detect-virt": ""},
 			want:  proto.VirtFacts{Kind: proto.VirtLXC, Detail: "lxc", Unprivileged: true, Source: "systemd"},
 		},
-		"privileged lxc via environ": {
-			files: map[string]string{"/proc/1/environ": "container=lxc\x00", "/proc/self/uid_map": "0 0 4294967295\n"},
-			want:  proto.VirtFacts{Kind: proto.VirtLXC, Detail: "lxc", Source: "environ"},
+		// /proc/1/environ is never read, even when it is readable and names the container.
+		"privileged lxc via detect-virt": {
+			files:  map[string]string{"/proc/1/environ": "container=docker\x00", "/proc/self/uid_map": "0 0 4294967295\n", "/usr/bin/systemd-detect-virt": ""},
+			detect: "lxc\n", ranAny: true,
+			want: proto.VirtFacts{Kind: proto.VirtLXC, Detail: "lxc", Source: "detect-virt"},
 		},
 		"docker via detect-virt": {
 			files:  map[string]string{"/usr/bin/systemd-detect-virt": ""},

@@ -98,16 +98,25 @@ func TestEnrollRunAndRemove(t *testing.T) {
 	if !strings.Contains(b.out.String(), "enrolled as worker0 (class worker, role worker-node)") {
 		t.Fatalf("%q", b.out.String())
 	}
+	_, printed, _ := strings.Cut(b.out.String(), "machine key ")
+	printed = strings.TrimSpace(printed)
 
-	// fingerprint shows the machine key, for comparing with Fleet.
-	if st := b.env("").main(context.Background(), []string{"fingerprint", "--state", b.stateDir}); st != exitOK || !strings.Contains(b.out.String(), "worker0 SHA256:") {
-		t.Fatalf("fingerprint: %d %q", st, b.out.String())
+	// fingerprint shows the machine key, for comparing with Fleet; enroll printed the same one.
+	if st := b.env("").main(context.Background(), []string{"fingerprint", "--state", b.stateDir}); st != exitOK || b.out.String() != "worker0 "+printed+"\n" || !strings.HasPrefix(printed, "SHA256:") {
+		t.Fatalf("fingerprint: %d %q, enroll printed %q", st, b.out.String(), printed)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan int, 1)
-	go func() { done <- b.env("").main(ctx, b.args("run")) }()
+	re := b.env("")
+	re.getenv = func(k string) string {
+		if k == "FLEETD_SANDBOX" {
+			return "minimal"
+		}
+		return ""
+	}
+	go func() { done <- re.main(ctx, b.args("run")) }()
 	sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 	defer scancel()
 	s, err := b.srv.NextSession(sctx)
@@ -115,7 +124,7 @@ func TestEnrollRunAndRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := s.Do(sctx, s.NewCommand(proto.ActionFacts, 1, nil))
-	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") {
+	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") || !strings.Contains(string(r.Result.Data), `"sandbox":"minimal"`) {
 		t.Fatalf("facts: %v %+v", err, r)
 	}
 
@@ -216,5 +225,56 @@ func TestInstallNeedsRootOrDryRun(t *testing.T) {
 		if st := e.main(context.Background(), []string{"uninstall", "--dry-run"}); st != exitOK || !strings.Contains(b.out.String(), "removing fleetd") {
 			t.Fatalf("%s uninstall dry run: %d", goos, st)
 		}
+	}
+}
+
+func TestRunRefusesRootAndStopsLaunchdRestarts(t *testing.T) {
+	b := newBox(t)
+	code := b.srv.NewCode("worker", "worker-node", time.Hour)
+	b.writePolicy(code)
+	b.enroll(code)
+
+	e := b.env("")
+	e.geteuid = func() int { return 0 }
+	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "root") {
+		t.Fatalf("run as root: %d %q", st, b.errOut.String())
+	}
+	if b.srv.Conns() != 0 {
+		t.Fatal("connected as root")
+	}
+
+	// Under launchd an error a restart cannot fix exits 0, so KeepAlive does not restart it.
+	e = b.env("")
+	e.geteuid = func() int { return 0 }
+	if st := e.main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK || !strings.Contains(b.errOut.String(), "not restarting") {
+		t.Fatalf("launchd, root: %d %q", st, b.errOut.String())
+	}
+	os.WriteFile(b.policyFile, []byte("{"), 0o644)
+	if st := b.env("").main(context.Background(), b.args("run")); st != exitConfig {
+		t.Fatalf("bad policy: %d", st)
+	}
+	if st := b.env("").main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK {
+		t.Fatalf("launchd, bad policy: %d", st)
+	}
+}
+
+func TestSandboxFromEnvironment(t *testing.T) {
+	for in, want := range map[string]string{"full": "full", "minimal": "minimal", "": "", "none": "", "full\n": ""} {
+		e := &env{getenv: func(string) string { return in }}
+		if got := e.sandbox(); got != want {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
+func TestSelfExecutable(t *testing.T) {
+	f, err := selfExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	head := make([]byte, 4)
+	if _, err := f.Read(head); err != nil || bytes.Equal(head, make([]byte, 4)) {
+		t.Fatalf("read %x: %v", head, err)
 	}
 }

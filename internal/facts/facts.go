@@ -259,17 +259,6 @@ var containerNames = map[string]bool{
 	"rkt": true, "wsl": true, "proot": true, "pouch": true, "openvz": true,
 }
 
-// ParseEnvironContainer returns the container= value from a NUL-separated environment, as in
-// /proc/1/environ, or "".
-func ParseEnvironContainer(data []byte) string {
-	for _, kv := range bytes.Split(data, []byte{0}) {
-		if v, ok := bytes.CutPrefix(kv, []byte("container=")); ok {
-			return word(string(v))
-		}
-	}
-	return ""
-}
-
 // ParseUIDMap reports whether /proc/self/uid_map shows a user namespace: anything but the one
 // identity line "0 0 4294967295" of the host.
 func ParseUIDMap(data []byte) (userNS bool, ok bool) {
@@ -477,11 +466,25 @@ func ParseSystemProfilerDisplays(data []byte) []proto.GPU {
 	return out
 }
 
-// ParseLaunchctlPrint reads the state of a job from launchctl print system/<label>.
+// ParseLaunchctlPrint reads the state of a job from launchctl print system/<label>: the one
+// "state = " line directly inside the job's own block. Nested blocks (endpoints, sockets, the
+// environment) are skipped, and nothing else in the output is kept.
 func ParseLaunchctlPrint(data []byte) (active string) {
+	depth := 0
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
+		switch {
+		case strings.HasSuffix(line, "{"):
+			depth++
+			continue
+		case line == "}":
+			depth--
+			continue
+		}
+		if depth != 1 {
+			continue
+		}
 		if v, ok := strings.CutPrefix(line, "state = "); ok {
 			return clean(v, 32)
 		}
@@ -489,22 +492,16 @@ func ParseLaunchctlPrint(data []byte) (active string) {
 	return "unknown"
 }
 
-// linuxVirt finds out whether a Linux machine is a container or a virtual machine, without root. Containers are
-// detected first, from files systemd and container managers leave, and systemd-detect-virt is run
-// only when they say nothing.
+// linuxVirt finds out whether a Linux machine is a container or a virtual machine, without root.
+// fleetd runs only under systemd, and systemd as PID 1 writes /run/systemd/container from the
+// container= variable LXC and other managers give it, so that file is read first; no other
+// process's memory or environment is ever read. systemd-detect-virt is run only when it says
+// nothing.
 func (c *Collector) linuxVirt(ctx context.Context, cpuinfo []byte) proto.VirtFacts {
 	var v proto.VirtFacts
 	if data, err := c.ReadFile("/run/systemd/container"); err == nil {
 		if d := word(string(data)); d != "" {
 			v = proto.VirtFacts{Kind: containerKind(d), Detail: d, Source: "systemd"}
-		}
-	}
-	if v.Kind == "" {
-		// Readable only when PID 1 runs as the same user, so usually not; that is fine.
-		if data, err := c.ReadFile("/proc/1/environ"); err == nil {
-			if d := ParseEnvironContainer(data); d != "" {
-				v = proto.VirtFacts{Kind: containerKind(d), Detail: d, Source: "environ"}
-			}
 		}
 	}
 	if v.Kind == "" {

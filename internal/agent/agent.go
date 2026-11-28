@@ -94,7 +94,7 @@ func (c *Config) defaults() {
 
 // NewHTTPClient returns the client the daemon dials with: TLS 1.2 or later checked against roots
 // (nil means the system roots), no proxy from the environment, and control (if not nil) run on
-// every socket before it connects.
+// every socket before it connects. Redirects are refused.
 func NewHTTPClient(roots *x509.CertPool, control func(network, address string, c syscall.RawConn) error) *http.Client {
 	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second, Control: control}
 	tr := &http.Transport{
@@ -106,8 +106,14 @@ func NewHTTPClient(roots *x509.CertPool, control func(network, address string, c
 		MaxIdleConns:        1,
 		IdleConnTimeout:     30 * time.Second,
 	}
-	return &http.Client{Transport: tr, Timeout: 0}
+	return &http.Client{Transport: tr, Timeout: 0, CheckRedirect: refuseRedirect}
 }
+
+// errRedirect is returned for any redirect. The server URL is fixed by the policy; following a
+// redirect could move the connection to another host or to plain HTTP.
+var errRedirect = errors.New("server answered with a redirect; redirects are never followed")
+
+func refuseRedirect(*http.Request, []*http.Request) error { return errRedirect }
 
 func (c *Config) platform() proto.Platform {
 	return proto.Platform{Daemon: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}
@@ -228,8 +234,11 @@ func dial(ctx context.Context, client *http.Client, base, path string) (*conn, e
 	if err != nil {
 		return nil, err
 	}
+	// Whatever client the caller gave, redirects are refused.
+	nc := *client
+	nc.CheckRedirect = refuseRedirect
 	ws, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{
-		HTTPClient:      client,
+		HTTPClient:      &nc,
 		Subprotocols:    []string{proto.Subprotocol},
 		CompressionMode: websocket.CompressionDisabled,
 	})

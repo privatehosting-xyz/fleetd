@@ -15,8 +15,11 @@ import (
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
+	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 func testCode(t *testing.T) proto.Code {
 	t.Helper()
@@ -42,8 +45,37 @@ type fakeHost struct {
 	ran      []Cmd
 	user     bool // the daemon user exists
 	fail     map[string]error
-	status   string // systemctl show output
+	status   []string // systemctl show output, one per call; the last one repeats
 	enrolled bool
+	shell    string // the existing user's shell
+	groups   string // dscl -search output, or /etc/group member lines on Linux
+}
+
+func (h *fakeHost) show() []byte {
+	if len(h.status) == 0 {
+		return []byte("ExecMainStatus=0\nActiveState=active\n")
+	}
+	s := h.status[0]
+	if len(h.status) > 1 {
+		h.status = h.status[1:]
+	}
+	return []byte(s)
+}
+
+// addUser puts the daemon user in the fake /etc/passwd and /etc/group, as the user tools would.
+func (h *fakeHost) addUser() {
+	h.user = true
+	if h.layout.OS != "linux" {
+		return
+	}
+	shell := h.shell
+	if shell == "" {
+		shell = "/usr/sbin/nologin"
+	}
+	uid, gid := strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getgid())
+	os.MkdirAll(filepath.Join(h.root, "etc"), 0o755)
+	os.WriteFile(filepath.Join(h.root, "/etc/passwd"), []byte("root:x:0:0::/root:/bin/bash\n"+h.layout.User+":x:"+uid+":"+gid+"::/var/lib/fleetd:"+shell+"\n"), 0o644)
+	os.WriteFile(filepath.Join(h.root, "/etc/group"), []byte("root:x:0:\n"+h.layout.User+":x:"+gid+":\n"+h.groups), 0o644)
 }
 
 func (h *fakeHost) run(_ context.Context, c Cmd) ([]byte, error) {
@@ -56,7 +88,7 @@ func (h *fakeHost) run(_ context.Context, c Cmd) ([]byte, error) {
 	}
 	switch {
 	case base(c) == "useradd", base(c) == "adduser", base(c) == "systemd-sysusers", len(c.Argv) > 3 && c.Argv[0] == dscl && c.Argv[2] == "-create" && strings.HasPrefix(c.Argv[3], "/Users/"):
-		h.user = true
+		h.addUser()
 	case base(c) == "userdel", len(c.Argv) > 3 && c.Argv[0] == dscl && c.Argv[2] == "-delete" && strings.HasPrefix(c.Argv[3], "/Users/"):
 		h.user = false
 	case len(c.Argv) > 1 && c.Argv[1] == "enroll":
@@ -65,8 +97,17 @@ func (h *fakeHost) run(_ context.Context, c Cmd) ([]byte, error) {
 		}
 		h.enrolled = true
 		os.WriteFile(filepath.Join(h.root, h.layout.StateDir, "state.json"), []byte("{}"), 0o600)
+		return []byte("enrolled as worker0 (class worker, role worker-node)\nmachine key SHA256:testfingerprint\n"), nil
 	case base(c) == "systemctl" && c.Argv[1] == "show":
-		return []byte(h.status), nil
+		return h.show(), nil
+	case c.Argv[0] == dscl && c.Argv[2] == "-read":
+		shell := h.shell
+		if shell == "" {
+			shell = "/usr/bin/false"
+		}
+		return []byte("UserShell: " + shell + "\n"), nil
+	case c.Argv[0] == dscl && c.Argv[2] == "-search":
+		return []byte(h.groups), nil
 	case c.Argv[0] == dscl && c.Argv[2] == "-list" && c.Argv[3] == "/Users":
 		return []byte("root 0\n_www 70\n_taken 400\n"), nil
 	case c.Argv[0] == dscl && c.Argv[2] == "-list" && c.Argv[3] == "/Groups":
@@ -120,8 +161,7 @@ func setupWith(t *testing.T, l Layout, tools []string, systemd bool) (*fakeHost,
 			os.MkdirAll(filepath.Join(root, "/run/systemd/system"), 0o755)
 		}
 	}
-	src := filepath.Join(t.TempDir(), "fleetd")
-	os.WriteFile(src, []byte("binary"), 0o755)
+	src := bytes.NewReader([]byte("binary"))
 	h := &fakeHost{t: t, root: root, layout: l}
 	out := &bytes.Buffer{}
 	o := Options{
@@ -180,36 +220,75 @@ func TestInstallLinux(t *testing.T) {
 		t.Fatal("enrollment code printed")
 	}
 
-	// Running install again on an enrolled machine, without a code, keeps the policy and enrollment.
-	h.ran = nil
-	o.Code = ""
-	if err := Install(context.Background(), o); err != nil {
-		t.Fatal(err)
+	// The enroll output, with the machine key fingerprint, is shown.
+	if !strings.Contains(out.String(), "machine key SHA256:testfingerprint") {
+		t.Fatalf("fingerprint not shown:\n%s", out)
 	}
-	if h.ranPrefix("(as fleetd)") != 0 || h.ranPrefix(sysusers) != 0 {
-		t.Fatalf("reinstall reran setup: %q", h.commands())
+	// The minimal settings and the sandbox report are in the unit.
+	if !strings.Contains(readFile(t, o.Root, Linux.Service), "Environment=FLEETD_SANDBOX=full\n") {
+		t.Fatal("sandbox not reported")
+	}
+
+	// Install on an enrolled (or removed) machine is refused before anything is touched, with or
+	// without a code, and with a code for another server.
+	polBefore := readFile(t, o.Root, Linux.PolicyFile)
+	other := testCode(t)
+	other.URL = "https://other.example.com"
+	for _, c := range []string{"", testCode(t).String(), other.String()} {
+		h.ran = nil
+		o.Code = c
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), "run fleetd uninstall first") {
+			t.Fatalf("install over an enrollment: %v", err)
+		}
+		if len(h.ran) != 0 || readFile(t, o.Root, Linux.PolicyFile) != polBefore {
+			t.Fatalf("install over an enrollment changed something: %q", h.commands())
+		}
 	}
 }
 
 func TestInstallLinuxSandboxFallback(t *testing.T) {
 	h, o, out := setup(t, Linux)
-	h.status = "ExecMainStatus=226\nActiveState=activating\n"
+	h.status = []string{"ExecMainStatus=226\nActiveState=activating\n", "ExecMainStatus=0\nActiveState=active\n"}
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(readFile(t, o.Root, Linux.Service), "ProtectSystem") {
+	unit := readFile(t, o.Root, Linux.Service)
+	if strings.Contains(unit, "ProtectSystem") || !strings.Contains(unit, "FLEETD_SANDBOX=minimal") {
 		t.Fatal("full sandbox kept after status 226")
 	}
 	if h.ranPrefix(systemctl+" restart") != 2 || !strings.Contains(out.String(), "minimal sandbox") {
 		t.Fatalf("no fallback restart: %q", h.commands())
 	}
 
+	// The minimal sandbox that still fails is an error too.
+	h, o, _ = setup(t, Linux)
+	h.status = []string{"ExecMainStatus=226\nActiveState=failed\n"}
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
+		t.Fatalf("failed fallback: %v", err)
+	}
+
 	// --sandbox full never falls back, and a failed start is an error.
 	h, o, _ = setup(t, Linux)
 	o.Sandbox = "full"
 	h.fail = map[string]error{systemctl + " restart": errors.New("exit status 1")}
-	if err := Install(context.Background(), o); err == nil {
-		t.Fatal("failed start not reported")
+	h.status = []string{"ExecMainStatus=1\nActiveState=failed\n"}
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
+		t.Fatalf("failed start: %v", err)
+	}
+	if h.ranPrefix(systemctl+" restart") != 1 {
+		t.Fatalf("full sandbox fell back: %q", h.commands())
+	}
+
+	// A start that dies without the 226 status (a crash, a bad policy) is not a success, whatever
+	// the restart command said.
+	h, o, _ = setup(t, Linux)
+	h.status = []string{"ExecMainStatus=3\nActiveState=failed\n"}
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
+		t.Fatalf("crashed start: %v", err)
+	}
+	if h.ranPrefix(systemctl+" restart") != 1 {
+		t.Fatalf("fell back without status 226: %q", h.commands())
 	}
 	o.Sandbox = "bogus"
 	if err := Install(context.Background(), o); err == nil {
@@ -293,7 +372,8 @@ func TestInstallRefusesBadInput(t *testing.T) {
 		"garbage code":   func(o *Options) { o.Code = "fleetd1-!!!" },
 		"relative mount": func(o *Options) { o.Mounts = []string{"srv"} },
 		"option service": func(o *Options) { o.Services = []string{"--all"} },
-		"no binary":      func(o *Options) { o.Source = "/no/such/file" },
+		"no binary":      func(o *Options) { o.Source = nil },
+		"empty binary":   func(o *Options) { o.Source = bytes.NewReader(nil) },
 	} {
 		h, o, _ := setup(t, Linux)
 		edit(&o)
@@ -310,7 +390,7 @@ func TestInstallRefusesBadInput(t *testing.T) {
 }
 
 func TestInstallDarwin(t *testing.T) {
-	h, o, _ := setup(t, Darwin)
+	h, o, out := setup(t, Darwin)
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
@@ -327,6 +407,86 @@ func TestInstallDarwin(t *testing.T) {
 	}
 	if !strings.Contains(readFile(t, o.Root, Darwin.NewsysConf), "/var/log/fleetd/fleetd.log") {
 		t.Fatal("newsyslog conf missing")
+	}
+	// The log directory is root's and world-readable, not the daemon's; only the file is its.
+	if !strings.Contains(out.String(), "dir   /var/log/fleetd 755 root") || !strings.Contains(out.String(), "file  /var/log/fleetd/fleetd.log 640 _fleetd") {
+		t.Fatalf("log dir and file owners:\n%s", out)
+	}
+	fi, err := os.Stat(filepath.Join(o.Root, Darwin.LogDir))
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("log dir: %v %v", fi, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(o.Root, Darwin.LogDir, "fleetd.log")); err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o640 {
+		t.Fatalf("log file: %v %v", fi, err)
+	}
+}
+
+func TestLogFileReplacesALink(t *testing.T) {
+	// A link left in the log directory (by an older install that gave the directory to the
+	// daemon user) is replaced by a plain file; its target is never touched.
+	_, o, _ := setup(t, Darwin)
+	target := filepath.Join(t.TempDir(), "target")
+	os.WriteFile(target, []byte("keep"), 0o600)
+	os.MkdirAll(filepath.Join(o.Root, Darwin.LogDir), 0o755)
+	if err := os.Symlink(target, filepath.Join(o.Root, Darwin.LogDir, "fleetd.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(filepath.Join(o.Root, Darwin.LogDir, "fleetd.log"))
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("link kept: %v %v", fi, err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Fatal("link target changed")
+	}
+	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
+		t.Fatal("link target mode changed")
+	}
+}
+
+func TestExistingUserChecked(t *testing.T) {
+	for _, l := range []Layout{Linux, Darwin} {
+		for name, tc := range map[string]struct {
+			shell, groups string
+			uid           int
+			want          string // "" means accepted
+		}{
+			"plain":        {want: ""},
+			"login shell":  {shell: "/bin/bash", want: "login shell"},
+			"uid 0":        {uid: -1, want: "uid or gid 0"},
+			"extra groups": {groups: map[string]string{"linux": "sudo:x:27:" + l.User + "\n", "darwin": "admin\t\tGroupMembership = (\n    root\n    _fleetd\n)\n"}[l.OS], want: "member of"},
+		} {
+			h, o, _ := setup(t, l)
+			h.shell, h.groups = tc.shell, tc.groups
+			h.addUser()
+			if tc.uid == -1 {
+				o.Lookup = func(string) (int, int, error) { return 0, 0, nil }
+			}
+			err := Install(context.Background(), o)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Errorf("%s %s: %v", l.OS, name, err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Errorf("%s %s: %v", l.OS, name, err)
+			case tc.want != "" && h.enrolled:
+				t.Errorf("%s %s: enrolled as a refused user", l.OS, name)
+			}
+		}
+	}
+	// On Linux a primary group that is not the user's own counts as another group.
+	h, o, _ := setup(t, Linux)
+	h.addUser()
+	os.WriteFile(filepath.Join(o.Root, "/etc/group"), []byte("wheel:x:"+strconv.Itoa(os.Getgid())+":\n"), 0o644)
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "primary group") {
+		t.Fatalf("primary group: %v", err)
+	}
+	// A user missing from /etc/passwd (a directory user, say) is refused.
+	h, o, _ = setup(t, Linux)
+	h.user = true
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "could not be checked") {
+		t.Fatalf("user not in /etc/passwd: %v", err)
 	}
 }
 
@@ -355,6 +515,19 @@ func TestUninstall(t *testing.T) {
 		h.fail = map[string]error{systemctl: errors.New("not loaded"), launchctl: errors.New("not loaded")}
 		if err := Uninstall(context.Background(), o); err != nil {
 			t.Fatalf("%s: second uninstall: %v", l.OS, err)
+		}
+
+		// A user that was there before install is left in place by uninstall.
+		h, o, out := setup(t, l)
+		h.addUser()
+		if err := Install(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+		if err := Uninstall(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+		if !h.user || !strings.Contains(out.String(), "install did not create it") {
+			t.Errorf("%s: a user install did not make was removed: %q", l.OS, h.commands())
 		}
 	}
 }
@@ -394,8 +567,24 @@ func TestSystemdUnit(t *testing.T) {
 			t.Errorf("unit lacks %q", want)
 		}
 	}
-	if !strings.Contains(full, "ProtectSystem=strict") || strings.Contains(min, "ProtectSystem") || strings.Contains(min, "RestrictNamespaces") {
+	if !strings.Contains(full, "ProtectSystem=strict") || strings.Contains(min, "ProtectSystem") {
 		t.Fatal("sandbox levels wrong")
+	}
+	// The minimal sandbox keeps what needs no namespaces.
+	for _, want := range []string{"SystemCallFilter=@system-service\n", "SystemCallFilter=~@privileged @resources\n", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n",
+		"MemoryDenyWriteExecute=yes\n", "RestrictNamespaces=yes\n", "SystemCallArchitectures=native\n"} {
+		if !strings.Contains(min, want) || !strings.Contains(full, want) {
+			t.Errorf("a sandbox lacks %q", want)
+		}
+	}
+	// Namespace-based settings are in the full one only.
+	for _, want := range []string{"ProtectProc=invisible\n", "InaccessiblePaths=-/home\n", "InaccessiblePaths=-/root\n", "PrivateTmp=yes\n"} {
+		if !strings.Contains(full, want) || strings.Contains(min, want) {
+			t.Errorf("%q misplaced", want)
+		}
+	}
+	if !strings.Contains(full, "Environment=FLEETD_SANDBOX=full\n") || !strings.Contains(min, "Environment=FLEETD_SANDBOX=minimal\n") {
+		t.Fatal("sandbox not named in the unit")
 	}
 	if strings.Contains(full, "PrivateDevices") {
 		t.Fatal("devices hidden: nvidia-smi would fail")
@@ -417,7 +606,8 @@ func TestLaunchdPlist(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"<string>xyz.privatehosting.fleetd</string>", "<string>/usr/local/libexec/fleetd/fleetd</string>",
-		"<key>UserName</key>\n\t<string>_fleetd</string>", "<key>SuccessfulExit</key>\n\t\t<false/>", "/var/log/fleetd/fleetd.log"} {
+		"<key>UserName</key>\n\t<string>_fleetd</string>", "<key>SuccessfulExit</key>\n\t\t<false/>", "/var/log/fleetd/fleetd.log",
+		"<string>run</string>\n\t\t<string>--launchd</string>"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("plist lacks %q", want)
 		}

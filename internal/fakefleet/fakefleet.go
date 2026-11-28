@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -40,10 +39,13 @@ type Server struct {
 	Welcome func(w *proto.Welcome)
 	// NoAck stops heartbeat acks.
 	NoAck bool
+	// PublicURL, if set, is the URL the server believes it is reached at, as behind a TLS
+	// terminator; codes name it and enrollment checks against it. Set it before issuing codes.
+	PublicURL string
 
 	mu       sync.Mutex
 	machines map[string]*Machine
-	codes    map[string]*code // by hex sha256 of the secret
+	codes    map[string]*code // by hex code id (see proto.EnrollKeys)
 	nextID   int
 	sessions chan *Session
 	conns    int
@@ -68,6 +70,7 @@ type code struct {
 	used    bool
 	key     ed25519.PublicKey // the machine key it was used with
 	machine *Machine
+	macKey  []byte // the fake, like Fleet, keeps only the derived values, never the secret
 	class   string
 	role    string
 }
@@ -131,6 +134,13 @@ func (s *Server) track(c *websocket.Conn) func() {
 // URL is the server's https base URL.
 func (s *Server) URL() string { return s.srv.URL }
 
+func (s *Server) publicURL() string {
+	if s.PublicURL != "" {
+		return s.PublicURL
+	}
+	return s.srv.URL
+}
+
 // Roots returns a pool holding the fake's certificate.
 func (s *Server) Roots() *x509.CertPool {
 	p := x509.NewCertPool()
@@ -155,11 +165,11 @@ func (s *Server) NewCode(class, role string, ttl time.Duration) proto.Code {
 	if _, err := rand.Read(secret); err != nil {
 		panic(err)
 	}
-	sum := sha256.Sum256(secret)
+	id, macKey := proto.EnrollKeys(secret)
 	s.mu.Lock()
-	s.codes[hex.EncodeToString(sum[:])] = &code{expires: s.Now().Add(ttl), class: class, role: role}
+	s.codes[hex.EncodeToString(id)] = &code{expires: s.Now().Add(ttl), macKey: macKey, class: class, role: role}
 	s.mu.Unlock()
-	return proto.Code{URL: s.URL(), Fingerprint: proto.Fingerprint(s.IdentityPub()), Secret: secret}
+	return proto.Code{URL: s.publicURL(), Fingerprint: proto.Fingerprint(s.IdentityPub()), Secret: secret}
 }
 
 // AddMachine registers a machine directly, without enrollment.
@@ -447,16 +457,17 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req proto.EnrollRequest
-	if proto.DecodeBody(m, proto.TypeEnrollRequest, &req) != nil || proto.VerifyEnrollRequest(h, ch, req) != nil {
+	if proto.DecodeBody(m, proto.TypeEnrollRequest, &req) != nil {
 		_ = Send(ctx, c, proto.TypeRefused, proto.Refused{Reason: proto.ReasonProtocol})
 		return
 	}
-	sum := sha256.Sum256(req.Secret)
 	s.mu.Lock()
-	cd := s.codes[hex.EncodeToString(sum[:])]
+	cd := s.codes[hex.EncodeToString(req.CodeID)]
 	var mach *Machine
 	switch {
 	case cd == nil, s.Now().After(cd.expires):
+	case proto.VerifyEnrollRequest(h, ch, s.publicURL(), cd.macKey, req) != nil:
+		// Not made with this code's secret, for this server and this exchange.
 	case cd.used && !cd.key.Equal(ed25519.PublicKey(req.MachineKey)):
 		// Used by another machine.
 	case cd.used:

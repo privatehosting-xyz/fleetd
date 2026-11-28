@@ -3,7 +3,7 @@
 //
 //	fleetd install [--mount PATH]... [--service NAME]... [--sandbox auto|full|minimal] [--dry-run] < code
 //	fleetd uninstall [--dry-run]
-//	fleetd run [--policy FILE] [--state DIR]
+//	fleetd run [--policy FILE] [--state DIR] [--launchd]
 //	fleetd enroll [--policy FILE] [--state DIR] < code
 //	fleetd fingerprint [--state DIR]
 //	fleetd version
@@ -58,6 +58,10 @@ type env struct {
 	geteuid     func() int
 	// collect gathers facts; nil means this machine's.
 	collect func(context.Context, facts.Request) proto.Facts
+	// openSelf opens the running fleetd binary for install; nil means selfExecutable.
+	openSelf func() (*os.File, error)
+	// getenv reads the environment; nil means os.Getenv.
+	getenv func(string) string
 }
 
 func (e *env) facts(ctx context.Context, req facts.Request) proto.Facts {
@@ -107,7 +111,7 @@ func (e *env) usage() {
 	fmt.Fprint(e.stderr, `usage:
   fleetd install [--mount PATH]... [--service NAME]... [--sandbox auto|full|minimal] [--dry-run] < code
   fleetd uninstall [--dry-run]
-  fleetd run [--policy FILE] [--state DIR]
+  fleetd run [--policy FILE] [--state DIR] [--launchd]
   fleetd enroll [--policy FILE] [--state DIR] < code
   fleetd fingerprint [--state DIR]
   fleetd version
@@ -121,8 +125,8 @@ func (e *env) fail(status int, format string, args ...any) int {
 
 func (e *env) layout() (install.Layout, error) { return install.LayoutFor(e.goos) }
 
-// paths parses --policy and --state for run, enroll and fingerprint.
-func (e *env) paths(name string, args []string) (policyFile, stateDir string, err error) {
+// paths parses --policy and --state for run, enroll and fingerprint, and any flags extra adds.
+func (e *env) paths(name string, args []string, extra ...func(*flag.FlagSet)) (policyFile, stateDir string, err error) {
 	l, err := e.layout()
 	if err != nil {
 		return "", "", err
@@ -131,6 +135,9 @@ func (e *env) paths(name string, args []string) (policyFile, stateDir string, er
 	fs.SetOutput(e.stderr)
 	fs.StringVar(&policyFile, "policy", l.PolicyFile, "policy file")
 	fs.StringVar(&stateDir, "state", l.StateDir, "state directory")
+	for _, f := range extra {
+		f(fs)
+	}
 	if err := fs.Parse(args); err != nil {
 		return "", "", err
 	}
@@ -145,14 +152,29 @@ func (e *env) loadPolicy(path string) (*policy.Policy, error) {
 }
 
 func (e *env) run(ctx context.Context, args []string) int {
-	policyFile, stateDir, err := e.paths("run", args)
+	var launchd bool
+	policyFile, stateDir, err := e.paths("run", args, func(fs *flag.FlagSet) {
+		fs.BoolVar(&launchd, "launchd", false, "running under launchd: exit 0 on errors a restart cannot fix")
+	})
 	if err != nil {
 		return exitUsage
 	}
 	log := slog.New(slog.NewTextHandler(e.stderr, nil))
+	// configErr ends the run on an error that restarting will not fix. systemd leaves exit status
+	// 3 alone; launchd would restart it every 30 seconds, so under launchd it exits 0.
+	configErr := func(format string, args ...any) int {
+		if launchd {
+			e.fail(exitOK, format+"; not restarting until this is fixed and the job is kickstarted", args...)
+			return exitOK
+		}
+		return e.fail(exitConfig, format, args...)
+	}
+	if e.geteuid() == 0 {
+		return configErr("fleetd run does not run as root; the service runs it as its own user")
+	}
 	pol, err := e.loadPolicy(policyFile)
 	if err != nil {
-		return e.fail(exitConfig, "%v", err)
+		return configErr("%v", err)
 	}
 	dir := state.Dir{Path: stateDir, SkipModeCheck: e.skipModeCheck}
 	key, enr, err := dir.Load()
@@ -162,17 +184,22 @@ func (e *env) run(ctx context.Context, args []string) int {
 		return exitOK
 	}
 	if err != nil {
-		return e.fail(exitConfig, "%v", err)
+		return configErr("%v", err)
 	}
 	// The root-owned policy names the server; the daemon's own state must agree with it, so a
 	// compromised daemon user cannot point the daemon at another server.
 	if proto.Fingerprint(enr.IdentityKey()) != pol.Fleet.Identity || enr.URL != pol.Fleet.URL {
-		return e.fail(exitConfig, "the enrollment in %s does not match the server in %s", stateDir, policyFile)
+		return configErr("the enrollment in %s does not match the server in %s", stateDir, policyFile)
 	}
 	req := facts.Request{Mounts: pol.Report.Mounts, Services: pol.Report.Services}
+	sandbox := e.sandbox()
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
-		Facts:  func(ctx context.Context) proto.Facts { return e.facts(ctx, req) },
+		Facts: func(ctx context.Context) proto.Facts {
+			f := e.facts(ctx, req)
+			f.Sandbox = sandbox
+			return f
+		},
 		Logger: log,
 	}
 	if e.agentConfig != nil {
@@ -180,7 +207,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 	}
 	a, err := agent.New(cfg)
 	if err != nil {
-		return e.fail(exitConfig, "%v", err)
+		return configErr("%v", err)
 	}
 	log.Info("starting", "version", version, "machine", enr.Name, "server", enr.URL)
 	err = a.Run(ctx)
@@ -200,10 +227,30 @@ func (e *env) run(ctx context.Context, args []string) int {
 	return exitOK
 }
 
-// readCode reads one enrollment code from standard input. Empty input gives "".
+// sandbox is the systemd sandbox the unit says the daemon runs under, or "" when it says nothing
+// fleetd knows (on macOS, or when started by hand).
+func (e *env) sandbox() string {
+	get := e.getenv
+	if get == nil {
+		get = os.Getenv
+	}
+	switch s := get("FLEETD_SANDBOX"); s {
+	case proto.SandboxFull, proto.SandboxMinimal:
+		return s
+	}
+	return ""
+}
+
+// readCode reads one enrollment code from standard input. Empty input gives "". When standard
+// input is a terminal it asks for the code first.
 func (e *env) readCode() (string, error) {
 	if e.stdin == nil {
 		return "", nil
+	}
+	if f, ok := e.stdin.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+			fmt.Fprint(e.stderr, "enrollment code: ")
+		}
 	}
 	r := bufio.NewReader(io.LimitReader(e.stdin, 4096))
 	line, err := r.ReadString('\n')
@@ -247,7 +294,12 @@ func (e *env) enroll(ctx context.Context, args []string) int {
 	if err != nil {
 		return e.fail(exitFail, "%v", err)
 	}
-	fmt.Fprintf(e.stdout, "enrolled as %s (class %s, role %s)\n", enr.Name, enr.Class, enr.Role)
+	key, _, err := cfg.Dir.Load()
+	if err != nil {
+		return e.fail(exitFail, "enrolled, but reading the machine key back failed: %v", err)
+	}
+	fmt.Fprintf(e.stdout, "enrolled as %s (class %s, role %s)\nmachine key %s\n", enr.Name, enr.Class, enr.Role,
+		proto.Fingerprint(key.Public().(ed25519.PublicKey)))
 	return exitOK
 }
 
@@ -308,9 +360,16 @@ func (e *env) install(ctx context.Context, args []string) int {
 	if err != nil {
 		return e.fail(exitUsage, "%v", err)
 	}
-	if o.Source, err = os.Executable(); err != nil {
-		return e.fail(exitFail, "%v", err)
+	open := e.openSelf
+	if open == nil {
+		open = selfExecutable
 	}
+	self, err := open()
+	if err != nil {
+		return e.fail(exitFail, "opening the running fleetd binary: %v", err)
+	}
+	defer self.Close()
+	o.Source = self
 	if o.Code, err = e.readCode(); err != nil {
 		return e.fail(exitFail, "reading the code: %v", err)
 	}
@@ -324,6 +383,33 @@ func (e *env) install(ctx context.Context, args []string) int {
 		fmt.Fprintln(e.stdout, "fleetd is installed and running")
 	}
 	return exitOK
+}
+
+// selfExecutable opens the binary this process runs from, for install to copy. On Linux that is
+// /proc/self/exe, which is the running image whatever has since happened to its path. macOS has no
+// such file, so the path is opened once, at the start of install, and checked to be a regular file
+// that only its owner can write; the copy is read from that descriptor.
+func selfExecutable() (*os.File, error) {
+	if runtime.GOOS == "linux" {
+		return os.Open("/proc/self/exe")
+	}
+	p, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && (!fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0) {
+		err = fmt.Errorf("%s is not a regular file writable only by its owner", p)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func (e *env) uninstall(ctx context.Context, args []string) int {

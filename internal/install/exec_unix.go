@@ -44,3 +44,8 @@ func Exec(lookup func(string) (int, int, error)) Runner {
 		return out.Bytes(), err
 	}
 }
+
+// openNoFollow opens p for appending, making it if needed, and fails if p is a symbolic link.
+func openNoFollow(p string) (*os.File, error) {
+	return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0o640)
+}

@@ -31,7 +31,7 @@ const maxFileBytes = 16 << 10
 var ErrNotEnrolled = errors.New("not enrolled; run fleetd enroll")
 
 // ErrRemoved is returned by Load when the server removed this machine.
-var ErrRemoved = errors.New("this machine was removed from Fleet; reinstall to enroll it again")
+var ErrRemoved = errors.New("this machine was removed from Fleet; run fleetd uninstall, then fleetd install with a new code to enroll it again")
 
 // Dir is a state directory.
 type Dir struct {

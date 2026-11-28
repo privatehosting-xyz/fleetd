@@ -9,8 +9,11 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   directory. The server has its own Ed25519 identity key. Its fingerprint is part of the
   enrollment code, so the daemon pins it before it ever talks to the server.
 - **Enrollment.** An enrollment code is single-use and expires. It carries the server URL, the
-  server identity fingerprint and a secret. The machine's class and role are chosen in Fleet when
-  the code is made. The daemon never claims either; the signed answer tells it both.
+  server identity fingerprint and a secret. The secret never leaves the machine: the daemon
+  sends an HMAC keyed from it over both nonces, the server identity, the URL and its new machine
+  key, so a relay can neither reuse it with another key nor replay it. The machine's class and
+  role are chosen in Fleet when the code is made. The daemon never claims either; the signed
+  answer tells it both.
 - **Connection.** The daemon dials out over TLS and runs a handshake (hello, challenge, proof,
   welcome) in which both sides sign over fresh nonces, so replayed or forged handshakes fail. It
   sends heartbeats, reconnects with backoff when acks stop, and stops for good, with status 0,
@@ -21,13 +24,17 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   `facts.report@1`.
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
-  and whether a container is unprivileged), and the daemon's own version.
+  and whether a container is unprivileged), which systemd sandbox the daemon runs under, and the
+  daemon's own version.
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.
 - **Privilege.** The daemon runs as its own unprivileged user (`fleetd` on Linux, `_fleetd` on
-  macOS). Under systemd it runs sandboxed. With `--sandbox auto` (the default), if systemd cannot
-  set up the sandbox, as in some containers, the installer falls back to a smaller one.
+  macOS), and refuses to run as root. An existing user of that name is used only if it is not uid
+  or gid 0, has no login shell and is in no other group. Under systemd it runs sandboxed. With
+  `--sandbox auto` (the default), if systemd cannot set up the namespaces the full sandbox needs,
+  as in some containers, the installer falls back to a minimal one that keeps the system call,
+  address family and memory restrictions, and the daemon reports which one it has.
 
 ## Install
 
@@ -40,9 +47,11 @@ sudo ./fleetd install < code.txt
 
 `fleetd install` copies itself to a fixed path, creates the daemon user with whatever tool the
 system has (`systemd-sysusers`, `useradd` or `adduser` on Linux, `dscl` on macOS), writes the
-policy, enrolls as the daemon user with the code read from stdin, and starts the service
-(a systemd unit, or the launchd daemon `xyz.privatehosting.fleetd`). Running it again is safe: an
-enrolled machine is not enrolled twice.
+policy, enrolls as the daemon user with the code read from stdin, prints the machine key
+fingerprint to compare in Fleet, and starts the service (a systemd unit, or the launchd daemon
+`xyz.privatehosting.fleetd`). It succeeds only once the service is running. If it stops before
+enrollment finishes, running it again carries on. It refuses a machine that is already enrolled,
+or that Fleet removed: run `fleetd uninstall` first, then install with a new code.
 
 The binary installs itself instead of shipping as .deb, .pkg or AUR packages. One file then works
 the same way on every supported system without assuming a package manager, and the paths, user,
@@ -56,8 +65,8 @@ fleetd version
 ```
 
 `--dry-run` prints every file and command without changing anything, and never prints the code.
-`uninstall` stops the service and removes the binary, service file, policy, state and user. The
-machine stays listed in Fleet until it is removed there.
+`uninstall` stops the service and removes the binary, service file, policy, state and logs, and
+the user if install created it. The machine stays listed in Fleet until it is removed there.
 
 | | Linux | macOS |
 |---|---|---|
@@ -65,6 +74,7 @@ machine stays listed in Fleet until it is removed there.
 | Service | `/etc/systemd/system/fleetd.service` | `/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist` |
 | Policy | `/etc/fleetd/policy.json` | `/etc/fleetd/policy.json` |
 | State | `/var/lib/fleetd` | `/var/db/fleetd` |
+| Log | the journal | `/var/log/fleetd/fleetd.log` (directory owned by root) |
 
 ## Supported systems
 
@@ -91,3 +101,6 @@ scripts/build.sh v0.1.0 # writes dist/fleetd-<os>-<arch> and SHA256SUMS
 ```
 
 The tests use in-process fake servers only, and they fail if anything tries to reach the network.
+
+Modules are vendored in `vendor/`, so a build needs no network. After a change to `go.mod`, run
+`go mod vendor` and commit the result.

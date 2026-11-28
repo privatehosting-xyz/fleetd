@@ -5,7 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 const good = `{"version":1,"fleet":{"url":"https://fleet.example.com","identity":"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"},"report":{"mounts":["/","/srv"],"services":["app.service","com.example.job"]}}`
 

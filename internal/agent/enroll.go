@@ -96,7 +96,8 @@ func Enroll(ctx context.Context, cfg EnrollConfig) (*state.Enrollment, error) {
 	if err := proto.DecodeBody(m, proto.TypeEnrollChallenge, &ch); err != nil {
 		return nil, err
 	}
-	// The secret is sent only after the server shows the identity named in the code.
+	// Nothing is sent that depends on the code secret until the server shows the identity named in
+	// the code; even then only a MAC of this exchange is sent, never the secret.
 	identity, err := proto.VerifyEnrollChallenge(cfg.Code, h, ch)
 	if err != nil {
 		return nil, err

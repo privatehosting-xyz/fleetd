@@ -6,7 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 func enrollment() *Enrollment {
 	return &Enrollment{Version: 1, Machine: strings.Repeat("a", 32), Name: "worker0", Class: "worker", Role: "worker-node",

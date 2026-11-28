@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -741,6 +744,148 @@ func TestEnrollPendingKeySurvivesFailure(t *testing.T) {
 	}
 }
 
+// TestEnrollRelayImpostor puts a relay in front of the real server, as a TLS terminator holding a
+// certificate the daemon trusts would be. The relay passes the handshake through, reads the
+// daemon's request, and tries to enroll a key of its own with what it saw.
+func TestEnrollRelayImpostor(t *testing.T) {
+	real := fakefleet.New()
+	t.Cleanup(real.Close)
+	upstream := NewHTTPClient(real.Roots(), testguard.Control)
+	_, relayKey, _ := ed25519.GenerateKey(rand.Reader)
+	type attempt struct {
+		name string
+		res  proto.Message
+		err  error
+	}
+	results := make(chan attempt, 4)
+	dial := func(ctx context.Context) (*websocket.Conn, error) {
+		u, _ := proto.WebsocketURL(real.URL(), proto.PathEnroll)
+		c, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPClient: upstream, Subprotocols: []string{proto.Subprotocol}})
+		return c, err
+	}
+	relay := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		down, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{proto.Subprotocol}})
+		if err != nil {
+			return
+		}
+		defer down.CloseNow()
+		up, err := dial(ctx)
+		if err != nil {
+			results <- attempt{"dial", proto.Message{}, err}
+			return
+		}
+		defer up.CloseNow()
+		pass := func(from, to *websocket.Conn) []byte {
+			_, b, err := from.Read(ctx)
+			if err == nil {
+				err = to.Write(ctx, websocket.MessageText, b)
+			}
+			if err != nil {
+				results <- attempt{"relay", proto.Message{}, err}
+			}
+			return b
+		}
+		helloRaw := pass(down, up)
+		chRaw := pass(up, down)
+		_, reqRaw, err := down.Read(ctx)
+		if err != nil {
+			results <- attempt{"read request", proto.Message{}, err}
+			return
+		}
+		var h proto.EnrollHello
+		var ch proto.EnrollChallenge
+		var req proto.EnrollRequest
+		for _, x := range []struct {
+			raw []byte
+			typ string
+			v   any
+		}{{helloRaw, proto.TypeEnrollHello, &h}, {chRaw, proto.TypeEnrollChallenge, &ch}, {reqRaw, proto.TypeEnrollRequest, &req}} {
+			m, err := proto.Decode(x.raw, proto.MaxEnrollBytes)
+			if err == nil {
+				err = proto.DecodeBody(m, x.typ, x.v)
+			}
+			if err != nil {
+				results <- attempt{"decode", proto.Message{}, err}
+				return
+			}
+		}
+		// 1: the daemon's code id and MAC with the relay's own machine key, signed by the relay.
+		junk := make([]byte, proto.SecretSize)
+		_, _ = rand.Read(junk)
+		swap, _ := proto.SignEnrollRequest(relayKey, proto.Code{URL: real.PublicURL, Secret: junk}, h, ch, req.Facts)
+		swap.CodeID, swap.MAC = req.CodeID, req.MAC
+		if b, err := proto.Encode(proto.TypeEnrollRequest, swap); err == nil {
+			_ = up.Write(ctx, websocket.MessageText, b)
+		}
+		m, err := fakefleet.Read(ctx, up)
+		results <- attempt{"swapped key", m, err}
+
+		// 2: replay the daemon's untouched request in a fresh exchange the relay opens itself.
+		up2, err := dial(ctx)
+		if err != nil {
+			results <- attempt{"dial", proto.Message{}, err}
+			return
+		}
+		defer up2.CloseNow()
+		h2 := h
+		h2.Nonce, _ = proto.NewNonce()
+		_ = fakefleet.Send(ctx, up2, proto.TypeEnrollHello, h2)
+		_, _ = fakefleet.Read(ctx, up2)
+		_ = up2.Write(ctx, websocket.MessageText, reqRaw)
+		m, err = fakefleet.Read(ctx, up2)
+		results <- attempt{"replayed request", m, err}
+		down.Close(websocket.StatusPolicyViolation, "")
+	}))
+	relay.StartTLS()
+	t.Cleanup(relay.Close)
+	real.PublicURL = relay.URL // the relay answers at the address in the code
+	code := real.NewCode("worker", "worker-node", time.Hour)
+
+	cfg := enrollCfg(t, real, code)
+	roots := real.Roots()
+	roots.AddCert(relay.Certificate())
+	cfg.HTTPClient = NewHTTPClient(roots, testguard.Control)
+	if _, err := Enroll(context.Background(), cfg); err == nil {
+		t.Fatal("enrollment through the relay completed")
+	}
+	for range 2 {
+		select {
+		case a := <-results:
+			if a.err == nil && a.res.Type == proto.TypeEnrolled {
+				t.Fatalf("%s: relay enrolled its own key", a.name)
+			}
+			if a.err == nil && a.res.Type != proto.TypeRefused {
+				t.Fatalf("%s: unexpected %q", a.name, a.res.Type)
+			}
+			if a.err == nil {
+				// The server parsed the request and refused the code, not the message shape.
+				var ref struct {
+					Reason string `json:"reason"`
+				}
+				if json.Unmarshal(a.res.Body, &ref) != nil || ref.Reason != proto.ReasonBadCode {
+					t.Fatalf("%s: refused for %q", a.name, a.res.Body)
+				}
+			}
+			if a.name == "dial" || a.name == "relay" || a.name == "decode" || a.name == "read request" {
+				t.Fatalf("relay broke: %s %v", a.name, a.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("relay did not finish")
+		}
+	}
+	if real.Enrolls != 0 {
+		t.Fatal("the real server enrolled a key")
+	}
+	// The code is still unused, so the daemon can enroll once it reaches the server directly.
+	code.URL = real.URL()
+	real.PublicURL = ""
+	if _, err := Enroll(context.Background(), enrollCfg(t, real, code)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEnrollImpostorNeverGetsSecret(t *testing.T) {
 	real := fakefleet.New()
 	t.Cleanup(real.Close)
@@ -760,5 +905,48 @@ func TestEnrollImpostorNeverGetsSecret(t *testing.T) {
 	code.URL = real.URL()
 	if _, err := Enroll(context.Background(), enrollCfg(t, real, code)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRedirectRefused points the daemon at a TLS server that redirects to plain HTTP. Neither
+// enrollment nor the connection follows it.
+func TestRedirectRefused(t *testing.T) {
+	hit := make(chan string, 4)
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit <- r.URL.Path
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	t.Cleanup(plain.Close)
+	redirector := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+r.URL.Path, http.StatusFound)
+	}))
+	redirector.StartTLS()
+	t.Cleanup(redirector.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(redirector.Certificate())
+
+	srv := fakefleet.New()
+	t.Cleanup(srv.Close)
+	code := srv.NewCode("worker", "worker-node", time.Hour)
+	code.URL = redirector.URL
+	cfg := enrollCfg(t, srv, code)
+	cfg.HTTPClient = NewHTTPClient(roots, testguard.Control)
+	if _, err := Enroll(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("enroll: %v", err)
+	}
+	// A client made elsewhere, without the redirect rule, is still held to it.
+	cfg.HTTPClient = &http.Client{Transport: cfg.HTTPClient.Transport}
+	if _, err := Enroll(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("enroll with a plain client: %v", err)
+	}
+	c, err := dial(context.Background(), NewHTTPClient(roots, testguard.Control), redirector.URL, proto.PathConnect)
+	if err == nil {
+		c.ws.CloseNow()
+		t.Fatal("connect followed the redirect")
+	}
+	select {
+	case p := <-hit:
+		t.Fatalf("plain HTTP server reached at %s", p)
+	default:
 	}
 }
