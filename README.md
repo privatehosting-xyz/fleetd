@@ -26,8 +26,9 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   `facts.report@1`, and one that changes the machine, `recipe.apply@1`.
 - **Recipes.** A recipe is an owner-signed list of steps from a fixed set of actions (write a file
   under `/etc/fleet/<recipe>/` or `/opt/fleet/<recipe>/`, make a `fleet-<recipe>` account, write,
-  enable and restart a hardened `fleet-<recipe>` unit). The owner's SSH keys are built into the
-  binary; this repository holds none, so its builds refuse every recipe. Fleet chooses which
+  enable and restart a hardened `fleet-<recipe>` unit). The owner's SSH key is built into the
+  binary from `internal/recipe/owner_keys.pub`, so builds of this repository apply only recipes
+  that key signs (see [Owner key](#owner-key)). Fleet chooses which
   signed recipe to apply and supplies only the typed values it declares. Applying needs Linux,
   where the daemon runs as root (see Privilege); on macOS the daemon does not offer
   `recipe.apply` and refuses it as `unsupported`. See [docs/recipes.md](docs/recipes.md).
@@ -44,9 +45,10 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   apply recipes; `fleetd run` refuses to start on Linux as any other user. On macOS nothing
   changes: the daemon runs as its own user `_fleetd`, refuses to run as root, and applies no
   recipes. An existing `_fleetd` is used only if it is not uid or gid 0, has no login shell and
-  is in no other group. Root does not mean more trust: a build with no owner key built in (every
-  build of this repository) refuses every recipe, so a Fleet server, even a compromised one, can
-  still only enroll the machine, read its facts and ping it.
+  is in no other group. Root does not mean more trust: the daemon applies only recipes the built-in
+  owner key signs, so a Fleet server, even a compromised one, can change the machine only as a
+  recipe the owner signed allows. A build with no owner key built in refuses every recipe, and a
+  Fleet server can then only enroll the machine, read its facts and ping it.
 
 ### The Linux sandbox
 
@@ -334,6 +336,21 @@ The tests use in-process fake servers only, and they fail if anything tries to r
 
 Modules are vendored in `vendor/`, so a build needs no network. After a change to `go.mod`, run
 `go mod vendor` and commit the result.
+
+### Owner key
+
+`internal/recipe/owner_keys.pub` holds the owner's recipe-signing public key (Ed25519, public
+half only), and is built into the binary. Builds from the commit that added it on verify every
+recipe against that key and offer `recipe.apply` where the platform applies recipes; earlier
+builds hold no key and refuse every recipe with `no_owner_key`. The key is read only at build
+time: nothing at run time adds, replaces or removes it, so changing the key means a new build,
+and machines keep the old key until they run that build.
+
+If you build this repository for your own machines, the owner's key in the file means your build
+applies only recipes the owner signed. Replace the key line with your own `ssh-ed25519` public key
+(or remove it, to apply no recipe) and commit before building; `scripts/release-build.sh` builds
+only a clean tree. Your binary then differs from the published one, so its hash is not the one
+Fleet carries for that commit.
 
 ## Releases
 

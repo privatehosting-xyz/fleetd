@@ -8,9 +8,9 @@ grammar the owner wrote.
 
 Recipes are applied on Linux only, by the daemon, which runs there as root under a systemd
 sandbox (see Privilege in the [README](../README.md)). The daemon offers the action only when it
-also has an owner key built in. A build with no owner key, as every build of this repository is,
-does not offer it and refuses every apply with `no_owner_key`, so a Fleet server can make it
-change nothing. On other systems, on Linux when the daemon is not root, and on Linux when
+also has an owner key built in. Builds of this repository have the owner's key from the commit
+that added it on; a build with no owner key does not offer the action and refuses every apply with
+`no_owner_key`, so a Fleet server can make it change nothing. On other systems, on Linux when the daemon is not root, and on Linux when
 `/proc` does not show the full sandbox in force (the daemon was installed with
 `--sandbox minimal`, started by hand or by an edited unit, a mount has appeared where none may
 be, or `/proc` lists a process that is not the daemon's own, such as one in a container), the daemon does not offer the action and refuses it with `unsupported`. The sandbox is read
@@ -123,9 +123,13 @@ checks it with its own verifier (SSHSIG, Ed25519 keys only, hash `sha512` or `sh
 refused.
 
 The keys the daemon trusts are built into the binary from `internal/recipe/owner_keys.pub`, one
-`ssh-ed25519 <base64> [comment]` line each. The file in this repository holds no key, so a build
-from it does not offer `recipe.apply` and refuses every recipe with `no_owner_key`. Nothing at run
-time can add a key.
+`ssh-ed25519 <base64> [comment]` line each. The file in this repository holds the owner's one
+Ed25519 public key, so a build from it applies only recipes that key signs. A file with no key
+gives a build that does not offer `recipe.apply` and refuses every recipe with `no_owner_key`, and
+a malformed file gives a build that trusts no key. Nothing at run time can add, replace or remove a
+key: changing it means a new build. Someone building this repository for their own machines
+replaces the key line with their own public key before building (see Owner key in the
+[README](../README.md#owner-key)).
 
 ## Values
 
