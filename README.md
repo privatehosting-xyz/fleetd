@@ -62,7 +62,7 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   A version outside the set is `bad_answer`; a model with a string outside the set or over its
   limit is dropped and `truncated` is set, as it is when more than 64 models are held (the 65th
   entry is only checked for, nothing after it is read). When the facts are complete, with their
-  errors list, Collect encodes them and, if they take more than 61 KiB (`CollectLimit`), replaces
+  errors list, Collect encodes them and, if they take more than 60 KiB (`CollectLimit`), replaces
   the `model_server` part by `up: false` with reason `oversize`. That limit is 2 KiB
   (`LateMargin`) under what an enrollment allows (`MaxFactsBytes`, 62 KiB, less than a result may
   carry), which leaves room for the fields the daemon adds afterwards (`privileged`, `sandbox`,
