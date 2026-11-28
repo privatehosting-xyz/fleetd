@@ -1,0 +1,539 @@
+// Package facts gathers the read-only facts.report about this machine. It runs only fixed
+// programs at fixed absolute paths, with a timeout, a clean environment and capped output, and it
+// reads only the mounts and services the policy names.
+package facts
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/privatehosting-xyz/fleetd/proto"
+)
+
+// Fixed words used in Facts.Errors.
+const (
+	ErrHostname = "hostname"
+	ErrOS       = "os"
+	ErrKernel   = "kernel"
+	ErrCPU      = "cpu"
+	ErrMemory   = "memory"
+	ErrUptime   = "uptime"
+	ErrVirt     = "virt"
+	ErrGPU      = "gpu"
+	ErrServices = "services"
+	ErrDisk     = "disk"
+)
+
+// Request says what to report beyond the basics, from the policy.
+type Request struct {
+	Mounts   []string
+	Services []string
+}
+
+// Runner runs one fixed program and returns its standard output. Tests replace it.
+type Runner func(ctx context.Context, path string, args ...string) ([]byte, error)
+
+// Collector gathers facts.
+type Collector struct {
+	Run      Runner
+	ReadFile func(path string) ([]byte, error)
+	Now      func() time.Time
+	// Exists reports whether a file is there; it never opens or runs it.
+	Exists func(path string) bool
+}
+
+// MaxOutput caps what is read from any one program.
+const MaxOutput = 1 << 20
+
+// CommandTimeout bounds any one program.
+const CommandTimeout = 10 * time.Second
+
+// ErrNotFound is returned by a Runner when the program does not exist.
+var ErrNotFound = errors.New("program not found")
+
+// Exec is the real Runner.
+func Exec(ctx context.Context, path string, args ...string) ([]byte, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, ErrNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, CommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "LANG=C"}
+	cmd.Dir = "/"
+	cmd.Stdin = nil
+	var out capped
+	out.max = MaxOutput
+	cmd.Stdout = &out
+	cmd.Stderr = nil
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	return out.buf.Bytes(), err
+}
+
+type capped struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if room := c.max - c.buf.Len(); room > 0 {
+		if len(p) > room {
+			c.buf.Write(p[:room])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+// New returns a Collector for this machine.
+func New() *Collector {
+	return &Collector{Run: Exec, ReadFile: readFileCapped, Now: time.Now, Exists: exists}
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// first returns the first of paths that exists, or "".
+func (c *Collector) first(paths ...string) string {
+	for _, p := range paths {
+		if c.Exists != nil && c.Exists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// packageManagers are checked in order; the first found is reported.
+var packageManagers = []struct{ name, path string }{
+	{"apt", "/usr/bin/apt-get"},
+	{"pacman", "/usr/bin/pacman"},
+	{"dnf", "/usr/bin/dnf"},
+	{"yum", "/usr/bin/yum"},
+	{"zypper", "/usr/bin/zypper"},
+	{"apk", "/sbin/apk"},
+	{"brew", "/opt/homebrew/bin/brew"},
+	{"brew", "/usr/local/bin/brew"},
+}
+
+// packageManager names the package manager present, or "none".
+func (c *Collector) packageManager() string {
+	for _, pm := range packageManagers {
+		if c.first(pm.path) != "" {
+			return pm.name
+		}
+	}
+	return "none"
+}
+
+func readFileCapped(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, MaxOutput))
+}
+
+// Collect gathers the facts. It never fails as a whole: a part that cannot be read is named in
+// Errors.
+func (c *Collector) Collect(ctx context.Context, req Request) proto.Facts {
+	f := proto.Facts{
+		Collected: c.Now().Unix(),
+		OS:        proto.OSFacts{Family: runtime.GOOS, Arch: runtime.GOARCH},
+		Disks:     []proto.Disk{},
+		GPUs:      []proto.GPU{},
+		Services:  []proto.Service{},
+	}
+	var errs []string
+	fail := func(word string) { errs = append(errs, word) }
+	if h, err := os.Hostname(); err == nil {
+		f.Hostname = clean(h, 255)
+	} else {
+		fail(ErrHostname)
+	}
+	c.collectOS(ctx, &f, fail)
+	for _, m := range req.Mounts {
+		f.Disks = append(f.Disks, c.disk(m))
+	}
+	if len(req.Services) > 0 {
+		svcs, err := c.services(ctx, req.Services)
+		if err != nil {
+			fail(ErrServices)
+		}
+		f.Services = append(f.Services, svcs...)
+	}
+	sort.Strings(errs)
+	f.Errors = errs
+	return f
+}
+
+// JSON returns the facts as JSON, for an enrollment request.
+func JSON(f proto.Facts) (json.RawMessage, error) { return json.Marshal(f) }
+
+// clean makes s safe to report: valid UTF-8, no control characters, at most max bytes.
+func clean(s string, max int) string {
+	s = strings.ToValidUTF8(s, "?")
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if len(s) > max {
+		s = s[:max]
+		for !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
+}
+
+// OSRelease is what fleetd reads from os-release.
+type OSRelease struct {
+	Name, ID, IDLike, Version string
+}
+
+// ParseOSRelease reads NAME, ID, ID_LIKE and VERSION_ID (or BUILD_ID) of an os-release file.
+func ParseOSRelease(data []byte) OSRelease {
+	vals := map[string]string{}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
+		if !ok || strings.HasPrefix(k, "#") {
+			continue
+		}
+		if uq, err := strconv.Unquote(v); err == nil {
+			v = uq
+		} else {
+			v = strings.Trim(v, `'"`)
+		}
+		vals[k] = v
+	}
+	version := vals["VERSION_ID"]
+	if version == "" {
+		version = vals["BUILD_ID"]
+	}
+	return OSRelease{
+		Name: clean(vals["NAME"], 128), ID: word(vals["ID"]), IDLike: clean(vals["ID_LIKE"], 128),
+		Version: clean(version, 64),
+	}
+}
+
+// word returns s if it is a fixed word, else "".
+func word(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if !proto.ValidWord(s) {
+		return ""
+	}
+	return s
+}
+
+// containerKind maps a detected container name to a Virt kind.
+func containerKind(detail string) string {
+	if strings.HasPrefix(detail, "lxc") {
+		return proto.VirtLXC
+	}
+	return proto.VirtOther
+}
+
+// containerNames are what systemd-detect-virt prints for containers.
+var containerNames = map[string]bool{
+	"lxc": true, "lxc-libvirt": true, "systemd-nspawn": true, "docker": true, "podman": true,
+	"rkt": true, "wsl": true, "proot": true, "pouch": true, "openvz": true,
+}
+
+// ParseUIDMap reports whether /proc/self/uid_map shows a user namespace: anything but the one
+// identity line "0 0 4294967295" of the host.
+func ParseUIDMap(data []byte) (userNS bool, ok bool) {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		return false, false
+	}
+	if len(lines) == 1 {
+		f := strings.Fields(lines[0])
+		if len(f) == 3 && f[0] == "0" && f[1] == "0" && f[2] == "4294967295" {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+// ParseCPUInfoHypervisor reports whether the CPU flags in /proc/cpuinfo include "hypervisor".
+func ParseCPUInfoHypervisor(data []byte) bool {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		k, v, ok := strings.Cut(sc.Text(), ":")
+		if ok && strings.TrimSpace(k) == "flags" {
+			for _, f := range strings.Fields(v) {
+				if f == "hypervisor" {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// ParseMeminfo returns MemTotal and MemAvailable from /proc/meminfo, in bytes.
+func ParseMeminfo(data []byte) (total, avail int64, err error) {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		n, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || n < 0 || n > 1<<50 {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			total = n * 1024
+		case "MemAvailable:":
+			avail = n * 1024
+		}
+	}
+	if total == 0 {
+		return 0, 0, errors.New("no MemTotal")
+	}
+	return total, avail, nil
+}
+
+// ParseCPUInfo returns the first model name in /proc/cpuinfo.
+func ParseCPUInfo(data []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		k, v, ok := strings.Cut(sc.Text(), ":")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "model name", "Model", "Hardware":
+			return clean(v, 128)
+		}
+	}
+	return ""
+}
+
+// ParseUptime returns whole seconds from /proc/uptime.
+func ParseUptime(data []byte) (int64, error) {
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0, errors.New("empty")
+	}
+	whole, _, _ := strings.Cut(fields[0], ".")
+	n, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil || n < 0 {
+		return 0, errors.New("bad uptime")
+	}
+	return n, nil
+}
+
+// ParseNvidiaSMI reads the output of
+// nvidia-smi --query-gpu=name,memory.total,memory.used,driver_version --format=csv,noheader,nounits.
+func ParseNvidiaSMI(data []byte) []proto.GPU {
+	var out []proto.GPU
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() && len(out) < 32 {
+		parts := strings.Split(sc.Text(), ",")
+		if len(parts) != 4 {
+			continue
+		}
+		g := proto.GPU{Name: clean(parts[0], 128), Driver: clean(parts[3], 64)}
+		g.MemoryMB, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+		g.UsedMB, _ = strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+		if g.Name != "" {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// ParseSystemctlShow reads the output of
+// systemctl show --property=Id,LoadState,ActiveState,SubState,ActiveEnterTimestamp --timestamp=unix
+// for the units in names, in that order (systemctl prints one block per unit, blank-line separated).
+func ParseSystemctlShow(data []byte, names []string) []proto.Service {
+	blocks := strings.Split(strings.TrimSpace(string(data)), "\n\n")
+	out := make([]proto.Service, 0, len(names))
+	for i, name := range names {
+		s := proto.Service{Name: name, Active: "unknown"}
+		if i < len(blocks) {
+			vals := map[string]string{}
+			for _, line := range strings.Split(blocks[i], "\n") {
+				if k, v, ok := strings.Cut(line, "="); ok {
+					vals[k] = v
+				}
+			}
+			if vals["LoadState"] == "not-found" {
+				s.Active = "not_found"
+			} else if a := vals["ActiveState"]; a != "" {
+				s.Active = clean(a, 32)
+				s.Sub = clean(vals["SubState"], 32)
+			}
+			if ts := strings.TrimPrefix(vals["ActiveEnterTimestamp"], "@"); ts != "" {
+				if n, err := strconv.ParseInt(ts, 10, 64); err == nil && n > 0 {
+					s.Since = n
+				}
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// ParseVMStat returns the bytes available (free + inactive + speculative) from vm_stat output.
+func ParseVMStat(data []byte) (int64, error) {
+	page := int64(0)
+	var pages int64
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.Contains(line, "page size of ") {
+			f := strings.Fields(line[strings.Index(line, "page size of ")+len("page size of "):])
+			if len(f) > 0 {
+				page, _ = strconv.ParseInt(f[0], 10, 64)
+			}
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "Pages free", "Pages inactive", "Pages speculative":
+			n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(v), "."), 10, 64)
+			if err == nil && n >= 0 {
+				pages += n
+			}
+		}
+	}
+	if page <= 0 {
+		return 0, errors.New("no page size")
+	}
+	return pages * page, nil
+}
+
+// ParseSystemProfilerDisplays reads system_profiler -json SPDisplaysDataType.
+func ParseSystemProfilerDisplays(data []byte) []proto.GPU {
+	var doc struct {
+		Displays []struct {
+			Model string `json:"sppci_model"`
+			VRAM  string `json:"spdisplays_vram"`
+		} `json:"SPDisplaysDataType"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil
+	}
+	var out []proto.GPU
+	for _, d := range doc.Displays {
+		if len(out) >= 32 {
+			break
+		}
+		g := proto.GPU{Name: clean(d.Model, 128)}
+		if f := strings.Fields(d.VRAM); len(f) == 2 {
+			if n, err := strconv.ParseInt(f[0], 10, 64); err == nil {
+				switch f[1] {
+				case "MB":
+					g.MemoryMB = n
+				case "GB":
+					g.MemoryMB = n * 1024
+				}
+			}
+		}
+		if g.Name != "" {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// ParseLaunchctlPrint reads the state of a job from launchctl print system/<label>: the one
+// "state = " line directly inside the job's own block. Nested blocks (endpoints, sockets, the
+// environment) are skipped, and nothing else in the output is kept.
+func ParseLaunchctlPrint(data []byte) (active string) {
+	depth := 0
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case strings.HasSuffix(line, "{"):
+			depth++
+			continue
+		case line == "}":
+			depth--
+			continue
+		}
+		if depth != 1 {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "state = "); ok {
+			return clean(v, 32)
+		}
+	}
+	return "unknown"
+}
+
+// linuxVirt finds out whether a Linux machine is a container or a virtual machine, without root.
+// fleetd runs only under systemd, and systemd as PID 1 writes /run/systemd/container from the
+// container= variable LXC and other managers give it, so that file is read first; no other
+// process's memory or environment is ever read. systemd-detect-virt is run only when it says
+// nothing.
+func (c *Collector) linuxVirt(ctx context.Context, cpuinfo []byte) proto.VirtFacts {
+	var v proto.VirtFacts
+	if data, err := c.ReadFile("/run/systemd/container"); err == nil {
+		if d := word(string(data)); d != "" {
+			v = proto.VirtFacts{Kind: containerKind(d), Detail: d, Source: "systemd"}
+		}
+	}
+	if v.Kind == "" {
+		if path := c.first("/usr/bin/systemd-detect-virt", "/bin/systemd-detect-virt"); path != "" {
+			// It exits 1 and prints "none" on bare metal.
+			out, err := c.Run(ctx, path)
+			var ee *exec.ExitError
+			if d := word(string(out)); d != "" && (err == nil || errors.As(err, &ee)) {
+				switch {
+				case d == "none":
+					v = proto.VirtFacts{Kind: proto.VirtNone, Source: "detect-virt"}
+				case containerNames[d]:
+					v = proto.VirtFacts{Kind: containerKind(d), Detail: d, Source: "detect-virt"}
+				default:
+					v = proto.VirtFacts{Kind: proto.VirtVM, Detail: d, Source: "detect-virt"}
+				}
+			}
+		}
+	}
+	if v.Kind == "" {
+		if cpuinfo != nil && ParseCPUInfoHypervisor(cpuinfo) {
+			v = proto.VirtFacts{Kind: proto.VirtVM, Source: "cpuinfo"}
+		} else {
+			v = proto.VirtFacts{Kind: proto.VirtUnknown}
+		}
+	}
+	if v.Kind == proto.VirtLXC || v.Kind == proto.VirtOther {
+		if data, err := c.ReadFile("/proc/self/uid_map"); err == nil {
+			if userNS, ok := ParseUIDMap(data); ok {
+				v.Unprivileged = userNS
+			}
+		}
+	}
+	return v
+}

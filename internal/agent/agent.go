@@ -1,0 +1,603 @@
+// Package agent is the daemon's connection to the server: it dials out, proves who it is, checks
+// who the server is, sends heartbeats, runs the read-only actions it is sent and reconnects with
+// backoff when anything goes wrong.
+package agent
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/privatehosting-xyz/fleetd/internal/facts"
+	"github.com/privatehosting-xyz/fleetd/proto"
+)
+
+// ErrRemoved is returned by Run when the server says, with a valid signature, that this machine
+// was removed. The daemon must not connect again.
+var ErrRemoved = errors.New("machine removed by the server")
+
+// Config is everything Run needs.
+type Config struct {
+	URL      string             // server base URL, https
+	Identity ed25519.PublicKey  // pinned server identity key
+	Machine  string             // machine id
+	Key      ed25519.PrivateKey // machine key
+	Version  string             // daemon version
+
+	Facts func(ctx context.Context) proto.Facts
+
+	// HTTPClient dials the server. Nil means NewHTTPClient(nil, nil).
+	HTTPClient *http.Client
+	Logger     *slog.Logger
+	Now        func() time.Time
+
+	MinBackoff, MaxBackoff     time.Duration // reconnect delay range; default 1s and 5m
+	StableAfter                time.Duration // a session this long resets the backoff; default 60s
+	MinHeartbeat, MaxHeartbeat time.Duration // clamp on the server's interval; default 10s and 120s
+	HandshakeTimeout           time.Duration // default 15s
+	ActionTimeout              time.Duration // default 30s
+	Workers                    int           // concurrent actions; default 2
+	Queue                      int           // queued actions beyond the workers; default 8
+
+	// OnSession, if set, is called with the session id after each Welcome.
+	OnSession func(session string)
+}
+
+func (c *Config) defaults() {
+	if c.HTTPClient == nil {
+		c.HTTPClient = NewHTTPClient(nil, nil)
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.DiscardHandler)
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Facts == nil {
+		col := facts.New()
+		c.Facts = func(ctx context.Context) proto.Facts { return col.Collect(ctx, facts.Request{}) }
+	}
+	def := func(d *time.Duration, v time.Duration) {
+		if *d <= 0 {
+			*d = v
+		}
+	}
+	def(&c.MinBackoff, time.Second)
+	def(&c.MaxBackoff, 5*time.Minute)
+	def(&c.StableAfter, time.Minute)
+	def(&c.MinHeartbeat, 10*time.Second)
+	def(&c.MaxHeartbeat, 120*time.Second)
+	def(&c.HandshakeTimeout, 15*time.Second)
+	def(&c.ActionTimeout, 30*time.Second)
+	if c.Workers <= 0 {
+		c.Workers = 2
+	}
+	if c.Queue <= 0 {
+		c.Queue = 8
+	}
+}
+
+// NewHTTPClient returns the client the daemon dials with: TLS 1.2 or later checked against roots
+// (nil means the system roots), no proxy from the environment, and control (if not nil) run on
+// every socket before it connects. Redirects are refused.
+func NewHTTPClient(roots *x509.CertPool, control func(network, address string, c syscall.RawConn) error) *http.Client {
+	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second, Control: control}
+	tr := &http.Transport{
+		Proxy:               nil,
+		DialContext:         d.DialContext,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+		TLSHandshakeTimeout: 15 * time.Second,
+		ForceAttemptHTTP2:   false,
+		MaxIdleConns:        1,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	return &http.Client{Transport: tr, Timeout: 0, CheckRedirect: refuseRedirect}
+}
+
+// errRedirect is returned for any redirect. The server URL is fixed by the policy; following a
+// redirect could move the connection to another host or to plain HTTP.
+var errRedirect = errors.New("server answered with a redirect; redirects are never followed")
+
+func refuseRedirect(*http.Request, []*http.Request) error { return errRedirect }
+
+func (c *Config) platform() proto.Platform {
+	return proto.Platform{Daemon: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}
+}
+
+// Actions are the actions this daemon runs, as listed in the hello.
+var Actions = []string{proto.ActionRef(proto.ActionPing, 1), proto.ActionRef(proto.ActionFacts, 1)}
+
+// Agent runs the connection.
+type Agent struct {
+	cfg      Config
+	started  time.Time
+	sessions atomic.Int64
+}
+
+// New returns an Agent. The config is checked here.
+func New(cfg Config) (*Agent, error) {
+	cfg.defaults()
+	switch {
+	case proto.CheckServerURL(cfg.URL) != nil:
+		return nil, errors.New("agent: bad server url")
+	case len(cfg.Identity) != ed25519.PublicKeySize:
+		return nil, errors.New("agent: bad identity key")
+	case len(cfg.Key) != ed25519.PrivateKeySize:
+		return nil, errors.New("agent: bad machine key")
+	case !proto.ValidID(cfg.Machine):
+		return nil, errors.New("agent: bad machine id")
+	case !proto.ValidVersion(cfg.Version):
+		return nil, errors.New("agent: bad version")
+	}
+	return &Agent{cfg: cfg, started: cfg.Now()}, nil
+}
+
+// Sessions returns how many sessions have been established.
+func (a *Agent) Sessions() int64 { return a.sessions.Load() }
+
+// Run connects and stays connected until ctx is done or the server removes the machine. It returns
+// ctx.Err() or ErrRemoved.
+func (a *Agent) Run(ctx context.Context) error {
+	log := a.cfg.Logger
+	attempt := 0
+	for {
+		start := a.cfg.Now()
+		err := a.session(ctx)
+		if errors.Is(err, ErrRemoved) {
+			log.Warn("server removed this machine; stopping")
+			return ErrRemoved
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if a.cfg.Now().Sub(start) >= a.cfg.StableAfter {
+			attempt = 0
+		}
+		wait := backoff(a.cfg.MinBackoff, a.cfg.MaxBackoff, attempt)
+		attempt++
+		log.Info("disconnected", "err", err, "retry_in", wait.Round(time.Millisecond))
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// backoff returns a delay in [min, min*2^attempt] capped at max, chosen uniformly (full jitter).
+func backoff(min, max time.Duration, attempt int) time.Duration {
+	ceil := min
+	for i := 0; i < attempt && ceil < max; i++ {
+		ceil *= 2
+	}
+	if ceil > max {
+		ceil = max
+	}
+	if ceil <= min {
+		return min
+	}
+	return min + rand.N(ceil-min+1)
+}
+
+var errHeartbeat = errors.New("no heartbeat ack from the server")
+
+type conn struct {
+	ws  *websocket.Conn
+	wmu sync.Mutex
+}
+
+func (c *conn) send(ctx context.Context, typ string, body any) error {
+	b, err := proto.Encode(typ, body)
+	if err != nil {
+		return err
+	}
+	if len(b) > proto.MaxMessageBytes {
+		return fmt.Errorf("%s message too large", typ)
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return c.ws.Write(wctx, websocket.MessageText, b)
+}
+
+func (c *conn) read(ctx context.Context, max int) (proto.Message, error) {
+	typ, data, err := c.ws.Read(ctx)
+	if err != nil {
+		return proto.Message{}, err
+	}
+	if typ != websocket.MessageText {
+		return proto.Message{}, errors.New("binary message")
+	}
+	return proto.Decode(data, max)
+}
+
+func dial(ctx context.Context, client *http.Client, base, path string) (*conn, error) {
+	u, err := proto.WebsocketURL(base, path)
+	if err != nil {
+		return nil, err
+	}
+	// Whatever client the caller gave, redirects are refused.
+	nc := *client
+	nc.CheckRedirect = refuseRedirect
+	ws, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{
+		HTTPClient:      &nc,
+		Subprotocols:    []string{proto.Subprotocol},
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if ws.Subprotocol() != proto.Subprotocol {
+		ws.Close(websocket.StatusProtocolError, "subprotocol")
+		return nil, errors.New("server did not accept the fleetd subprotocol")
+	}
+	ws.SetReadLimit(proto.MaxHandshakeBytes)
+	return &conn{ws: ws}, nil
+}
+
+// handshake runs hello, challenge, proof, welcome. It returns the Welcome.
+func (a *Agent) handshake(ctx context.Context, c *conn) (proto.Welcome, error) {
+	var w proto.Welcome
+	n, err := proto.NewNonce()
+	if err != nil {
+		return w, err
+	}
+	h := proto.Hello{Protocol: proto.Version, Machine: a.cfg.Machine, Nonce: n, Platform: a.cfg.platform(), Actions: Actions}
+	if err := c.send(ctx, proto.TypeHello, h); err != nil {
+		return w, err
+	}
+	m, err := c.read(ctx, proto.MaxHandshakeBytes)
+	if err != nil {
+		return w, err
+	}
+	if m.Type == proto.TypeRefused {
+		return w, a.refused(m, n)
+	}
+	var ch proto.Challenge
+	if err := proto.DecodeBody(m, proto.TypeChallenge, &ch); err != nil {
+		return w, err
+	}
+	if len(ch.Nonce) != proto.NonceSize {
+		return w, errors.New("challenge: bad nonce")
+	}
+	p, err := proto.SignClientProof(a.cfg.Key, h, ch)
+	if err != nil {
+		return w, err
+	}
+	if err := c.send(ctx, proto.TypeProof, p); err != nil {
+		return w, err
+	}
+	m, err = c.read(ctx, proto.MaxHandshakeBytes)
+	if err != nil {
+		return w, err
+	}
+	if m.Type == proto.TypeRefused {
+		return w, a.refused(m, n)
+	}
+	if err := proto.DecodeBody(m, proto.TypeWelcome, &w); err != nil {
+		return w, err
+	}
+	if err := proto.VerifyWelcome(a.cfg.Identity, h, ch, p, w); err != nil {
+		return w, fmt.Errorf("server failed to prove its identity: %w", err)
+	}
+	return w, nil
+}
+
+func (a *Agent) refused(m proto.Message, helloNonce []byte) error {
+	var r proto.Refused
+	if err := proto.DecodeBody(m, proto.TypeRefused, &r); err != nil {
+		return err
+	}
+	if r.Reason == proto.ReasonRemoved {
+		if err := proto.VerifyRefused(a.cfg.Identity, a.cfg.Machine, helloNonce, r); err != nil {
+			return errors.New("refused as removed, but the signature does not check; ignoring")
+		}
+		return ErrRemoved
+	}
+	if !proto.ValidWord(r.Reason) {
+		return errors.New("refused")
+	}
+	return fmt.Errorf("refused: %s", r.Reason)
+}
+
+// session runs one connection from dial to close.
+func (a *Agent) session(ctx context.Context) error {
+	hctx, cancel := context.WithTimeout(ctx, a.cfg.HandshakeTimeout)
+	c, err := dial(hctx, a.cfg.HTTPClient, a.cfg.URL, proto.PathConnect)
+	if err != nil {
+		cancel()
+		return err
+	}
+	defer c.ws.CloseNow()
+	w, err := a.handshake(hctx, c)
+	cancel()
+	if err != nil {
+		if errors.Is(err, ErrRemoved) {
+			c.ws.Close(websocket.StatusNormalClosure, "")
+		} else {
+			c.ws.Close(websocket.StatusPolicyViolation, "handshake")
+		}
+		return err
+	}
+	c.ws.SetReadLimit(proto.MaxMessageBytes)
+	a.sessions.Add(1)
+	hb := time.Duration(w.HeartbeatMS) * time.Millisecond
+	hb = min(max(hb, a.cfg.MinHeartbeat), a.cfg.MaxHeartbeat)
+	a.cfg.Logger.Info("connected", "session", w.Session, "heartbeat", hb)
+	if a.cfg.OnSession != nil {
+		a.cfg.OnSession(w.Session)
+	}
+	s := &session{a: a, c: c, id: w.Session, hb: hb}
+	return s.run(ctx)
+}
+
+type session struct {
+	a  *Agent
+	c  *conn
+	id string
+	hb time.Duration
+
+	mu      sync.Mutex
+	seen    map[string]*proto.SignedResult // nil value: still running
+	order   []string
+	lastAck int64
+}
+
+const maxSeen = 1024
+
+func (s *session) run(parent context.Context) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	s.seen = map[string]*proto.SignedResult{}
+
+	// Workers are not waited for when the session ends: an action that ignores its deadline must
+	// not hold up the reconnect. Its result is dropped (see runCommand).
+	jobs := make(chan proto.Command, s.a.cfg.Queue)
+	for range s.a.cfg.Workers {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case cmd := <-jobs:
+					s.runCommand(ctx, cmd)
+				}
+			}
+		}()
+	}
+
+	var sent atomic.Int64
+	go func() {
+		t := time.NewTicker(s.hb)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			s.mu.Lock()
+			behind := sent.Load() - s.lastAck
+			s.mu.Unlock()
+			if behind >= 3 {
+				cancel(errHeartbeat)
+				s.c.ws.CloseNow()
+				return
+			}
+			n := sent.Add(1)
+			if err := s.c.send(ctx, proto.TypeHeartbeat, proto.Heartbeat{N: n}); err != nil {
+				cancel(err)
+				return
+			}
+		}
+	}()
+
+	for {
+		m, err := s.c.read(ctx, proto.MaxMessageBytes)
+		if err != nil {
+			if c := context.Cause(ctx); c != nil && !errors.Is(c, context.Canceled) {
+				return c
+			}
+			return err
+		}
+		switch m.Type {
+		case proto.TypeHeartbeatAck:
+			var ack proto.HeartbeatAck
+			if err := proto.DecodeBody(m, m.Type, &ack); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			if ack.N > sent.Load() || ack.N < s.lastAck {
+				s.mu.Unlock()
+				return errors.New("heartbeat ack out of order")
+			}
+			s.lastAck = ack.N
+			s.mu.Unlock()
+		case proto.TypeCommand:
+			var sc proto.SignedCommand
+			if err := proto.DecodeBody(m, m.Type, &sc); err != nil {
+				return err
+			}
+			if err := s.accept(ctx, sc, jobs); err != nil {
+				return err
+			}
+		case proto.TypeGoodbye:
+			var g proto.Goodbye
+			if err := proto.DecodeBody(m, m.Type, &g); err != nil {
+				return err
+			}
+			if g.Reason == proto.ReasonRemoved {
+				if proto.VerifyGoodbye(s.a.cfg.Identity, s.a.cfg.Machine, s.id, g) == nil {
+					s.c.ws.Close(websocket.StatusNormalClosure, "")
+					return ErrRemoved
+				}
+				return errors.New("goodbye as removed, but the signature does not check; ignoring")
+			}
+			return fmt.Errorf("server said goodbye: %.32q", g.Reason)
+		default:
+			return fmt.Errorf("unexpected %.32q message", m.Type)
+		}
+	}
+}
+
+// accept checks a command and queues it. A command that fails its checks is answered with a
+// refusal when it can be, and never run. It returns an error only to end the session.
+func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<- proto.Command) error {
+	cmd := sc.Command
+	log := s.a.cfg.Logger
+	if err := proto.VerifyCommand(s.a.cfg.Identity, s.a.cfg.Machine, s.id, s.a.cfg.Now(), sc); err != nil {
+		log.Warn("command refused", "id", safeID(cmd.ID), "err", err)
+		if errors.Is(err, proto.ErrExpired) && proto.ValidID(cmd.ID) {
+			return s.reply(ctx, cmd.ID, nil, &proto.ResultError{Code: proto.ErrCodeRefused, Message: "expired"})
+		}
+		// A bad signature or a command for another machine or session: the server is not the
+		// one we checked, or it is confused. Do not answer; end the session.
+		return fmt.Errorf("command failed its checks: %w", err)
+	}
+	s.mu.Lock()
+	if r, ok := s.seen[cmd.ID]; ok {
+		s.mu.Unlock()
+		if r != nil {
+			return s.c.send(ctx, proto.TypeResult, *r)
+		}
+		return nil // still running; the result will be sent once
+	}
+	s.mu.Unlock()
+	if cmd.Seq != 0 {
+		return s.reply(ctx, cmd.ID, nil, &proto.ResultError{Code: proto.ErrCodeRefused, Message: "commands that change the machine are not supported"})
+	}
+	s.mu.Lock()
+	s.remember(cmd.ID, nil)
+	s.mu.Unlock()
+	select {
+	case jobs <- cmd:
+		return nil
+	default:
+		s.mu.Lock()
+		s.forget(cmd.ID)
+		s.mu.Unlock()
+		return s.reply(ctx, cmd.ID, nil, &proto.ResultError{Code: proto.ErrCodeBusy})
+	}
+}
+
+func (s *session) remember(id string, r *proto.SignedResult) {
+	if _, ok := s.seen[id]; !ok {
+		s.order = append(s.order, id)
+		if len(s.order) > maxSeen {
+			old := s.order[0]
+			s.order = s.order[1:]
+			delete(s.seen, old)
+		}
+	}
+	s.seen[id] = r
+}
+
+func (s *session) forget(id string) {
+	delete(s.seen, id)
+	for i, v := range s.order {
+		if v == id {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+}
+
+func safeID(id string) string {
+	if proto.ValidID(id) {
+		return id
+	}
+	return "(bad id)"
+}
+
+func (s *session) runCommand(ctx context.Context, cmd proto.Command) {
+	actx, cancel := context.WithTimeout(ctx, s.a.cfg.ActionTimeout)
+	defer cancel()
+	data, rerr := s.a.do(actx, cmd)
+	if ctx.Err() != nil {
+		return // the session is gone; this result belongs to it and is dropped
+	}
+	if err := s.reply(ctx, cmd.ID, data, rerr); err != nil {
+		s.a.cfg.Logger.Warn("sending result", "id", cmd.ID, "err", err)
+	}
+}
+
+// resultRoom leaves space in a message for the envelope and signature around the data.
+const resultRoom = proto.MaxMessageBytes - 1024
+
+func (s *session) reply(ctx context.Context, id string, data json.RawMessage, rerr *proto.ResultError) error {
+	if rerr == nil && len(data) > resultRoom {
+		data, rerr = nil, &proto.ResultError{Code: proto.ErrCodeTooLarge}
+	}
+	r := proto.Result{Machine: s.a.cfg.Machine, Session: s.id, ID: id, OK: rerr == nil, Error: rerr, Data: data}
+	sr, err := proto.SignResult(s.a.cfg.Key, r)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if _, ok := s.seen[id]; ok {
+		s.seen[id] = &sr
+	}
+	s.mu.Unlock()
+	return s.c.send(ctx, proto.TypeResult, sr)
+}
+
+// do runs one action. Both actions in protocol 1 take no arguments.
+func (a *Agent) do(ctx context.Context, cmd proto.Command) (json.RawMessage, *proto.ResultError) {
+	if !noArgs(cmd.Args) {
+		return nil, &proto.ResultError{Code: proto.ErrCodeBadArgs, Message: "takes no arguments"}
+	}
+	var v any
+	switch proto.ActionRef(cmd.Action, cmd.Version) {
+	case proto.ActionRef(proto.ActionPing, 1):
+		now := a.cfg.Now()
+		v = proto.PingResult{
+			Daemon:   a.cfg.Version,
+			Time:     now.Unix(),
+			UptimeS:  int64(now.Sub(a.started) / time.Second),
+			Platform: runtime.GOOS + "/" + runtime.GOARCH,
+			Started:  a.started.Unix(),
+			Sessions: a.sessions.Load(),
+		}
+	case proto.ActionRef(proto.ActionFacts, 1):
+		v = a.cfg.Facts(ctx)
+	default:
+		return nil, &proto.ResultError{Code: proto.ErrCodeUnknownAction}
+	}
+	if ctx.Err() != nil {
+		return nil, &proto.ResultError{Code: proto.ErrCodeFailed, Message: "timed out"}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, &proto.ResultError{Code: proto.ErrCodeFailed}
+	}
+	return b, nil
+}
+
+func noArgs(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	c, err := proto.CanonicalizeJSON(raw)
+	return err == nil && (string(c) == "null" || string(c) == "{}")
+}
