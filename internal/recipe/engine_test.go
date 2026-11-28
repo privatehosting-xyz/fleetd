@@ -50,15 +50,22 @@ type fakeSystem struct {
 	// hang makes CreateAccount wait for its context to end and then fail with an error of its
 	// own, as systemd-run killed at the deadline does.
 	hang bool
+	// stopIgnored and disableKeepsLink make StopUnit and DisableUnit report success without doing
+	// it, as a unit that will not stop or a link systemd left would.
+	stopIgnored, disableKeepsLink bool
+	// restarting holds the units waiting to be restarted after a crash, as Restart= does: not
+	// active, not stopped either. StopUnit ends the wait.
+	restarting map[string]bool
 }
 
 func newFakeSystem(events *[]string) *fakeSystem {
 	return &fakeSystem{
-		accounts: map[string]Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid(), Home: "/root", Shell: "/bin/sh"}},
-		enabled:  map[string]bool{},
-		active:   map[string]bool{},
-		links:    map[string]string{},
-		events:   events,
+		accounts:   map[string]Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid(), Home: "/root", Shell: "/bin/sh"}},
+		enabled:    map[string]bool{},
+		active:     map[string]bool{},
+		restarting: map[string]bool{},
+		links:      map[string]string{},
+		events:     events,
 	}
 }
 
@@ -181,6 +188,43 @@ func (f *fakeSystem) RestartUnit(_ context.Context, u string) error {
 	f.restarts++
 	f.mu.Unlock()
 	f.event("restart " + u)
+	return nil
+}
+
+func (f *fakeSystem) StopUnit(_ context.Context, u string) error {
+	if err := f.fail("StopUnit"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	if !f.stopIgnored {
+		f.active[u] = false
+		delete(f.restarting, u)
+	}
+	f.mu.Unlock()
+	f.event("stop " + u)
+	return nil
+}
+
+func (f *fakeSystem) UnitStopped(_ context.Context, u string) (bool, error) {
+	if err := f.fail("UnitStopped"); err != nil {
+		return false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.active[u] && !f.restarting[u], nil
+}
+
+func (f *fakeSystem) DisableUnit(_ context.Context, u string) error {
+	if err := f.fail("DisableUnit"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	delete(f.enabled, u)
+	if !f.disableKeepsLink {
+		delete(f.links, u)
+	}
+	f.mu.Unlock()
+	f.event("disable " + u)
 	return nil
 }
 
@@ -1667,6 +1711,7 @@ func TestHostSystem(t *testing.T) {
 	// The helper is played by the runner: on its command line it takes the snapshot of root.
 	var calls []string
 	helperFails, useraddFails := false, false
+	stopExit, isActive, isActiveExit := 0, "", 3
 	const binary = "/usr/lib/fleetd/fleetd"
 	snapArgv := strings.Join(snapshot.Argv("/usr/bin/systemd-run", binary), " ")
 	s, err := newHostSystem(root, binary, func(_ context.Context, argv []string) ([]byte, int, error) {
@@ -1686,6 +1731,10 @@ func TestHostSystem(t *testing.T) {
 			return nil, 1, nil
 		case argv[1] == "is-enabled":
 			return []byte("disabled\n"), 1, nil
+		case argv[1] == "stop" && strings.HasPrefix(argv[len(argv)-1], "fleet-"):
+			return nil, stopExit, nil
+		case argv[1] == "is-active" && argv[2] == "--":
+			return []byte(isActive + "\n"), isActiveExit, nil
 		}
 		return nil, 0, nil
 	})
@@ -1752,6 +1801,49 @@ func TestHostSystem(t *testing.T) {
 	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("calls:\n%s", strings.Join(calls, "\n"))
 	}
+
+	// stop and disable take the unit after "--"; stop of a unit systemd has not loaded (exit 5)
+	// is no error, any other failure is.
+	calls = nil
+	if err := s.StopUnit(ctx, "fleet-db.service"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableUnit(ctx, "fleet-db.service"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, "\n"); got != "/usr/bin/systemctl stop -- fleet-db.service\n/usr/bin/systemctl disable -- fleet-db.service" {
+		t.Fatalf("calls:\n%s", got)
+	}
+	stopExit = systemctlNotLoaded
+	if err := s.StopUnit(ctx, "fleet-db.service"); err != nil {
+		t.Fatalf("stop of an unloaded unit: %v", err)
+	}
+	stopExit = 1
+	if err := s.StopUnit(ctx, "fleet-db.service"); err == nil {
+		t.Fatal("failed stop: no error")
+	}
+	stopExit = 0
+
+	// A unit is stopped when is-active prints inactive or failed (unknown on older systemd),
+	// whatever the exit status; a unit waiting to restart prints activating and is not.
+	for state, want := range map[string]bool{"inactive": true, "failed": true, "unknown": true,
+		"active": false, "activating": false, "deactivating": false, "reloading": false, "": false} {
+		isActive, calls = state, nil
+		if got, err := s.UnitStopped(ctx, "fleet-db.service"); err != nil || got != want {
+			t.Errorf("is-active %q: stopped %v %v", state, got, err)
+		}
+		if got := strings.Join(calls, " "); got != "/usr/bin/systemctl is-active -- fleet-db.service" {
+			t.Fatalf("calls: %s", got)
+		}
+	}
+	// "unknown" with any other status is not is-active's answer for an unknown unit.
+	for code, want := range map[int]bool{3: true, 4: true, 0: false, 1: false} {
+		isActive, isActiveExit = "unknown", code
+		if got, _ := s.UnitStopped(ctx, "fleet-db.service"); got != want {
+			t.Errorf("unknown, exit %d: stopped %v", code, got)
+		}
+	}
+	isActiveExit = 3
 
 	// A unit is linked only as systemd links it: a symbolic link to the recipe's file. The links
 	// are seen as of the last snapshot.

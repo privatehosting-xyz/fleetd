@@ -43,6 +43,7 @@ const (
 	ActUnitPut       = "unit.put"
 	ActUnitEnable    = "unit.enable"
 	ActUnitRestart   = "unit.restart"
+	ActUnitRemove    = "unit.remove"
 )
 
 // Value types.
@@ -92,7 +93,7 @@ type Step struct {
 	Fetch   *FetchSpec   `json:"fetch,omitempty"`
 	Account *AccountSpec `json:"account,omitempty"`
 	Unit    *UnitSpec    `json:"unit,omitempty"`
-	Name    string       `json:"name,omitempty"` // unit.enable and unit.restart: the unit
+	Name    string       `json:"name,omitempty"` // unit.enable, unit.restart and unit.remove: the unit
 }
 
 // FileSpec is the argument of file.put.
@@ -157,7 +158,18 @@ type UnitSpec struct {
 	Restart     string   `json:"restart"`
 	// Credentials is reserved for a later release and must be empty.
 	Credentials []string `json:"credentials"`
+	// DataDir gives the unit one writable directory, /opt/fleet/<recipe>/data, owned by User and
+	// its group, mode 0700. Nothing else is writable by it.
+	DataDir bool `json:"data_dir,omitempty"`
+	// Network limits what the unit may reach: "" leaves it as it is, NetworkLoopback lets it reach
+	// the machine itself only.
+	Network string `json:"network,omitempty"`
 }
+
+// Network values of unit.put.
+const (
+	NetworkLoopback = "loopback"
+)
 
 // EnvVar is one Environment= entry of a unit.
 type EnvVar struct {
@@ -220,7 +232,14 @@ const (
 	// unitsDir is the directory below /etc/fleet/<recipe>/ that holds the recipe's unit files.
 	// file.put may not write there, so a unit always carries the hardening unit.put adds.
 	unitsDir = "units"
+	// dataName is the directory below /opt/fleet/<recipe>/ that a unit.put with data_dir may
+	// write. It is reserved whether or not a unit uses it: no step of any recipe writes at or
+	// below it, so root never writes through a directory a service controls.
+	dataName = "data"
 )
+
+// dataDir returns the one directory a recipe's units may be given to write.
+func dataDir(recipe string) string { return rootOpt + "/" + recipe + "/" + dataName }
 
 // Parse checks recipe bytes. It reads strict JSON: unknown, duplicate or wrong-case keys, invalid
 // UTF-8 and trailing data are refused.
@@ -275,19 +294,62 @@ func (r *Recipe) check() error {
 		decl[v.Name] = v
 	}
 	ids := map[string]bool{}
-	accounts := map[string]bool{}
-	units := map[string]bool{}
-	paths := map[string]bool{}
+	c := &stepChecker{
+		recipe:   r.Name,
+		decl:     decl,
+		accounts: map[string]bool{},
+		units:    map[string]bool{},
+		removed:  map[string]bool{},
+		paths:    map[string]bool{},
+	}
 	for i, s := range r.Steps {
 		if !proto.ValidStepID(s.ID) || ids[s.ID] {
 			return fmt.Errorf("recipe: step %d: bad or repeated id", i)
 		}
 		ids[s.ID] = true
-		if err := s.check(r.Name, decl, accounts, units, paths); err != nil {
+		if err := s.check(c); err != nil {
 			return fmt.Errorf("recipe: step %s: %w", s.ID, err)
 		}
 	}
+	if err := r.checkUnits(); err != nil {
+		return err
+	}
 	return r.checkTargets()
+}
+
+// stepChecker is what the steps checked so far have declared.
+type stepChecker struct {
+	recipe   string
+	decl     map[string]ValueDecl
+	accounts map[string]bool // made by an account.ensure step
+	units    map[string]bool // written by a unit.put step
+	removed  map[string]bool // removed by a unit.remove step
+	paths    map[string]bool // written by a file.put or file.fetch step
+}
+
+// checkUnits refuses a recipe that both writes and removes one unit, in either order, and one
+// whose units with data_dir run as different accounts: the data directory has one owner.
+func (r *Recipe) checkUnits() error {
+	put := map[string]bool{}
+	dataUser := ""
+	for _, s := range r.Steps {
+		if s.Action != ActUnitPut {
+			continue
+		}
+		put[s.Unit.Name] = true
+		if s.Unit.DataDir {
+			if dataUser != "" && dataUser != s.Unit.User {
+				return errors.New("recipe: units with data_dir run as different accounts")
+			}
+			dataUser = s.Unit.User
+		}
+	}
+	for _, s := range r.Steps {
+		if s.Action == ActUnitRemove && put[s.Name] {
+			return fmt.Errorf("recipe: unit %s is both written and removed", s.Name)
+		}
+	}
+	return nil
 }
 
 // checkTargets refuses a recipe whose unpacked trees overlap each other or a file another step
@@ -347,7 +409,8 @@ func (v ValueDecl) check() error {
 	return nil
 }
 
-func (s Step) check(recipe string, decl map[string]ValueDecl, accounts, units, paths map[string]bool) error {
+func (s Step) check(c *stepChecker) error {
+	recipe, decl, accounts, units, paths := c.recipe, c.decl, c.accounts, c.units, c.paths
 	set := 0
 	if s.File != nil {
 		set++
@@ -407,9 +470,20 @@ func (s Step) check(recipe string, decl map[string]ValueDecl, accounts, units, p
 		}
 		units[s.Unit.Name] = true
 	case ActUnitEnable, ActUnitRestart:
+		if c.removed[s.Name] {
+			return errors.New("names a unit an earlier unit.remove step removes")
+		}
 		if !units[s.Name] {
 			return errors.New("names a unit no earlier unit.put step writes")
 		}
+	case ActUnitRemove:
+		if !ownUnit(recipe, s.Name) {
+			return errors.New("unit name must be fleet-<recipe>.service or fleet-<recipe>-<suffix>.service")
+		}
+		if c.removed[s.Name] {
+			return errors.New("unit removed twice")
+		}
+		c.removed[s.Name] = true
 	default:
 		return errors.New("unknown action")
 	}
@@ -476,6 +550,8 @@ func (f *FetchSpec) check(recipe string, accounts map[string]bool) error {
 		return errors.New("unpack max_bytes must be from 1 byte to 1 TiB")
 	case checkPathSyntax(u.Dir) != nil || !under(u.Dir, rootOpt+"/"+recipe):
 		return errors.New("unpack dir must be under /opt/fleet/<recipe>/")
+	case atOrUnder(u.Dir, dataDir(recipe)):
+		return errors.New("unpack dir is in /opt/fleet/<recipe>/data, which only the recipe's service writes")
 	}
 	return nil
 }
@@ -565,8 +641,17 @@ func (u *UnitSpec) check(recipe string, accounts map[string]bool) error {
 	default:
 		return errors.New("restart must be no, on-failure or always")
 	}
+	switch u.Network {
+	case "", NetworkLoopback:
+	default:
+		return errors.New("network must be omitted, empty or loopback")
+	}
 	if err := checkPathSyntax(u.Exec[0]); err != nil || !under(u.Exec[0], rootOpt+"/"+recipe) {
 		return errors.New("exec path must be under /opt/fleet/<recipe>/")
+	}
+	// A program in the data directory would be one the service wrote, not one the owner signed.
+	if atOrUnder(u.Exec[0], dataDir(recipe)) {
+		return errors.New("exec path is in /opt/fleet/<recipe>/data, which the recipe's service writes")
 	}
 	for _, a := range u.Exec[1:] {
 		if !unitText(a, maxLiteralLen) {
@@ -634,10 +719,12 @@ func under(p, dir string) bool { return strings.HasPrefix(p, dir+"/") && len(p) 
 // atOrUnder reports whether p is dir or lies below it.
 func atOrUnder(p, dir string) bool { return p == dir || under(p, dir) }
 
-// filePathRoot checks a file.put path and returns how many of its leading components must
-// already exist. file.put may write under /etc/fleet/<recipe>/ and /opt/fleet/<recipe>/, but not at
-// or below /etc/fleet/<recipe>/units, which holds the recipe's unit files: those are written by
-// unit.put only, so the hardening it adds cannot be bypassed.
+// filePathRoot checks a file.put or file.fetch path and returns how many of its leading
+// components must already exist. file.put may write under /etc/fleet/<recipe>/ and
+// /opt/fleet/<recipe>/, but not at or below /etc/fleet/<recipe>/units, which holds the recipe's unit
+// files: those are written by unit.put only, so the hardening it adds cannot be bypassed. Nor at or
+// below /opt/fleet/<recipe>/data, which a unit with data_dir may write: root never writes through a
+// directory a service controls.
 func filePathRoot(recipe, p string) (int, error) {
 	if err := checkPathSyntax(p); err != nil {
 		return 0, err
@@ -645,6 +732,8 @@ func filePathRoot(recipe, p string) (int, error) {
 	switch {
 	case atOrUnder(p, rootEtcFleet+"/"+recipe+"/"+unitsDir):
 		return 0, errors.New("path is in /etc/fleet/<recipe>/units/, which only unit.put writes")
+	case atOrUnder(p, dataDir(recipe)):
+		return 0, errors.New("path is in /opt/fleet/<recipe>/data, which only the recipe's service writes")
 	case under(p, rootEtcFleet+"/"+recipe):
 		return 1, nil // /etc must exist
 	case under(p, rootOpt+"/"+recipe):

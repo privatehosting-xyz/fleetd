@@ -24,6 +24,10 @@ var (
 	errUnsafeDir     = errors.New("unsafe_directory")
 	errMissingParent = errors.New("missing_parent")
 	errIO            = errors.New("io")
+	// errDataInUse: the data directory is there already, holds something and is not the
+	// account's, as one an older daemon or another recipe step filled may be. It is not given to
+	// the account, which would hand it files it never had.
+	errDataInUse = errors.New("data_in_use")
 )
 
 // fileTree writes files under Root (the real "/" in the daemon, a temporary directory in tests),
@@ -184,6 +188,11 @@ func (t *fileTree) openDir(dir int, c string, create bool) (int, bool, error) {
 // and set up under a temporary name, then renamed into place, so c never exists half set up. A
 // temporary directory left by a crash is removed first.
 func (t *fileTree) mkdir(dir int, c string) error {
+	return t.mkdirAs(dir, c, 0o755, t.DirUID, t.DirGID)
+}
+
+// mkdirAs is mkdir with the mode and owner given.
+func (t *fileTree) mkdirAs(dir int, c string, mode uint32, uid, gid int) error {
 	tmp := "." + c + ".fleet-dir"
 	if err := unix.Unlinkat(dir, tmp, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
 		return errIO
@@ -200,11 +209,11 @@ func (t *fileTree) mkdir(dir int, c string) error {
 	if err != nil {
 		return fail()
 	}
-	// Mode first, then owner, as in replace. The owner is root in the daemon, which needs no
-	// CAP_FOWNER either way.
-	err = unix.Fchmod(fd, 0o755)
+	// Mode first, while the directory is still the daemon's own, then owner, as in replace: the
+	// daemon has no CAP_FOWNER.
+	err = unix.Fchmod(fd, mode)
 	if err == nil {
-		err = unix.Fchown(fd, t.DirUID, t.DirGID)
+		err = unix.Fchown(fd, uid, gid)
 	}
 	if err == nil {
 		err = unix.Fsync(fd)
@@ -370,4 +379,201 @@ func (t *fileTree) replace(dir int, name string, want fileState, sum [32]byte) (
 		return "", errIO
 	}
 	return fingerprint(&st, sum), nil
+}
+
+// dataMode is the mode of a recipe's data directory.
+const dataMode = 0o700
+
+// ensureDataDir makes p a directory owned by uid:gid with mode 0700, and reports whether it
+// changed anything. The first fixed components of p must exist; missing directories above it are
+// made as put makes them. A missing p is made as mkdir makes a directory, under a temporary name
+// and renamed into place. Anything at p that is not a directory (a symbolic link among them) is
+// refused and left alone. An existing directory gets its owner and mode back if they differ; what
+// it holds is never looked at, as it belongs to the service.
+//
+// The daemon cannot open a directory of another owner with mode 0700 (it has no
+// CAP_DAC_READ_SEARCH), so p is changed by name in its parent. The parent was opened without
+// following a link and checked to be root's and not writable by group or others, so only root can
+// put something else at that name between the check and the change.
+func (t *fileTree) ensureDataDir(p string, fixed, uid, gid int) (bool, error) {
+	dir, name, changed, err := t.walkParent(p, fixed, true)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(dir)
+	var st unix.Stat_t
+	err = unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		if err := t.mkdirAs(dir, name, dataMode, uid, gid); err != nil {
+			return false, err
+		}
+		changed = true
+		err = unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	if err != nil {
+		return false, errIO
+	}
+	if err := dataDirKind(&st); err != nil {
+		return false, err
+	}
+	if int(st.Uid) == uid && int(st.Gid) == gid && st.Mode&0o7777 == dataMode {
+		return changed, nil
+	}
+	// A directory that is not the account's is given to it only when it is empty. One that is
+	// root's with the account's group is the account's on the way (see below), not one to refuse.
+	if int(st.Uid) != uid && (int(st.Uid) != t.DirUID || int(st.Gid) != gid || gid == t.DirGID) {
+		if err := t.emptyDir(dir, name); err != nil {
+			return false, err
+		}
+	}
+	// Without CAP_FOWNER the daemon may chmod only its own directory: it takes the directory
+	// back (root's, with the account's group), sets the mode and then gives it to the account. A
+	// crash on the way leaves it root's with the account's group, with its old mode or 0700; the
+	// next apply sees that and finishes the job.
+	t.at("datadir")
+	if unix.Fchownat(dir, name, t.DirUID, gid, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return false, errIO
+	}
+	t.at("datadir-mode")
+	// fchmodat follows a link (Linux takes no AT_SYMLINK_NOFOLLOW there), so the name is checked
+	// to be a directory again first.
+	if unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return false, errIO
+	}
+	if err := dataDirKind(&st); err != nil {
+		return false, err
+	}
+	if unix.Fchmodat(dir, name, dataMode, 0) != nil ||
+		unix.Fchownat(dir, name, uid, gid, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return false, errIO
+	}
+	if unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return false, errIO
+	}
+	if err := dataDirKind(&st); err != nil {
+		return false, err
+	}
+	if int(st.Uid) != uid || int(st.Gid) != gid || st.Mode&0o7777 != dataMode {
+		return false, errIO
+	}
+	return true, nil
+}
+
+// emptyDir checks that the directory name in dir holds nothing, and is errDataInUse when it
+// holds something or cannot be read (the daemon cannot list a directory of another owner's that
+// does not let others read it).
+func (t *fileTree) emptyDir(dir int, name string) error {
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.EACCES):
+		return errDataInUse
+	case errors.Is(err, unix.ELOOP):
+		return errSymlink
+	case errors.Is(err, unix.ENOTDIR):
+		return errNotDirectory
+	case err != nil:
+		return errIO
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	switch names, err := f.Readdirnames(1); {
+	case len(names) > 0:
+		return errDataInUse
+	case errors.Is(err, io.EOF):
+		return nil
+	case err != nil:
+		return errIO
+	}
+	return nil
+}
+
+// matches reports whether the file p is the one whose fingerprint is fp, and is errUnitChanged
+// when it is not, or when fp is "". A missing p matches: nothing is there to read.
+func (t *fileTree) matches(p, fp string) error {
+	dir, name, _, err := t.walkParent(p, 0, false)
+	if errors.Is(err, errMissingParent) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return nil
+	case errors.Is(err, unix.ELOOP):
+		return errSymlink
+	case err != nil:
+		return errIO
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return errIO
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errNotRegular
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, st.Size)); err != nil {
+		return errIO
+	}
+	sum := [32]byte(h.Sum(nil))
+	// Stat again after the read: a write while it read would have set a new change time.
+	var after unix.Stat_t
+	if err := unix.Fstat(fd, &after); err != nil {
+		return errIO
+	}
+	if fp == "" || fingerprint(&st, sum) != fp || fingerprint(&after, sum) != fp {
+		return errUnitChanged
+	}
+	return nil
+}
+
+// dataDirKind refuses anything but a directory.
+func dataDirKind(st *unix.Stat_t) error {
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		return nil
+	case unix.S_IFLNK:
+		return errSymlink
+	}
+	return errNotDirectory
+}
+
+// remove deletes the file p, and the temporary file a crash in put may have left beside it, and
+// reports whether p was there. A missing p, or a missing directory on the way, is no error: the
+// file is gone already. Every directory on the way is checked as put checks it. A directory at p
+// is refused; a link is removed itself, never followed.
+func (t *fileTree) remove(p string) (bool, error) {
+	dir, name, _, err := t.walkParent(p, 0, false)
+	if errors.Is(err, errMissingParent) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(dir)
+	if err := unix.Unlinkat(dir, "."+name+".fleet-tmp", 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return false, errIO
+	}
+	var st unix.Stat_t
+	switch err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case errors.Is(err, unix.ENOENT):
+		return false, nil
+	case err != nil:
+		return false, errIO
+	case st.Mode&unix.S_IFMT == unix.S_IFDIR:
+		return false, errNotRegular
+	}
+	t.at("unlink")
+	if err := unix.Unlinkat(dir, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return false, errIO
+	}
+	if unix.Fsync(dir) != nil {
+		return false, errIO
+	}
+	return true, nil
 }

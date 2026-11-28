@@ -56,6 +56,16 @@ type System interface {
 	EnableUnit(ctx context.Context, unit string) error
 	UnitActive(ctx context.Context, unit string) (bool, error)
 	RestartUnit(ctx context.Context, unit string) error
+	// StopUnit stops the unit, and with it a restart systemd has queued. A unit systemd has not
+	// loaded is already stopped: that is no error.
+	StopUnit(ctx context.Context, unit string) error
+	// UnitStopped reports whether the unit is inactive or failed: not running, not starting (a
+	// unit waiting to be restarted is starting) and not stopping. UnitActive is true for a
+	// running unit only.
+	UnitStopped(ctx context.Context, unit string) (bool, error)
+	// DisableUnit removes every link to the unit's file from /etc/systemd/system: the ones
+	// enabling it and the one LinkUnit asked for. systemctl has no separate unlink; disable is it.
+	DisableUnit(ctx context.Context, unit string) error
 }
 
 // runner runs one command with a fixed argument list and returns its standard output and exit
@@ -319,4 +329,40 @@ func (s *hostSystem) UnitActive(ctx context.Context, unit string) (bool, error) 
 
 func (s *hostSystem) RestartUnit(ctx context.Context, unit string) error {
 	return s.mustRun(ctx, s.systemd, "restart", "--", unit)
+}
+
+// systemctlNotLoaded is the exit status of systemctl stop for a unit systemd has not loaded.
+const systemctlNotLoaded = 5
+
+func (s *hostSystem) StopUnit(ctx context.Context, unit string) error {
+	_, code, err := s.exec(ctx, s.systemd, "stop", "--", unit)
+	if err != nil {
+		return err
+	}
+	if code != 0 && code != systemctlNotLoaded {
+		return errors.New("recipe: systemctl exited " + strconv.Itoa(code))
+	}
+	return nil
+}
+
+// UnitStopped reads the unit's state from systemctl is-active, which prints it whatever its exit
+// status. A unit systemd has not loaded is "inactive" ("unknown" on older systemd).
+func (s *hostSystem) UnitStopped(ctx context.Context, unit string) (bool, error) {
+	out, code, err := s.exec(ctx, s.systemd, "is-active", "--", unit)
+	if err != nil {
+		return false, err
+	}
+	switch string(bytes.TrimSpace(out)) {
+	case "inactive", "failed":
+		return true, nil
+	case "unknown":
+		// Only as is-active's own answer for a unit it does not know: not running (3) or no such
+		// unit (4).
+		return code == 3 || code == 4, nil
+	}
+	return false, nil
+}
+
+func (s *hostSystem) DisableUnit(ctx context.Context, unit string) error {
+	return s.mustRun(ctx, s.systemd, "disable", "--", unit)
 }

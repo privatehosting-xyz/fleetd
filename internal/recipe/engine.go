@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -335,9 +336,22 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	if had && prev.Hash == hash {
 		done = prev.Step
 	}
-	files := map[string]string{}
-	for p, fp := range prev.Files {
-		files[p] = fp
+	run := &runState{e: e, recipe: r, done: done}
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
+	err = run.begin(bctx)
+	cancel()
+	if err != nil {
+		log.Warn("recipe start", "err", err)
+		return nil, refuse(proto.RecipeStateError)
+	}
+	// The run starts from the fingerprints of the paths this version writes, and of the unit files
+	// an earlier version wrote that are still linked: unit.remove needs those. Every save below
+	// holds a subset of them, so it is refused here, before anything changes, if they would be more
+	// than load accepts: a save past that would damage the state of every recipe.
+	run.files = startFiles(r, prev.Files, e.cfg.System)
+	if len(run.files)+len(newTargets(r, run.files)) > MaxSteps {
+		log.Warn("recipe refused: too many fingerprints", "recipe", r.Name)
+		return nil, refuse(proto.RecipeTooManyFiles)
 	}
 	st.Recipes[r.Name] = recipeState{Version: r.Version, Hash: hash, Step: done, Files: prev.Files}
 	if err := e.save(st); err != nil {
@@ -349,14 +363,6 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	data := func() json.RawMessage {
 		b, _ := json.Marshal(res)
 		return b
-	}
-	run := &runState{e: e, recipe: r, done: done, files: files}
-	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
-	err = run.begin(bctx)
-	cancel()
-	if err != nil {
-		log.Warn("recipe start", "err", err)
-		return nil, refuse(proto.RecipeStateError)
 	}
 	// Downloads and unpacked trees a crash or a failed run left beside this recipe's files go
 	// first. Each file.fetch step also removes its own before it starts.
@@ -398,8 +404,17 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		}
 		e.at("saved")
 	}
-	// Fingerprints of paths this recipe no longer writes are dropped.
+	// Fingerprints of paths this recipe no longer writes are dropped, but for unit files that were
+	// linked when the run started: a unit a later version leaves out stays linked, and only its
+	// fingerprint lets unit.remove check its file before systemctl disable reads it. unit.remove
+	// drops it.
 	kept := map[string]string{}
+	units, _ := unitPath(r.Name, "")
+	for p, fp := range run.files {
+		if strings.HasPrefix(p, units) {
+			kept[p] = fp
+		}
+	}
 	for _, s := range r.Steps {
 		var p string
 		switch s.Action {
@@ -432,6 +447,62 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	}
 	res.Done = true
 	return data(), nil
+}
+
+// targets lists every path a step of r may hold a fingerprint for.
+func targets(r *Recipe) map[string]bool {
+	t := map[string]bool{}
+	for _, s := range r.Steps {
+		switch s.Action {
+		case ActFilePut:
+			t[s.File.Path] = true
+		case ActUnitPut:
+			p, _ := unitPath(r.Name, s.Unit.Name)
+			t[p] = true
+		case ActUnitRemove:
+			p, _ := unitPath(r.Name, s.Name)
+			t[p] = true
+		case ActFileFetch:
+			t[s.Fetch.Path] = true
+			if u := s.Fetch.Unpack; u != nil {
+				t[u.Dir] = true
+			}
+		}
+	}
+	return t
+}
+
+// newTargets lists the paths of r that have no fingerprint in files.
+func newTargets(r *Recipe, files map[string]string) []string {
+	var n []string
+	for p := range targets(r) {
+		if _, ok := files[p]; !ok {
+			n = append(n, p)
+		}
+	}
+	return n
+}
+
+// startFiles keeps the fingerprints in prev of paths r writes, and of r's unit files that are
+// linked as of the last Refresh. A unit file no longer linked, or one whose link cannot be read,
+// loses its fingerprint: unit.remove then treats a file of that name as not this recipe's.
+func startFiles(r *Recipe, prev map[string]string, sys System) map[string]string {
+	t := targets(r)
+	units, _ := unitPath(r.Name, "")
+	files := map[string]string{}
+	for p, fp := range prev {
+		if !t[p] {
+			name, ok := strings.CutPrefix(p, units)
+			if !ok {
+				continue
+			}
+			if linked, err := sys.UnitLinked(name, p); err != nil || !linked {
+				continue
+			}
+		}
+		files[p] = fp
+	}
+	return files
 }
 
 // Cleanup removes the downloads and unpacked trees that a crash left beside the files of every

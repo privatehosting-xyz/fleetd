@@ -53,6 +53,9 @@ func (a *accounts) RestartUnit(context.Context, string) error         { return n
 func (a *accounts) UnitLinked(string, string) (bool, error)           { return true, nil }
 func (a *accounts) LinkUnit(context.Context, string) error            { return nil }
 func (a *accounts) Refresh(context.Context) error                     { return nil }
+func (a *accounts) StopUnit(context.Context, string) error            { return nil }
+func (a *accounts) DisableUnit(context.Context, string) error         { return nil }
+func (a *accounts) UnitStopped(context.Context, string) (bool, error) { return true, nil }
 
 type recipeRig struct {
 	*rig

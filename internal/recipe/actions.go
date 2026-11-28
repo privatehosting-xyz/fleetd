@@ -95,7 +95,7 @@ func (r *runState) step(ctx context.Context, i int, s Step, content []byte) prot
 func word(err error) string {
 	for _, w := range []error{errSymlink, errNotDirectory, errNotRegular, errUnsafeDir, errMissingParent, errIO,
 		errNoAccount, errAccountMismatch, errTimeout, errUnitExists, errUnitChanged, errDownload, errSize, errHash,
-		errNoSpace, errArchive, errArchiveBig} {
+		errNoSpace, errArchive, errArchiveBig, errDataInUse} {
 		if errors.Is(err, w) {
 			return w.Error()
 		}
@@ -131,12 +131,22 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		if user.UID == 0 {
 			return false, "", errAccountMismatch
 		}
+		// The data directory comes first, so the unit file never names a directory that is not
+		// there: systemd refuses to start a unit whose ReadWritePaths= is missing.
+		dataChanged := false
+		if s.Unit.DataDir {
+			dataChanged, err = r.tree.ensureDataDir(dataDir(r.recipe.Name), 1, user.UID, user.GID)
+			if err != nil {
+				return false, "", err
+			}
+		}
 		p, fixed := unitPath(r.recipe.Name, s.Unit.Name)
 		want := fileState{data: content, mode: 0o644, uid: r.root.UID, gid: r.root.GID}
 		res, err := r.put(p, fixed, want)
 		if err != nil {
 			return false, "", err
 		}
+		res.changed = res.changed || dataChanged
 		if r.units == nil {
 			r.units = map[string]unitFile{}
 		}
@@ -193,8 +203,106 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 			return false, "", err
 		}
 		return true, "", sys.RestartUnit(ctx, s.Name)
+	case ActUnitRemove:
+		return r.removeUnit(ctx, s.Name)
 	}
 	return false, "", errSystem
+}
+
+// removeUnit stops, disables and unlinks the recipe's unit, deletes its file and has systemd
+// reload. Each part checks the machine first and does nothing when it is done already, so a run
+// after a crash at any point finishes the job. The data directory and the account stay.
+//
+// The unit is this recipe's when it is linked to the recipe's file, or when the state still has
+// that file's fingerprint: a crash after the link went may leave the unit running. A unit of that
+// name linked to anything else is someone else's, and the step fails before anything is touched.
+// The state entry goes last, once the unit is seen stopped after the reload, so until then every
+// apply stops it again.
+func (r *runState) removeUnit(ctx context.Context, name string) (bool, string, error) {
+	sys := r.e.cfg.System
+	p, _ := unitPath(r.recipe.Name, name)
+	linked, err := sys.UnitLinked(name, p)
+	if err != nil {
+		return false, "", err
+	}
+	fp, known := r.files[p]
+	ours := linked || known
+	changed := false
+	if ours {
+		// Stopped whatever is-active says: a unit waiting to restart after a crash is not active,
+		// and systemd would start it again. stop also drops that restart.
+		if changed, err = r.stopUnit(ctx, name); err != nil {
+			return false, "", err
+		}
+	}
+	if linked {
+		// disable reads the file's [Install] section, so the file must be the one this recipe
+		// wrote: its fingerprint is the one the state has.
+		r.e.at("pin")
+		if err := r.tree.matches(p, fp); err != nil {
+			return false, "", err
+		}
+		r.e.at("disable")
+		// disable removes the enablement links and the link LinkUnit made.
+		if err := sys.DisableUnit(ctx, name); err != nil {
+			return false, "", err
+		}
+		if err := sys.Refresh(ctx); err != nil {
+			return false, "", err
+		}
+		if linked, err = sys.UnitLinked(name, p); err != nil {
+			return false, "", err
+		}
+		if linked {
+			return false, "", errSystem
+		}
+		changed = true
+	}
+	removed, err := r.tree.remove(p)
+	if err != nil {
+		return false, "", err
+	}
+	changed = changed || removed
+	r.e.at("reload")
+	if err := sys.DaemonReload(ctx); err != nil {
+		return false, "", err
+	}
+	if ours {
+		// Once more after the reload: anything that started it after the first stop, before its
+		// file went, left it running with no file. Now nothing can start it again.
+		again, err := r.stopUnit(ctx, name)
+		if err != nil {
+			return false, "", err
+		}
+		changed = changed || again
+	}
+	if known {
+		delete(r.files, p)
+		r.dirty = true
+	}
+	delete(r.units, name)
+	return changed, "", nil
+}
+
+// stopUnit stops the unit and checks that it is stopped, and reports whether it was not before.
+func (r *runState) stopUnit(ctx context.Context, name string) (bool, error) {
+	sys := r.e.cfg.System
+	was, err := sys.UnitStopped(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	r.e.at("stop")
+	if err := sys.StopUnit(ctx, name); err != nil {
+		return false, err
+	}
+	stopped, err := sys.UnitStopped(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	if !stopped {
+		return false, errSystem
+	}
+	return !was, nil
 }
 
 // put writes one file, keeping its fingerprint for the next run.

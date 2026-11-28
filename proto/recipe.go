@@ -44,6 +44,7 @@ const (
 	RecipeBusy          = "apply_running"  // another apply is running (code ErrCodeBusy)
 	RecipeStepFailed    = "step_failed"    // a step failed (code ErrCodeFailed); the steps say which
 	RecipeInterrupted   = "interrupted"    // the session ended between steps (code ErrCodeFailed)
+	RecipeTooManyFiles  = "too_many_files" // the recipe would hold more fingerprints than the state keeps
 )
 
 // Step statuses.
