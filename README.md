@@ -58,7 +58,10 @@ setting is reset first, so the drop-in alone says what the sandbox is.
 The full sandbox is an allowlist. The daemon's file system starts as an empty read-only tmpfs
 (`TemporaryFileSystem=/:ro`) and holds only what is bound into it:
 
-- Read-only: `/usr` (with `/usr/local` hidden again), `/bin`, `/sbin`, `/lib*`, `/proc`, `/sys`;
+- Read-only: `/usr` (with `/usr/local` hidden again), `/bin`, `/sbin`, `/lib*`; a procfs of its
+  own (below); at `/sys` an empty skeleton of directories, `/usr/lib/fleetd/sys`, with only the
+  sysfs trees the facts read bound onto it (`devices`, `class`, `bus`, `module`, `hypervisor`,
+  `firmware/devicetree`, `firmware/dmi`, `kernel/mm`), no cgroup, `efivarfs`, `bpffs` or other;
   from `/etc` only `os-release`, `resolv.conf`, `hosts`, `nsswitch.conf`, `host.conf`, `gai.conf`,
   `localtime`, `ld.so.cache` and the TLS roots (`/etc/ssl/certs`, `/etc/ssl/cert.pem`,
   `/etc/ssl/ca-bundle.pem`, `/etc/pki/tls/certs`, `/etc/pki/ca-trust/extracted`,
@@ -91,21 +94,29 @@ The rest of the drop-in:
 - `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` and `SystemCallArchitectures=native`.
 - `SystemCallFilter=@system-service`, then `~@privileged @resources`, then `@chown` back, with
   `SystemCallErrorNumber=EPERM`.
-- `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`,
-  `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`.
+- `ProtectProc=ptraceable` and `ReadOnlyPaths=/proc`, with `/proc/kallsyms` and `/proc/kcore`
+  inaccessible: the daemon has a procfs of its own, mounted `hidepid=ptraceable` and read-only
+  (see [Other processes](#other-processes)). `ProcSubset=pid` is not set: the facts read
+  `/proc/cpuinfo`, `/proc/meminfo` and `/proc/uptime`.
+- `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectClock=yes`,
+  `ProtectHostname=yes`. `ProtectKernelTunables` and `ProtectControlGroups` are not set: `/proc`
+  is read-only as a whole and `/sys` holds no tunable or cgroup tree.
 
 The daemon believes none of this from the unit. For every report and every apply it reads
 `/proc/self/status` and `/proc/self/mountinfo` and calls the sandbox full only when no_new_privs
 is set, a seccomp filter is in force, the bounding set is `CAP_CHOWN` alone, `/` is a read-only
-tmpfs, `/usr`, `/proc`, `/sys` and the policy are read-only, and every mount point is one of the
-allowlist above, with none read-write at or under a read-only tree or in `/etc` outside
-`/etc/fleet`. Only then does it offer and accept `recipe.apply`; the facts report `sandbox: full`.
+tmpfs, `/usr` and the policy are read-only, `/proc` is a procfs mounted `hidepid=ptraceable` and
+read-only, `/sys` is the read-only skeleton and not sysfs, and every mount point is one of the
+allowlist above, with none read-write at or under a read-only tree (`/proc` and `/sys` included,
+so a later `binfmt_misc`, `efivarfs`, `bpffs` or `configfs` mount there counts) or in `/etc`
+outside `/etc/fleet`. Only then does it offer and accept `recipe.apply`; the facts report `sandbox: full`.
 
 Two transient units the daemon starts with `systemd-run` have their own sandbox, set as unit
 properties and again as drop-ins: `fleetd-account-<name>.service` runs `useradd` with a fixed
-command line, may write `/etc` only and keeps `CAP_CHOWN` alone (see
+command line, may write `/etc` only and keeps `CAP_CHOWN` and `CAP_BLOCK_SUSPEND` (see
 [docs/recipes.md](docs/recipes.md)); `fleetd-snapshot.service` runs `fleetd snapshot`, which
-keeps no capability, may write `/run/fleetd` only and copies out what the daemon cannot see:
+keeps only `CAP_BLOCK_SUSPEND`, makes itself non-dumpable, may write `/run/fleetd` only and copies
+out what the daemon cannot see:
 `/etc/passwd` and `/etc/group` without password fields, the `fleet-*` names in
 `/etc/systemd/system` and the size of the reported mounts.
 
@@ -118,6 +129,26 @@ has no namespace of its own, so the daemon can read everything root can, includi
 
 Tested in an Ubuntu 24.04 VM (systemd 255) and an unprivileged Arch LXC container (systemd 262)
 with nesting off and on: the full sandbox starts and verifies in each.
+
+### Other processes
+
+Every process runs as root, so the rule that keeps the daemon out of other processes is the
+kernel's ptrace access check, which `hidepid=ptraceable` applies to `/proc` itself: a process
+whose capabilities are not a subset of the daemon's, or that is not dumpable, is not listed, and
+its `/proc/<pid>` (`root`, `cwd`, `fd`, `environ`, `cmdline`) cannot be opened. Missing
+capabilities in the daemon do not do this on their own: a same-uid process with fewer
+capabilities passes the check.
+
+- Processes outside the sandbox (systemd, services, logins) keep capabilities the daemon has not,
+  so it does not see them.
+- The two transient units are root and see more than the daemon (useradd writes `/etc`, the
+  helper reads all of it), so each holds `CAP_BLOCK_SUSPEND`, which the daemon's bounding set
+  lacks and none of the units' directives take away (`ProtectClock` takes `CAP_SYS_TIME` and
+  `CAP_WAKE_ALARM`, `PrivateDevices` `CAP_MKNOD` and `CAP_SYS_RAWIO`). The helper also makes
+  itself non-dumpable before it reads anything. The helper refuses to run without the marker
+  in its bounding set.
+- A non-root user for the helper (`DynamicUser=`) is not used: the daemon, without
+  `CAP_DAC_OVERRIDE`, could not read what it writes, and it could not read root's files.
 
 ### What the sandbox does not guarantee
 
@@ -135,9 +166,10 @@ with nesting off and on: the full sandbox starts and verifies in each.
   `/etc/fleet` or `/opt/fleet` that is allowed; anywhere else in the allowlist, or read-write under
   a read-only tree, the daemon stops calling the sandbox full and refuses recipes until it is
   gone. A file system mounted later outside the bound trees is not seen.
-- `/proc` is the host's (the container's): the daemon can read other processes' command lines and
-  environment where the kernel lets root, and their files through `/proc/<pid>/root` are out of
-  reach only because `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` are not kept.
+- Other processes in the same user namespace are hidden, but a process in an unprivileged
+  container on the machine (a user namespace root owns) passes the ptrace check, so the daemon
+  sees it in `/proc` and can reach its files through `/proc/<pid>/root`. `PrivatePIDs=yes`
+  (systemd 257 and later) would hide those too; it is not set.
 - With SELinux enforcing, `NoNewPrivileges=yes` stops domain transitions, so `useradd` runs in
   the daemon's domain; a policy that needs the transition makes account steps fail.
 - `useradd` on a system set to create mail spools tries `/var/spool/mail`, which it may not

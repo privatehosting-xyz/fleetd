@@ -35,9 +35,11 @@ type Config struct {
 	// as unsupported.
 	System System
 	// Sandboxed reports whether the daemon runs under the full sandbox, as /proc shows it now (see
-	// cmd/fleetd). It is asked before recipe.apply is advertised and before each apply; when it is
-	// nil or false the apply is refused as unsupported, before the seq or any state is touched:
-	// recipes are applied only by a daemon that cannot read client data.
+	// cmd/fleetd). It is asked before recipe.apply is advertised, before each apply, again once
+	// the apply holds its lock and before each step. When it is nil or false before the seq is
+	// spent the apply is refused as unsupported and no state is touched; later the apply stops
+	// before the next step, as failed with the same word: recipes are applied only by a daemon
+	// that cannot read client data.
 	Sandboxed func() bool
 	// Root is where file paths start: "/" in the daemon, a temporary directory in tests.
 	Root string
@@ -150,6 +152,11 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		return nil, refuse(proto.RecipeStateError)
 	}
 	defer unlock()
+	// Asked again under the lock: the sandbox may have changed since the check above (a mount
+	// made in a directory the daemon sees, say), and it is asked once more before each step.
+	if !e.supported() {
+		return nil, refuse(proto.RecipeUnsupported)
+	}
 
 	st, err := e.load()
 	if err != nil {
@@ -237,6 +244,10 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
 		}
 		e.at("step")
+		if !e.supported() {
+			log.Warn("recipe stopped: the daemon is no longer in the full sandbox", "recipe", r.Name, "step", s.ID)
+			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeUnsupported}
+		}
 		// A step is not cut off when the session ends: stopping a change half way helps nothing.
 		// It has its own deadline instead.
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)

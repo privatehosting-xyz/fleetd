@@ -319,6 +319,33 @@ func TestSnapshotCommand(t *testing.T) {
 	if st := e.main(context.Background(), []string{"snapshot"}); st != exitUsage {
 		t.Fatalf("snapshot on macOS: %d", st)
 	}
+	// On Linux it first makes itself not dumpable, then refuses to run unless it holds the marker
+	// capability alone: the daemon could reach it otherwise. Nothing is read or written then.
+	marker := "NoNewPrivs:\t1\nCapPrm:\t0000001000000000\nCapEff:\t0000001000000000\n"
+	for _, tc := range []struct {
+		status string
+		dump   error
+	}{
+		{strings.ReplaceAll(marker, "0000001000000000", "0000000000000000"), nil}, // no marker
+		{strings.ReplaceAll(marker, "0000001000000000", "0000001000000001"), nil}, // more than it
+		{strings.Replace(marker, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1), nil},
+		{marker, errors.New("prctl refused")},
+	} {
+		out.Reset()
+		dumped, read := false, []string{}
+		e := &env{goos: "linux", stdout: &out, stderr: &out,
+			noDump: func() error { dumped = true; return tc.dump },
+			readProc: func(name string) ([]byte, error) {
+				read = append(read, name)
+				return []byte(tc.status), nil
+			}}
+		if st := e.main(context.Background(), []string{"snapshot"}); st != exitFail || !dumped {
+			t.Fatalf("%q: %d %v %s", tc.status, st, dumped, out.String())
+		}
+		if tc.dump == nil && (len(read) != 1 || !strings.Contains(out.String(), "CAP_BLOCK_SUSPEND")) {
+			t.Fatalf("%q: read %q: %s", tc.status, read, out.String())
+		}
+	}
 }
 
 func TestSelfExecutable(t *testing.T) {

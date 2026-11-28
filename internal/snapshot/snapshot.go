@@ -37,6 +37,50 @@ const (
 	UnitPrefix = "fleet-"
 )
 
+// MarkerCap is a capability the daemon's sandbox does not keep, held by the snapshot helper and
+// by useradd's unit so that the daemon cannot reach them. Both run as root, the daemon's uid, so
+// the kernel's ptrace access check, which guards /proc/<pid>/root, /proc/<pid>/environ, the
+// open files and the listing of the process in a procfs mounted hidepid=ptraceable, would let the
+// daemon in were their capabilities a subset of its own (CAP_CHOWN alone). A process holding a
+// capability the daemon lacks needs CAP_SYS_PTRACE to reach, which the daemon does not have.
+// CAP_BLOCK_SUSPEND lets a process keep the machine from suspending and nothing more. It must be
+// one no directive of the two sandboxes takes out of the bounding set: ProtectClock takes
+// CAP_SYS_TIME and CAP_WAKE_ALARM, ProtectKernelModules CAP_SYS_MODULE, ProtectKernelLogs
+// CAP_SYSLOG and PrivateDevices CAP_MKNOD and CAP_SYS_RAWIO.
+const (
+	MarkerCap = "CAP_BLOCK_SUSPEND"
+	markerBit = 36
+)
+
+// CheckHelper checks the helper's own /proc/self/status: it must hold MarkerCap alone, and
+// no_new_privs. Where the bounding set it was started with lacks the marker (a container that
+// drops it) or holds more (a drop-in that adds to it), the daemon could reach it, or it could do
+// more than it needs, so it refuses to run.
+func CheckHelper(status []byte) error {
+	var prm, eff string
+	nnp := false
+	for _, line := range strings.Split(string(status), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "CapPrm":
+			prm = v
+		case "CapEff":
+			eff = v
+		case "NoNewPrivs":
+			nnp = v == "1"
+		}
+	}
+	want := fmt.Sprintf("%016x", uint64(1)<<markerBit)
+	if prm != want || eff != want || !nnp {
+		return fmt.Errorf("snapshot: the helper must hold %s alone, with no_new_privs (it holds %q)", MarkerCap, prm)
+	}
+	return nil
+}
+
 // Limits on what is read and written.
 const (
 	maxAccountFile = 4 << 20
@@ -62,7 +106,8 @@ type Snapshot struct {
 // after a container's own drop-ins, which would otherwise turn some of it off.
 //
 // The helper reads the account files, lists /etc/systemd/system and measures the policy's mounts;
-// it writes only to Dir. It keeps no capability: root owns what it reads.
+// it writes only to Dir. It needs no capability: root owns what it reads. It keeps MarkerCap alone,
+// which it never uses, so that the daemon may not reach it through /proc (see MarkerCap).
 var Sandbox = []string{
 	"ProtectSystem=strict",
 	"ReadWritePaths=" + Dir,
@@ -70,7 +115,7 @@ var Sandbox = []string{
 	"PrivateTmp=yes",
 	"PrivateDevices=yes",
 	"NoNewPrivileges=yes",
-	"CapabilityBoundingSet=",
+	"CapabilityBoundingSet=" + MarkerCap,
 	"AmbientCapabilities=",
 	"RestrictAddressFamilies=AF_UNIX",
 	"RestrictNamespaces=yes",

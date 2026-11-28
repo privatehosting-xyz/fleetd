@@ -203,9 +203,11 @@ const AccountUnitPrefix = "fleetd-account-"
 // useradd may write /etc only: it writes the account files there under lock, temporary and
 // backup names and renames them over. It keeps CAP_CHOWN alone, to give the new files the owner
 // and group of the old ones (/etc/shadow and /etc/gshadow are root:shadow on the Debian family).
-// It needs nothing more where root owns the account files with an owner write bit, as on the
-// Debian family and Arch (0640 and 0600). Where they are mode 0000, as on the Red Hat family,
-// useradd fails here: that would need CAP_DAC_OVERRIDE, which is not given.
+// It also holds snapshot.MarkerCap, which it never uses: with a capability the daemon lacks, the
+// daemon may not reach it through /proc while it writes /etc. It needs nothing more where root
+// owns the account files with an owner write bit, as on the Debian family and Arch (0640 and
+// 0600). Where they are mode 0000, as on the Red Hat family, useradd fails here: that would need
+// CAP_DAC_OVERRIDE, which is not given.
 //
 // It has no network namespace of its own (containers often cannot make one, and LXC turns
 // PrivateNetwork off for every service); RestrictAddressFamilies leaves it only local sockets.
@@ -216,7 +218,7 @@ var AccountUnitSandbox = []string{
 	"PrivateTmp=yes",
 	"PrivateDevices=yes",
 	"NoNewPrivileges=yes",
-	"CapabilityBoundingSet=CAP_CHOWN",
+	"CapabilityBoundingSet=CAP_CHOWN " + snapshot.MarkerCap,
 	"AmbientCapabilities=",
 	"RestrictAddressFamilies=AF_UNIX",
 	"RestrictNamespaces=yes",

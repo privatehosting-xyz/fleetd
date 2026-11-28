@@ -98,6 +98,38 @@ func (t *fileTree) put(p string, fixed int, want fileState) (putResult, error) {
 	return putResult{changed: true, hash: hash, fp: fp}, nil
 }
 
+// verify reports whether p holds want now, without changing anything: no directory is made and
+// nothing written. Every directory on the way is checked as put checks it. A path that does not
+// hold want is errUnitChanged; one that cannot be walked is the error put would give.
+func (t *fileTree) verify(p string, want fileState) error {
+	sum := sha256.Sum256(want.data)
+	comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	if len(comps) < 2 {
+		return errMissingParent
+	}
+	dir, err := unix.Open(t.Root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return errIO
+	}
+	defer func() { unix.Close(dir) }()
+	for _, c := range comps[:len(comps)-1] {
+		next, _, err := t.openDir(dir, c, false)
+		if err != nil {
+			return err
+		}
+		unix.Close(dir)
+		dir = next
+	}
+	fp, err := t.same(dir, comps[len(comps)-1], want, sum)
+	if err != nil {
+		return err
+	}
+	if fp == "" {
+		return errUnitChanged
+	}
+	return nil
+}
+
 // fingerprintRe matches what fingerprint returns.
 var fingerprintRe = regexp.MustCompile(`^[0-9]{1,20}:[0-9]{1,20}:-?[0-9]{1,20}\.[0-9]{9}:[0-9]{1,20}:[0-7]{1,6}:[0-9]{1,10}:[0-9]{1,10}:[0-9a-f]{64}$`)
 

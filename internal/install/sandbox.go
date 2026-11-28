@@ -28,6 +28,14 @@ type dropIn struct {
 	path, data string
 }
 
+// SysSkeleton is the directory bound read-only at /sys in the full sandbox: empty directories,
+// one for each part of sysfs bound into it (sysTrees), installed beside the binary.
+func (l Layout) SysSkeleton() string { return filepath.Join(filepath.Dir(l.Binary), "sys") }
+
+// sysSkeletonDirs are the directories of the skeleton, parents first.
+var sysSkeletonDirs = []string{"devices", "class", "bus", "module", "hypervisor", "firmware", "firmware/devicetree",
+	"firmware/dmi", "kernel", "kernel/mm"}
+
 // unitDir is where the unit files are.
 func (l Layout) unitDir() string { return filepath.Dir(l.Service) }
 
@@ -91,6 +99,11 @@ var (
 	// systemdSocket is systemd's own socket, through which systemctl and systemd-run reach it as
 	// root. The D-Bus system bus is not bound, nor any other socket.
 	systemdSocket = "/run/systemd/private"
+	// sysTrees are the parts of sysfs bound onto the skeleton at /sys, read-only: what
+	// systemd-detect-virt, the CPU, memory and GPU facts and nvidia-smi read. Each is a directory of
+	// the skeleton (sysSkeletonDirs), so it may be mounted on.
+	sysTrees = []string{"-/sys/devices", "-/sys/class", "-/sys/bus", "-/sys/module", "-/sys/hypervisor",
+		"-/sys/firmware/devicetree", "-/sys/firmware/dmi", "-/sys/kernel/mm"}
 	// nvidiaNodes are the devices nvidia-smi opens for the GPU facts.
 	nvidiaNodes = func() []string {
 		out := []string{"-/dev/nvidiactl", "-/dev/nvidia-uvm", "-/dev/nvidia-uvm-tools", "-/dev/nvidia-caps"}
@@ -161,7 +174,18 @@ TemporaryFileSystem=/:ro
 BindReadOnlyPaths=%s
 BindReadOnlyPaths=%s %s
 BindReadOnlyPaths=%s
-BindReadOnlyPaths=/proc /sys
+# A procfs of its own, read-only, listing only the processes the daemon may ptrace: those of its
+# own uid whose capabilities are a subset of its own. The snapshot helper and useradd hold a
+# capability the daemon lacks (see snapshot.MarkerCap), so they are not among them.
+ProtectProc=ptraceable
+ReadOnlyPaths=/proc
+InaccessiblePaths=-/proc/kallsyms -/proc/kcore
+# /sys is an empty skeleton of directories, read-only, with only the parts of sysfs the facts read
+# bound onto it. Without the skeleton systemd binds all of /sys, and CheckSandbox says so.
+BindReadOnlyPaths=-%s:/sys
+BindReadOnlyPaths=%s
+# Nothing to watch: /sys/fs/cgroup is not in the sandbox.
+MemoryPressureWatch=off
 # Written by the daemon: its state, and the directories recipes write to.
 BindPaths=%s %s
 BindPaths=%s
@@ -174,44 +198,56 @@ BindPaths=%s
 DeviceAllow=char-nvidia-frontend rw
 DeviceAllow=char-nvidia-uvm rw
 DeviceAllow=char-nvidia-caps rw
-ProtectKernelTunables=yes
+# ProtectKernelTunables and ProtectControlGroups are not set: /proc is read-only as a whole and
+# /sys has no cgroup or kernel tunable in it (they would need /sys/fs/cgroup to be there).
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 # systemctl, run from inside the sandbox, checks whether it runs in a chroot; it does not.
 Environment=SYSTEMD_IN_CHROOT=0
 `, strings.Join(boundOS, " "), l.PolicyDir, strings.Join(boundEtc, " "), strings.Join(boundRun, " "),
-		l.StateDir, strings.Join(l.RecipeDirs, " "), systemdSocket, strings.Join(nvidiaNodes, " "))
+		l.SysSkeleton(), strings.Join(sysTrees, " "), l.StateDir, strings.Join(l.RecipeDirs, " "), systemdSocket, strings.Join(nvidiaNodes, " "))
 	return b.String()
 }
 
 // The mount points the full sandbox may have, as /proc/self/mountinfo shows them: the binds above,
-// what systemd mounts itself (/dev, /tmp, /run for the runtime directory) and what a container
-// mounts within those (LXC binds files of /proc, /sys and /dev). allowedTrees may also have mounts
-// below them.
+// what systemd mounts itself (/dev, /tmp, /run for the runtime directory, the files of /proc it
+// hides) and what a container mounts within those (LXC binds files of /proc, /sys and /dev).
+// allowedTrees may also have mounts below them.
 var (
 	allowedExact = []string{
 		"/", "/run", "/run/systemd/private", "/run/systemd/container", "/run/systemd/system", "/run/systemd/incoming",
 		"/etc/os-release", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf",
-		"/etc/localtime", "/etc/ld.so.cache", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem",
+		"/etc/localtime", "/etc/ld.so.cache", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem", "/sys",
 	}
-	allowedTrees = []string{
-		"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/proc", "/sys", "/dev", "/tmp",
+	allowedTrees = append([]string{
+		"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/proc", "/dev", "/tmp",
 		snapshot.Dir, "/run/systemd/resolve", "/run/resolvconf",
 		"/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/pki/ca-trust/extracted", "/etc/ca-certificates",
-	}
-	// readOnlyPoints must be mounted read-only; optionalReadOnly too, when they are mount points.
-	readOnlyPoints   = []string{"/", "/usr", "/proc", "/sys"}
-	optionalReadOnly = []string{"/proc/sys", "/sys/fs/cgroup"}
+	}, sysPoints()...)
+	// readOnlyPoints must be mount points, mounted read-only.
+	readOnlyPoints = []string{"/", "/usr", "/proc", "/sys"}
 	// readOnlyTrees are bound read-only, so every mount at or below them must be read-only too: a
-	// file system mounted there later, read-write, would come into the sandbox read-write.
+	// file system mounted there later, read-write, would come into the sandbox read-write. That
+	// holds for /proc and /sys as well (binfmt_misc, efivarfs, bpffs, configfs and the like).
 	readOnlyTrees = []string{
 		"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc/ssl/certs", "/etc/pki/tls/certs",
-		"/etc/pki/ca-trust/extracted", "/etc/ca-certificates",
+		"/etc/pki/ca-trust/extracted", "/etc/ca-certificates", "/proc", "/sys",
 	}
 )
+
+// sysPoints are the parts of sysfs bound onto the skeleton, as mount points.
+func sysPoints() []string {
+	out := make([]string, len(sysTrees))
+	for i, t := range sysTrees {
+		out[i] = strings.TrimPrefix(t, "-")
+	}
+	return out
+}
+
+// procHidePid is the procfs option ProtectProc=ptraceable sets.
+const procHidePid = "hidepid=ptraceable"
 
 // mustBeReadOnly reports whether a mount at p must be read-only in the full sandbox of layout l:
 // those in the read-only trees, the policy directory and the files of /etc.
@@ -247,7 +283,9 @@ const sandboxCap = 1 << 0
 // The full one keeps no capability but CAP_CHOWN, has a read-only tmpfs at /, has the system and
 // fleetd's policy read-only, and has no mount point outside the allowlist: a mount made later
 // under a directory the sandbox hides is not there, and one under a bound directory shows up here,
-// so the daemon stops applying recipes when one appears where none may be.
+// so the daemon stops applying recipes when one appears where none may be. /proc must be a procfs
+// of its own with hidepid=ptraceable, and it and every mount below it read-only; /sys must be the
+// skeleton, with read-only sysfs mounts only at the parts bound onto it.
 func (l Layout) CheckSandbox(status, mountinfo []byte) string {
 	nnp, seccomp, bnd := false, false, uint64(1<<63)
 	for _, line := range strings.Split(string(status), "\n") {
@@ -294,10 +332,15 @@ func (l Layout) CheckSandbox(status, mountinfo []byte) string {
 			return ""
 		}
 	}
-	for _, p := range optionalReadOnly {
-		if m, ok := last[p]; ok && !m.ro {
-			return ""
-		}
+	// /proc is a procfs of the sandbox's own that hides the processes the daemon may not ptrace.
+	// Where systemd could not mount one (a container that forbids it), it binds the host's /proc,
+	// which hides nothing.
+	if m := last["/proc"]; m.fstype != "proc" || !slices.Contains(m.super, procHidePid) {
+		return ""
+	}
+	// /sys is the skeleton, not sysfs: where it is missing, systemd binds all of the host's /sys.
+	if last["/sys"].fstype == "sysfs" {
+		return ""
 	}
 	return proto.SandboxFull
 }
@@ -306,7 +349,8 @@ func (l Layout) CheckSandbox(status, mountinfo []byte) string {
 type mount struct {
 	point  string
 	fstype string
-	ro     bool // the mount itself is read-only
+	ro     bool     // the mount itself is read-only
+	super  []string // the options of the file system
 }
 
 // parseMountinfo reads /proc/self/mountinfo: "id parent major:minor root point options [optional
@@ -319,14 +363,15 @@ func parseMountinfo(b []byte) ([]mount, bool) {
 		}
 		f := strings.Split(line, " ")
 		sep := slices.Index(f, "-")
-		if len(f) < 6 || sep < 6 || sep+1 >= len(f) {
+		if len(f) < 6 || sep < 6 || sep+3 >= len(f) {
 			return nil, false
 		}
 		point, ok := unescapeMount(f[4])
 		if !ok || !strings.HasPrefix(point, "/") {
 			return nil, false
 		}
-		out = append(out, mount{point: point, fstype: f[sep+1], ro: slices.Contains(strings.Split(f[5], ","), "ro")})
+		out = append(out, mount{point: point, fstype: f[sep+1], ro: slices.Contains(strings.Split(f[5], ","), "ro"),
+			super: strings.Split(f[sep+3], ",")})
 	}
 	return out, true
 }

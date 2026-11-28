@@ -14,6 +14,9 @@ var (
 	errSystem          = errors.New("system")
 	errTimeout         = errors.New("timeout")
 	errUnitExists      = errors.New("unit_exists")
+	// errUnitChanged: the unit file is not what the signed recipe says, just before systemd reads
+	// it. Something other than this apply changed it after the step that wrote it.
+	errUnitChanged = errors.New("unit_changed")
 )
 
 // runState is one apply in progress.
@@ -28,6 +31,26 @@ type runState struct {
 	// dirty is set when one changed and the state must be saved.
 	files map[string]string
 	dirty bool
+	// units are the unit files this run wrote, by unit name, as the signed recipe has them.
+	units map[string]unitFile
+}
+
+// unitFile is one unit file a unit.put step wrote.
+type unitFile struct {
+	path string
+	want fileState
+}
+
+// pinned checks, just before systemd is asked to act on a unit, that its file still holds what
+// the signed recipe says. A unit no unit.put of this run wrote is refused (Parse lets no step name
+// one).
+func (r *runState) pinned(unit string) error {
+	u, ok := r.units[unit]
+	if !ok {
+		return errSystem
+	}
+	r.e.at("pin")
+	return r.tree.verify(u.path, u.want)
 }
 
 // begin reads the accounts and unit links afresh and finds the owner of system files, which owns
@@ -69,7 +92,7 @@ func (r *runState) step(ctx context.Context, i int, s Step, content []byte) prot
 // word turns an error into its fixed word; anything unexpected becomes "system".
 func word(err error) string {
 	for _, w := range []error{errSymlink, errNotDirectory, errNotRegular, errUnsafeDir, errMissingParent, errIO,
-		errNoAccount, errAccountMismatch, errTimeout, errUnitExists} {
+		errNoAccount, errAccountMismatch, errTimeout, errUnitExists, errUnitChanged} {
 		if errors.Is(err, w) {
 			return w.Error()
 		}
@@ -104,10 +127,15 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 			return false, "", errAccountMismatch
 		}
 		p, fixed := unitPath(r.recipe.Name, s.Unit.Name)
-		res, err := r.put(p, fixed, fileState{data: content, mode: 0o644, uid: r.root.UID, gid: r.root.GID})
+		want := fileState{data: content, mode: 0o644, uid: r.root.UID, gid: r.root.GID}
+		res, err := r.put(p, fixed, want)
 		if err != nil {
 			return false, "", err
 		}
+		if r.units == nil {
+			r.units = map[string]unitFile{}
+		}
+		r.units[s.Unit.Name] = unitFile{path: p, want: want}
 		// The daemon cannot write /etc/systemd/system; systemd makes the link there itself. A unit
 		// of that name that is not this link (a file someone else put there) is left alone.
 		linked, err := sys.UnitLinked(s.Unit.Name, p)
@@ -115,6 +143,9 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 			return false, "", err
 		}
 		if !linked {
+			if err := r.pinned(s.Unit.Name); err != nil {
+				return false, "", err
+			}
 			r.e.at("link")
 			if err := sys.LinkUnit(ctx, p); err != nil {
 				return false, "", err
@@ -123,7 +154,11 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		}
 		return res.changed, res.hash, nil
 	case ActUnitEnable:
-		// Reload first, so systemd knows the unit file an earlier step wrote.
+		// Reload first, so systemd knows the unit file an earlier step wrote. The file is checked
+		// against the recipe before each call that has systemd read it.
+		if err := r.pinned(s.Name); err != nil {
+			return false, "", err
+		}
 		if err := sys.DaemonReload(ctx); err != nil {
 			return false, "", err
 		}
@@ -131,8 +166,14 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		if err != nil || on {
 			return false, "", err
 		}
+		if err := r.pinned(s.Name); err != nil {
+			return false, "", err
+		}
 		return true, "", sys.EnableUnit(ctx, s.Name)
 	case ActUnitRestart:
+		if err := r.pinned(s.Name); err != nil {
+			return false, "", err
+		}
 		active, err := sys.UnitActive(ctx, s.Name)
 		if err != nil {
 			return false, "", err
@@ -141,6 +182,9 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 			return false, "", nil
 		}
 		if err := sys.DaemonReload(ctx); err != nil {
+			return false, "", err
+		}
+		if err := r.pinned(s.Name); err != nil {
 			return false, "", err
 		}
 		return true, "", sys.RestartUnit(ctx, s.Name)

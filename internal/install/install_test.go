@@ -245,6 +245,18 @@ func TestInstallLinux(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(o.Root, Linux.Sysusers)); err == nil {
 		t.Fatal("sysusers entry written")
 	}
+	// The skeleton bound at /sys is made beside the binary, with a directory for each part of
+	// sysfs bound onto it, and nothing else.
+	for _, d := range append([]string{""}, sysSkeletonDirs...) {
+		if got := perm(t, o.Root, filepath.Join(Linux.SysSkeleton(), d)); got != 0o755 {
+			t.Fatalf("skeleton %q is %o", d, got)
+		}
+	}
+	for _, p := range sysPoints() {
+		if fi, err := os.Stat(filepath.Join(o.Root, Linux.SysSkeleton(), strings.TrimPrefix(p, "/sys/"))); err != nil || !fi.IsDir() {
+			t.Fatalf("no skeleton directory for %s", p)
+		}
+	}
 	// The recipe roots are made, root's and 0755, so the unit can grant them.
 	for _, d := range Linux.RecipeDirs {
 		if got := perm(t, o.Root, d); got != 0o755 {
@@ -683,9 +695,20 @@ func TestSystemdUnit(t *testing.T) {
 	for _, want := range []string{"TemporaryFileSystem=/:ro\n", "BindReadOnlyPaths=/usr -/bin", "BindReadOnlyPaths=/etc/fleetd -/etc/os-release",
 		"BindPaths=/var/lib/fleetd /etc/fleet /opt/fleet\n", "BindPaths=/run/systemd/private\n", "TemporaryFileSystem=/tmp /run/systemd/system:ro /usr/local:ro\n",
 		"RuntimeDirectory=fleetd\n", "RuntimeDirectoryMode=0700\n", "PrivateDevices=yes\n", "BindPaths=-/dev/nvidiactl", "DeviceAllow=char-nvidia-frontend rw\n",
-		"ProtectKernelTunables=yes\n", "ProtectControlGroups=yes\n", "RestrictNamespaces=yes\n", "Environment=SYSTEMD_IN_CHROOT=0\n"} {
+		"RestrictNamespaces=yes\n", "Environment=SYSTEMD_IN_CHROOT=0\n", "ProtectProc=ptraceable\n", "ReadOnlyPaths=/proc\n",
+		"InaccessiblePaths=-/proc/kallsyms -/proc/kcore\n", "BindReadOnlyPaths=-/usr/lib/fleetd/sys:/sys\n",
+		"BindReadOnlyPaths=-/sys/devices -/sys/class -/sys/bus -/sys/module -/sys/hypervisor -/sys/firmware/devicetree -/sys/firmware/dmi -/sys/kernel/mm\n",
+		"MemoryPressureWatch=off\n", "ProtectKernelModules=yes\n", "ProtectKernelLogs=yes\n"} {
 		if !strings.Contains(full, want) {
 			t.Errorf("full sandbox lacks %q", want)
+		}
+	}
+	// Neither the host's /proc nor all of /sys is bound, and neither the sysfs tunables nor the
+	// cgroup tree is in it (ProtectKernelTunables and ProtectControlGroups would need it).
+	for _, bad := range []string{"BindReadOnlyPaths=/proc", " /proc ", "/sys ", "/sys/fs", "/sys/kernel/debug", "/sys/firmware/efi",
+		"ProtectKernelTunables=yes", "ProtectControlGroups=yes", "ProcSubset"} {
+		if strings.Contains(directives(full), bad) {
+			t.Errorf("full sandbox has %q", bad)
 		}
 	}
 	// /etc as a whole is never bound, and no secret of it is.
@@ -707,6 +730,17 @@ func TestSystemdUnit(t *testing.T) {
 			t.Errorf("%s: %s", d.path, d.data)
 		}
 	}
+}
+
+// directives is a drop-in without its comments.
+func directives(conf string) string {
+	var b strings.Builder
+	for _, line := range strings.SplitAfter(conf, "\n") {
+		if !strings.HasPrefix(line, "#") {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
 }
 
 func TestLaunchdPlist(t *testing.T) {

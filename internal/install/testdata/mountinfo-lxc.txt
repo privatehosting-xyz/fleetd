@@ -1,73 +1,64 @@
-3476 1470 0:169 / / ro,nosuid,nodev shared:3277 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
-3477 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/bin /bin ro,nosuid,relatime,idmapped shared:3302 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3478 3476 0:170 / /dev ro,nosuid,noexec shared:3303 - tmpfs tmpfs rw,size=4096k,nr_inodes=65536,mode=755,uid=1074266113,gid=1074266113,inode64
-3479 3478 0:140 / /dev/pts rw,nosuid,noexec,relatime shared:3304 master:1852 - devpts devpts rw,gid=1074266118,mode=620,ptmxmode=666,max=1024
-3480 3478 0:140 /ptmx /dev/ptmx rw,nosuid,noexec,relatime shared:3305 master:1853 - devpts devpts rw,gid=1074266118,mode=620,ptmxmode=666,max=1024
-3481 3478 0:141 / /dev/shm rw,nosuid,nodev shared:3306 master:1799 - tmpfs tmpfs rw,uid=1074266113,gid=1074266113,inode64
-3482 3478 0:22 / /dev/mqueue rw,nosuid,nodev,noexec,relatime shared:3307 master:1797 - mqueue mqueue rw
-3483 3478 0:5 /null /dev/null rw,nosuid,relatime shared:3308 master:1846 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
-3484 3478 0:5 /zero /dev/zero rw,nosuid,relatime shared:3309 master:1851 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
-3485 3478 0:5 /full /dev/full rw,nosuid,relatime shared:3310 master:1800 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
-3486 3478 0:5 /random /dev/random rw,nosuid,relatime shared:3311 master:1847 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
-3487 3478 0:5 /urandom /dev/urandom rw,nosuid,relatime shared:3312 master:1850 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
-3488 3478 0:5 /tty /dev/tty rw,nosuid,relatime shared:3313 master:1848 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
-3489 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ca-certificates /etc/ca-certificates ro,nosuid,relatime,idmapped shared:3314 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3490 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/fleet /etc/fleet rw,nosuid,relatime,idmapped shared:3315 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3491 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/fleetd /etc/fleetd ro,nosuid,relatime,idmapped shared:3316 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3492 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/gai.conf /etc/gai.conf ro,nosuid,relatime,idmapped shared:3317 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3493 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/host.conf /etc/host.conf ro,nosuid,relatime,idmapped shared:3318 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3494 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/hosts /etc/hosts ro,nosuid,relatime,idmapped shared:3319 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3495 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ld.so.cache /etc/ld.so.cache ro,nosuid,relatime,idmapped shared:3320 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3496 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/nsswitch.conf /etc/nsswitch.conf ro,nosuid,relatime,idmapped shared:3321 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3497 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/lib/os-release /etc/os-release ro,nosuid,relatime,idmapped shared:3322 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3498 3476 0:142 /systemd/resolve/resolv.conf /etc/resolv.conf ro,nosuid,nodev shared:3323 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3499 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ca-certificates/extracted/tls-ca-bundle.pem /etc/ssl/cert.pem ro,nosuid,relatime,idmapped shared:3324 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3500 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ssl/certs /etc/ssl/certs ro,nosuid,relatime,idmapped shared:3325 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3501 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/lib /lib ro,nosuid,relatime,idmapped shared:3326 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3502 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/opt/fleet /opt/fleet rw,nosuid,relatime,idmapped shared:3327 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3503 3476 0:138 / /proc ro,nosuid,nodev,noexec,relatime shared:3328 master:1855 - proc proc rw
-3504 3503 0:46 /proc/cpuinfo /proc/cpuinfo ro,nosuid,nodev,noexec,relatime shared:3329 master:1856 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3505 3503 0:46 /proc/diskstats /proc/diskstats ro,nosuid,nodev,noexec,relatime shared:3330 master:1857 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3506 3503 0:46 /proc/loadavg /proc/loadavg ro,nosuid,nodev,noexec,relatime shared:3331 master:1858 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3507 3503 0:46 /proc/meminfo /proc/meminfo ro,nosuid,nodev,noexec,relatime shared:3332 master:1859 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3508 3503 0:46 /proc/slabinfo /proc/slabinfo ro,nosuid,nodev,noexec,relatime shared:3333 master:1860 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3509 3503 0:46 /proc/stat /proc/stat ro,nosuid,nodev,noexec,relatime shared:3334 master:1861 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3510 3503 0:46 /proc/swaps /proc/swaps ro,nosuid,nodev,noexec,relatime shared:3335 master:1862 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3511 3503 0:46 /proc/uptime /proc/uptime ro,nosuid,nodev,noexec,relatime shared:3336 master:1863 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3512 3503 0:137 /.lxc-boot-id /proc/sys/kernel/random/boot_id ro,nosuid,nodev,noexec,relatime shared:3337 master:1794 - tmpfs none rw,size=492k,mode=755,uid=1074266113,gid=1074266113,inode64
-3513 3503 0:138 /acpi /proc/acpi ro,nosuid,nodev,noexec,relatime shared:3338 master:1855 - proc proc rw
-3514 3503 0:138 /bus /proc/bus ro,nosuid,nodev,noexec,relatime shared:3339 master:1855 - proc proc rw
-3515 3503 0:138 /fs /proc/fs ro,nosuid,nodev,noexec,relatime shared:3340 master:1855 - proc proc rw
-3516 3503 0:138 /irq /proc/irq ro,nosuid,nodev,noexec,relatime shared:3341 master:1855 - proc proc rw
-3517 3503 0:142 /systemd/inaccessible/reg /proc/kallsyms ro,nosuid,nodev,noexec shared:3342 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3518 3503 0:142 /systemd/inaccessible/reg /proc/kcore ro,nosuid,nodev,noexec shared:3343 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3519 3503 0:142 /systemd/inaccessible/reg /proc/kmsg ro,nosuid,nodev,noexec shared:3344 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3520 3503 0:138 /latency_stats /proc/latency_stats ro,nosuid,nodev,noexec,relatime shared:3345 master:1855 - proc proc rw
-3521 3503 0:138 /scsi /proc/scsi ro,nosuid,nodev,noexec,relatime shared:3346 master:1855 - proc proc rw
-3522 3503 0:138 /sys /proc/sys ro,nosuid,nodev,noexec,relatime shared:3347 master:1855 - proc proc rw
-3523 3522 0:137 /.lxc-boot-id /proc/sys/kernel/random/boot_id ro,nosuid,nodev,noexec,relatime shared:3348 master:1794 - tmpfs none rw,size=492k,mode=755,uid=1074266113,gid=1074266113,inode64
-3524 3503 0:138 /sysrq-trigger /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime shared:3349 master:1855 - proc proc rw
-3525 3476 0:171 / /run rw,nosuid,nodev shared:3350 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3526 3525 0:142 /fleetd /run/fleetd rw,nosuid,nodev shared:3351 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3527 3525 0:142 /systemd/container /run/systemd/container ro,nosuid,nodev shared:3352 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3528 3525 0:142 /systemd/private /run/systemd/private rw,nosuid,nodev shared:3353 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3529 3525 0:142 /systemd/resolve /run/systemd/resolve ro,nosuid,nodev shared:3354 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3530 3525 0:172 / /run/systemd/system ro,nosuid,nodev shared:3355 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
-3531 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/bin /sbin ro,nosuid,relatime,idmapped shared:3356 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3532 3476 0:139 / /sys ro,nosuid,noexec,relatime shared:3357 master:1864 - sysfs sysfs rw
-3533 3532 0:28 / /sys/firmware/efi/efivars ro,nosuid,nodev,noexec,relatime shared:3358 master:1865 - efivarfs efivarfs rw
-3534 3532 0:36 / /sys/fs/fuse/connections ro,nosuid,nodev,noexec,relatime shared:3359 master:1866 - fusectl fusectl rw
-3535 3532 0:32 / /sys/fs/pstore ro,nosuid,nodev,noexec,relatime shared:3360 master:1867 - pstore pstore rw
-3536 3532 0:23 / /sys/kernel/config ro,nosuid,nodev,noexec,relatime shared:3361 master:1868 - configfs configfs rw
-3537 3532 0:7 / /sys/kernel/debug ro,nosuid,nodev,noexec,relatime shared:3362 master:1869 - debugfs debugfs rw
-3538 3532 0:6 / /sys/kernel/security ro,nosuid,nodev,noexec,relatime shared:3363 master:1870 - securityfs securityfs rw
-3539 3532 0:12 / /sys/kernel/tracing ro,nosuid,nodev,noexec,relatime shared:3364 master:1871 - tracefs tracefs rw
-3540 3532 0:31 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime shared:3365 master:1872 - cgroup2 none rw
-3541 3532 0:46 /sys/devices/system/cpu /sys/devices/system/cpu ro,nosuid,nodev,noexec,relatime shared:3367 master:1873 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
-3542 3532 0:139 /fs/bpf /sys/fs/bpf ro,nosuid,relatime shared:3368 master:1864 - sysfs sysfs rw
-3543 3540 0:31 /system.slice/fleetd.service/memory.pressure /sys/fs/cgroup/system.slice/fleetd.service/memory.pressure rw,nosuid,nodev,noexec,relatime shared:3366 master:1872 - cgroup2 none rw
-3544 3476 0:173 / /tmp rw,nosuid,nodev shared:3369 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
-3545 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr /usr ro,nosuid,relatime,idmapped shared:3370 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3546 3545 0:142 /systemd/inaccessible/dir /usr/lib/modules ro,nosuid,nodev,noexec shared:3371 master:1874 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
-3547 3545 0:174 / /usr/local ro,nosuid,nodev shared:3372 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
-3548 3476 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/var/lib/fleetd /var/lib/fleetd rw,nosuid,relatime,idmapped shared:3373 master:1755 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2781 1470 0:144 / / ro,nosuid,nodev shared:2600 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
+2782 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/bin /bin ro,nosuid,relatime,idmapped shared:2619 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2783 2781 0:172 / /dev ro,nosuid,noexec shared:2620 - tmpfs tmpfs rw,size=4096k,nr_inodes=65536,mode=755,uid=1074266113,gid=1074266113,inode64
+2784 2783 0:148 / /dev/pts rw,nosuid,noexec,relatime shared:2621 master:2617 - devpts devpts rw,gid=1074266118,mode=620,ptmxmode=666,max=1024
+2785 2783 0:148 /ptmx /dev/ptmx rw,nosuid,noexec,relatime shared:2622 master:2618 - devpts devpts rw,gid=1074266118,mode=620,ptmxmode=666,max=1024
+2786 2783 0:149 / /dev/shm rw,nosuid,nodev shared:2623 master:2610 - tmpfs tmpfs rw,uid=1074266113,gid=1074266113,inode64
+2787 2783 0:22 / /dev/mqueue rw,nosuid,nodev,noexec,relatime shared:2624 master:2608 - mqueue mqueue rw
+2788 2783 0:5 /null /dev/null rw,nosuid,relatime shared:2625 master:2612 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
+2789 2783 0:5 /zero /dev/zero rw,nosuid,relatime shared:2626 master:2616 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
+2790 2783 0:5 /full /dev/full rw,nosuid,relatime shared:2627 master:2611 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
+2791 2783 0:5 /random /dev/random rw,nosuid,relatime shared:2628 master:2613 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
+2792 2783 0:5 /urandom /dev/urandom rw,nosuid,relatime shared:2630 master:2615 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
+2793 2783 0:5 /tty /dev/tty rw,nosuid,relatime shared:2631 master:2614 - devtmpfs udev rw,size=1962740k,nr_inodes=490685,mode=755,inode64
+2794 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ca-certificates /etc/ca-certificates ro,nosuid,relatime,idmapped shared:2632 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2795 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/fleet /etc/fleet rw,nosuid,relatime,idmapped shared:2633 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2796 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/fleetd /etc/fleetd ro,nosuid,relatime,idmapped shared:2634 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2797 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/gai.conf /etc/gai.conf ro,nosuid,relatime,idmapped shared:2635 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2798 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/host.conf /etc/host.conf ro,nosuid,relatime,idmapped shared:2636 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2799 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/hosts /etc/hosts ro,nosuid,relatime,idmapped shared:2637 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2800 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ld.so.cache /etc/ld.so.cache ro,nosuid,relatime,idmapped shared:2638 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2801 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/nsswitch.conf /etc/nsswitch.conf ro,nosuid,relatime,idmapped shared:2639 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2802 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/lib/os-release /etc/os-release ro,nosuid,relatime,idmapped shared:2640 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2803 2781 0:164 /systemd/resolve/resolv.conf /etc/resolv.conf ro,nosuid,nodev shared:2641 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2804 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ca-certificates/extracted/tls-ca-bundle.pem /etc/ssl/cert.pem ro,nosuid,relatime,idmapped shared:2642 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2805 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/etc/ssl/certs /etc/ssl/certs ro,nosuid,relatime,idmapped shared:2643 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2806 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/lib /lib ro,nosuid,relatime,idmapped shared:2644 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2807 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/opt/fleet /opt/fleet rw,nosuid,relatime,idmapped shared:2645 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2808 2781 0:173 / /proc ro,nosuid,nodev,noexec,relatime shared:2646 - proc proc rw,hidepid=ptraceable
+2809 2808 0:46 /proc/cpuinfo /proc/cpuinfo ro,nosuid,nodev,noexec,relatime shared:2647 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2810 2808 0:46 /proc/diskstats /proc/diskstats ro,nosuid,nodev,noexec,relatime shared:2648 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2811 2808 0:46 /proc/loadavg /proc/loadavg ro,nosuid,nodev,noexec,relatime shared:2649 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2812 2808 0:46 /proc/meminfo /proc/meminfo ro,nosuid,nodev,noexec,relatime shared:2650 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2813 2808 0:46 /proc/slabinfo /proc/slabinfo ro,nosuid,nodev,noexec,relatime shared:2651 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2814 2808 0:46 /proc/stat /proc/stat ro,nosuid,nodev,noexec,relatime shared:2652 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2815 2808 0:46 /proc/swaps /proc/swaps ro,nosuid,nodev,noexec,relatime shared:2653 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2840 2808 0:46 /proc/uptime /proc/uptime ro,nosuid,nodev,noexec,relatime shared:2655 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+2841 2808 0:145 /.lxc-boot-id /proc/sys/kernel/random/boot_id ro,nosuid,nodev,noexec,relatime shared:2654 - tmpfs none rw,size=492k,mode=755,uid=1074266113,gid=1074266113,inode64
+2842 2808 0:164 /systemd/inaccessible/reg /proc/kallsyms ro,nosuid,nodev,noexec shared:2656 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2843 2808 0:164 /systemd/inaccessible/reg /proc/kcore ro,nosuid,nodev,noexec shared:2657 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2844 2808 0:164 /systemd/inaccessible/reg /proc/kmsg ro,nosuid,nodev,noexec shared:2658 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2845 2808 0:173 /sys/kernel/domainname /proc/sys/kernel/domainname ro,nosuid,nodev,noexec,relatime shared:2659 - proc proc rw,hidepid=ptraceable
+2846 2808 0:173 /sys/kernel/hostname /proc/sys/kernel/hostname ro,nosuid,nodev,noexec,relatime shared:2660 - proc proc rw,hidepid=ptraceable
+2847 2781 0:174 / /run rw,nosuid,nodev shared:2661 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2848 2847 0:164 /fleetd /run/fleetd rw,nosuid,nodev shared:2662 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2849 2847 0:164 /systemd/container /run/systemd/container ro,nosuid,nodev shared:2663 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2850 2847 0:164 /systemd/private /run/systemd/private rw,nosuid,nodev shared:2664 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2851 2847 0:164 /systemd/resolve /run/systemd/resolve ro,nosuid,nodev shared:2665 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+2852 2847 0:175 / /run/systemd/system ro,nosuid,nodev shared:2666 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
+2853 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/bin /sbin ro,nosuid,relatime,idmapped shared:2667 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2854 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr/lib/fleetd/sys /sys ro,nosuid,noexec,relatime,idmapped shared:2668 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2864 2854 0:147 /bus /sys/bus ro,nosuid,relatime shared:2669 master:2682 - sysfs sysfs rw
+2950 2854 0:147 /class /sys/class ro,nosuid,relatime shared:2670 master:2682 - sysfs sysfs rw
+3359 2854 0:147 /devices /sys/devices ro,nosuid,relatime shared:2671 master:2682 - sysfs sysfs rw
+3423 3359 0:46 /sys/devices/system/cpu /sys/devices/system/cpu ro,nosuid,nodev,relatime shared:2672 master:2691 - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other
+3429 2854 0:147 /firmware/devicetree /sys/firmware/devicetree ro,nosuid,relatime shared:3392 master:2682 - sysfs sysfs rw
+3511 2854 0:147 /firmware/dmi /sys/firmware/dmi ro,nosuid,relatime shared:3393 master:2682 - sysfs sysfs rw
+3512 2854 0:147 /hypervisor /sys/hypervisor ro,nosuid,relatime shared:3394 master:2682 - sysfs sysfs rw
+3513 2854 0:147 /kernel/mm /sys/kernel/mm ro,nosuid,relatime shared:3395 master:2682 - sysfs sysfs rw
+3514 2854 0:147 /module /sys/module ro,nosuid,relatime shared:3396 master:2682 - sysfs sysfs rw
+3515 2781 0:176 / /tmp rw,nosuid,nodev shared:3397 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
+3516 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/usr /usr ro,nosuid,relatime,idmapped shared:3398 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+3517 3516 0:164 /systemd/inaccessible/dir /usr/lib/modules ro,nosuid,nodev,noexec shared:3399 master:2692 - tmpfs tmpfs rw,size=799832k,nr_inodes=819200,mode=755,uid=1074266113,gid=1074266113,inode64
+3518 3516 0:177 / /usr/local ro,nosuid,nodev shared:3400 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,uid=1074266113,gid=1074266113,inode64
+3519 2781 253:1 /var/lib/incus/storage-pools/default/containers/c1/rootfs/var/lib/fleetd /var/lib/fleetd rw,nosuid,relatime,idmapped shared:3401 master:2579 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30

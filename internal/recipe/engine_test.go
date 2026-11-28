@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1351,7 +1352,7 @@ func TestHostSystem(t *testing.T) {
 	}
 	// The helper is played by the runner: on its command line it takes the snapshot of root.
 	var calls []string
-	helperFails := false
+	helperFails, useraddFails := false, false
 	const binary = "/usr/lib/fleetd/fleetd"
 	snapArgv := strings.Join(snapshot.Argv("/usr/bin/systemd-run", binary), " ")
 	s, err := newHostSystem(root, binary, func(_ context.Context, argv []string) ([]byte, int, error) {
@@ -1367,6 +1368,8 @@ func TestHostSystem(t *testing.T) {
 				t.Fatal(err)
 			}
 			return nil, 0, snapshot.Write(filepath.Join(root, snapshot.Dir), snap)
+		case useraddFails && strings.Contains(line, "/usr/sbin/useradd"):
+			return nil, 1, nil
 		case argv[1] == "is-enabled":
 			return []byte("disabled\n"), 1, nil
 		}
@@ -1411,9 +1414,10 @@ func TestHostSystem(t *testing.T) {
 	if on || !act {
 		t.Fatal("unit state misread")
 	}
-	// useradd keeps CAP_CHOWN alone. Drop-ins add to a capability set, so none may name more.
-	if all := strings.Join(AccountUnitSandbox, "\n"); !strings.Contains(all, "CapabilityBoundingSet=CAP_CHOWN\n") ||
-		strings.Count(all, "CAP_") != 1 {
+	// useradd keeps CAP_CHOWN, and the marker that puts it out of the daemon's reach, and nothing
+	// else. Drop-ins add to a capability set, so none may name more.
+	if all := strings.Join(AccountUnitSandbox, "\n"); !strings.Contains(all, "CapabilityBoundingSet=CAP_CHOWN "+snapshot.MarkerCap+"\n") ||
+		strings.Count(all, "CAP_") != 2 {
 		t.Fatalf("useradd capabilities: %v", AccountUnitSandbox)
 	}
 	props := ""
@@ -1463,6 +1467,13 @@ func TestHostSystem(t *testing.T) {
 	if fmt.Sprint(calls) != "[/usr/bin/systemctl link -- "+p+"]" {
 		t.Fatalf("link: %v", calls)
 	}
+	// useradd's unit failing is CreateAccount failing, and nothing is refreshed after it.
+	useraddFails = true
+	calls = nil
+	if err := s.CreateAccount(ctx, "fleet-x", "/var/lib/fleet/x"); err == nil || len(calls) != 1 {
+		t.Fatalf("a failing useradd: %v, calls %v", err, calls)
+	}
+	useraddFails = false
 	// A helper that fails leaves no snapshot, so nothing is looked up from an old one.
 	helperFails = true
 	if err := s.Refresh(ctx); err == nil {
@@ -1494,5 +1505,160 @@ func TestNoTempFilesLeft(t *testing.T) {
 	sort.Strings(names)
 	if len(names) != 0 {
 		t.Fatalf("temporary files left: %v", names)
+	}
+}
+
+// TestUnitPinned changes the unit file just before each time the daemon checks it against the
+// recipe, which is just before each call that has systemd read it (link, reload, enable,
+// restart): the step fails with unit_changed and systemd is not asked to do anything more.
+func TestUnitPinned(t *testing.T) {
+	p, _ := unitPath("web", "fleet-web.service")
+	for _, second := range []bool{false, true} {
+		for n := 1; ; n++ {
+			r := newRig(t)
+			if second {
+				if _, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues)); rerr != nil {
+					t.Fatal(rerr)
+				}
+				// Not running: the second apply restarts it, so it checks the file there too.
+				r.sys.active["fleet-web.service"] = false
+			}
+			pins, mark := 0, -1
+			hook := func(point string) {
+				if point != "pin" {
+					return
+				}
+				if pins++; pins == n {
+					mark = len(r.events)
+					f := filepath.Join(r.root, p)
+					b, err := os.ReadFile(f)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The same size, mode and owner: only the content tells.
+					b[len(b)-2] ^= 1
+					if err := os.WriteFile(f, b, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			res, rerr := r.apply(r.engine(hook), r.args(encode(t, webRecipe(1)), goodValues))
+			if mark < 0 {
+				if rerr != nil || n < 3 {
+					t.Fatalf("second=%v: only %d checks: %v", second, n-1, rerr)
+				}
+				break
+			}
+			if rerr == nil || rerr.Message != proto.RecipeStepFailed {
+				t.Fatalf("second=%v check %d: %v %s", second, n, rerr, statuses(res))
+			}
+			last := res.Steps[len(res.Steps)-1]
+			if last.Error != "unit_changed" {
+				t.Fatalf("second=%v check %d: %+v", second, n, last)
+			}
+			if after := r.events[mark:]; len(after) != 0 {
+				t.Fatalf("second=%v check %d: systemd was asked %v after the change", second, n, after)
+			}
+			// The next apply writes the file again and goes on.
+			if res, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues)); rerr != nil || !res.Done {
+				t.Fatalf("second=%v check %d: rerun %v", second, n, rerr)
+			}
+		}
+	}
+}
+
+// TestUnitPinnedMissing: a unit file removed or replaced by a link after it was written is not
+// handed to systemd either.
+func TestUnitPinnedMissing(t *testing.T) {
+	p, _ := unitPath("web", "fleet-web.service")
+	for _, how := range []string{"remove", "link", "chmod"} {
+		r := newRig(t)
+		done := false
+		hook := func(point string) {
+			if point != "pin" || done {
+				return
+			}
+			done = true
+			f := filepath.Join(r.root, p)
+			switch how {
+			case "remove":
+				os.Remove(f)
+			case "link":
+				os.Rename(f, f+".x")
+				os.Symlink(f+".x", f)
+			case "chmod":
+				os.Chmod(f, 0o664)
+			}
+		}
+		res, rerr := r.apply(r.engine(hook), r.args(encode(t, webRecipe(1)), goodValues))
+		if rerr == nil || indexOf(r.events, "link "+p) >= 0 {
+			t.Fatalf("%s: %v %v", how, rerr, r.events)
+		}
+		if w := res.Steps[len(res.Steps)-1].Error; w != "unit_changed" && w != "symlink" {
+			t.Fatalf("%s: %s", how, w)
+		}
+	}
+}
+
+// TestSandboxLostDuringApply: the sandbox is asked again once the apply holds its lock, and
+// before each step. Lost under the lock, the apply is refused before the seq is spent; lost
+// before a step, the apply stops there and nothing more is changed.
+func TestSandboxLostDuringApply(t *testing.T) {
+	steps := len(webRecipe(1).Steps)
+	// Calls: 1 before the lock, 2 under it, then one before each step.
+	for fail := 2; fail <= steps+2; fail++ {
+		r := newRig(t)
+		cfg := r.engine(nil).cfg
+		calls := 0
+		cfg.Sandboxed = func() bool { calls++; return calls < fail }
+		e := NewEngine(cfg)
+		data, rerr := e.Apply(context.Background(), Request{Seq: 5, Args: r.args(encode(t, webRecipe(1)), goodValues)}, nil)
+		if fail == 2 {
+			refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
+			if b, _ := r.dir.ReadRecipeState(); b != nil || r.sys.refreshes != 0 {
+				t.Fatalf("refused under the lock, yet state %s, %d snapshots", b, r.sys.refreshes)
+			}
+			r.untouched()
+			continue
+		}
+		if rerr == nil || rerr.Code != proto.ErrCodeFailed || rerr.Message != proto.RecipeUnsupported {
+			t.Fatalf("lost before step %d: %+v", fail-3, rerr)
+		}
+		var res proto.RecipeApplyResult
+		if err := json.Unmarshal(data, &res); err != nil || len(res.Steps) != fail-3 || res.Done {
+			t.Fatalf("lost before step %d: ran %d steps (%s)", fail-3, len(res.Steps), data)
+		}
+		if calls != fail {
+			t.Fatalf("asked %d times", calls)
+		}
+	}
+}
+
+// TestMarkerKept: systemd takes some capabilities out of the bounding set for some directives,
+// and does so after CapabilityBoundingSet. The snapshot helper and useradd's unit both hold
+// snapshot.MarkerCap to keep the daemon out, so no directive of either may take it. The helper
+// checks it got the marker when it runs; useradd's unit has the same such directives as the
+// helper's, so a helper that runs means useradd's unit kept the marker too.
+func TestMarkerKept(t *testing.T) {
+	strips := map[string][]string{
+		"ProtectClock=yes":         {"CAP_SYS_TIME", "CAP_WAKE_ALARM"},
+		"ProtectKernelModules=yes": {"CAP_SYS_MODULE"},
+		"ProtectKernelLogs=yes":    {"CAP_SYSLOG"},
+		"PrivateDevices=yes":       {"CAP_MKNOD", "CAP_SYS_RAWIO"},
+	}
+	stripping := func(props []string) []string {
+		var out []string
+		for _, p := range props {
+			if caps, ok := strips[p]; ok {
+				out = append(out, p)
+				if slices.Contains(caps, snapshot.MarkerCap) {
+					t.Errorf("%s takes %s out", p, snapshot.MarkerCap)
+				}
+			}
+		}
+		return out
+	}
+	if h, a := stripping(snapshot.Sandbox), stripping(AccountUnitSandbox); !slices.Equal(h, a) {
+		t.Errorf("the helper's unit has %v, useradd's %v", h, a)
 	}
 }

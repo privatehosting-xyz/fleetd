@@ -1,60 +1,49 @@
-2019 776 0:149 / / ro,nosuid,nodev shared:3209 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
-2020 2019 253:1 /usr/bin /bin ro,nosuid,relatime shared:3210 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-2021 2019 0:164 / /dev ro,nosuid,noexec shared:3211 - tmpfs tmpfs rw,size=4096k,nr_inodes=65536,mode=755,inode64
-2022 2021 0:26 / /dev/pts rw,nosuid,noexec,relatime shared:3212 master:3 - devpts devpts rw,gid=5,mode=620,ptmxmode=000
-2023 2021 0:29 / /dev/shm rw,nosuid,nodev shared:3213 master:4 - tmpfs tmpfs rw,inode64
-2040 2021 0:22 / /dev/mqueue rw,nosuid,nodev,noexec,relatime shared:3214 master:17 - mqueue mqueue rw
-2805 2021 0:35 / /dev/hugepages rw,nosuid,nodev,relatime shared:3215 master:15 - hugetlbfs hugetlbfs rw,pagesize=2M
-2849 2019 253:1 /etc/ca-certificates /etc/ca-certificates ro,nosuid,relatime shared:3216 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-2907 2019 253:1 /etc/fleet /etc/fleet rw,nosuid,relatime shared:3217 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-2913 2019 253:1 /etc/fleetd /etc/fleetd ro,nosuid,relatime shared:3218 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3379 2019 253:1 /etc/gai.conf /etc/gai.conf ro,nosuid,relatime shared:3219 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3380 2019 253:1 /etc/host.conf /etc/host.conf ro,nosuid,relatime shared:3220 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3381 2019 253:1 /etc/hosts /etc/hosts ro,nosuid,relatime shared:3221 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3382 2019 253:1 /etc/ld.so.cache /etc/ld.so.cache ro,nosuid,relatime shared:3222 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3383 2019 253:1 /usr/share/zoneinfo/Etc/UTC /etc/localtime ro,nosuid,relatime shared:3223 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3384 2019 253:1 /etc/nsswitch.conf /etc/nsswitch.conf ro,nosuid,relatime shared:3224 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3385 2019 253:1 /usr/lib/os-release /etc/os-release ro,nosuid,relatime shared:3225 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3386 2019 0:27 /systemd/resolve/stub-resolv.conf /etc/resolv.conf ro,nosuid,nodev,noexec,relatime shared:3226 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3387 2019 253:1 /etc/ssl/certs /etc/ssl/certs ro,nosuid,relatime shared:3227 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3388 2019 253:1 /usr/lib /lib ro,nosuid,relatime shared:3228 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3389 2019 253:1 /opt/fleet /opt/fleet rw,nosuid,relatime shared:3229 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3390 2019 0:25 / /proc ro,nosuid,nodev,noexec,relatime shared:3230 master:13 - proc proc rw
-3391 3390 0:34 / /proc/sys/fs/binfmt_misc rw,nosuid,relatime shared:3231 master:14 - autofs systemd-1 rw,fd=32,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=4258
-3392 3391 0:37 / /proc/sys/fs/binfmt_misc rw,nosuid,nodev,noexec,relatime shared:3232 master:48 - binfmt_misc binfmt_misc rw
-3393 3390 0:25 /acpi /proc/acpi ro,nosuid,nodev,noexec,relatime shared:3233 master:13 - proc proc rw
-3394 3390 0:25 /bus /proc/bus ro,nosuid,nodev,noexec,relatime shared:3234 master:13 - proc proc rw
-3395 3390 0:25 /fs /proc/fs ro,nosuid,nodev,noexec,relatime shared:3235 master:13 - proc proc rw
-3396 3390 0:25 /irq /proc/irq ro,nosuid,nodev,noexec,relatime shared:3236 master:13 - proc proc rw
-3397 3390 0:27 /systemd/inaccessible/reg /proc/kallsyms ro,nosuid,nodev,noexec,relatime shared:3237 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3398 3390 0:27 /systemd/inaccessible/reg /proc/kcore ro,nosuid,nodev,noexec,relatime shared:3238 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3399 3390 0:27 /systemd/inaccessible/reg /proc/kmsg ro,nosuid,nodev,noexec,relatime shared:3239 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3400 3390 0:25 /latency_stats /proc/latency_stats ro,nosuid,nodev,noexec,relatime shared:3240 master:13 - proc proc rw
-3401 3390 0:25 /scsi /proc/scsi ro,nosuid,nodev,noexec,relatime shared:3241 master:13 - proc proc rw
-3402 3390 0:25 /sys /proc/sys ro,nosuid,nodev,noexec,relatime shared:3242 master:13 - proc proc rw
-3403 3402 0:34 / /proc/sys/fs/binfmt_misc rw,nosuid,relatime shared:3243 master:14 - autofs systemd-1 rw,fd=32,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=4258
-3404 3403 0:37 / /proc/sys/fs/binfmt_misc ro,nosuid,nodev,noexec,relatime shared:3244 master:48 - binfmt_misc binfmt_misc rw
-3405 3390 0:25 /sysrq-trigger /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime shared:3245 master:13 - proc proc rw
-3406 2019 0:165 / /run rw,nosuid,relatime shared:3246 - tmpfs tmpfs rw,inode64
-3407 3406 0:27 /fleetd /run/fleetd rw,nosuid,nodev,noexec,relatime shared:3247 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3408 3406 0:27 /systemd/propagate/fleetd.service /run/systemd/incoming ro,nosuid,nodev,noexec,relatime master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3409 3406 0:27 /systemd/private /run/systemd/private rw,nosuid,nodev,noexec,relatime shared:3249 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3410 3406 0:27 /systemd/resolve /run/systemd/resolve ro,nosuid,nodev,noexec,relatime shared:3250 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3411 3406 0:166 / /run/systemd/system ro,nosuid,nodev shared:3251 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
-3412 2019 253:1 /usr/sbin /sbin ro,nosuid,relatime shared:3252 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3413 2019 0:24 / /sys ro,nosuid,nodev,noexec,relatime shared:3253 master:7 - sysfs sysfs rw
-3414 3413 0:28 / /sys/firmware/efi/efivars ro,nosuid,nodev,noexec,relatime shared:3254 master:8 - efivarfs efivarfs rw
-3415 3413 0:6 / /sys/kernel/security ro,nosuid,nodev,noexec,relatime shared:3255 master:9 - securityfs securityfs rw
-3416 3413 0:31 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime shared:3256 master:10 - cgroup2 cgroup2 rw
-3417 3413 0:32 / /sys/fs/pstore ro,nosuid,nodev,noexec,relatime shared:3258 master:11 - pstore pstore rw
-3418 3413 0:33 / /sys/fs/bpf ro,nosuid,nodev,noexec,relatime shared:3259 master:12 - bpf bpf rw,mode=700
-3419 3413 0:7 / /sys/kernel/debug ro,nosuid,nodev,noexec,relatime shared:3260 master:16 - debugfs debugfs rw
-3420 3413 0:12 / /sys/kernel/tracing ro,nosuid,nodev,noexec,relatime shared:3261 master:18 - tracefs tracefs rw
-3421 3413 0:36 / /sys/fs/fuse/connections ro,nosuid,nodev,noexec,relatime shared:3262 master:19 - fusectl fusectl rw
-3422 3413 0:23 / /sys/kernel/config ro,nosuid,nodev,noexec,relatime shared:3263 master:20 - configfs configfs rw
-3423 3416 0:31 /system.slice/fleetd.service/memory.pressure /sys/fs/cgroup/system.slice/fleetd.service/memory.pressure rw,nosuid,nodev,noexec,relatime shared:3257 master:10 - cgroup2 cgroup2 rw
-3424 2019 0:167 / /tmp rw,nosuid,nodev shared:3264 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
-3425 2019 253:1 /usr /usr ro,nosuid,relatime shared:3265 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
-3426 3425 0:27 /systemd/inaccessible/dir /usr/lib/modules ro,nosuid,nodev,noexec,relatime shared:3266 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
-3427 3425 0:168 / /usr/local ro,nosuid,nodev shared:3267 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
-3428 2019 253:1 /var/lib/fleetd /var/lib/fleetd rw,nosuid,relatime shared:3268 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1951 414 0:108 / / ro,nosuid,nodev shared:1755 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
+1952 1951 253:1 /usr/bin /bin ro,nosuid,relatime shared:1794 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1953 1951 0:137 / /dev ro,nosuid,noexec shared:1795 - tmpfs tmpfs rw,size=4096k,nr_inodes=65536,mode=755,inode64
+1954 1953 0:26 / /dev/pts rw,nosuid,noexec,relatime shared:1796 master:3 - devpts devpts rw,gid=5,mode=620,ptmxmode=000
+1955 1953 0:29 / /dev/shm rw,nosuid,nodev shared:1797 master:4 - tmpfs tmpfs rw,inode64
+1956 1953 0:22 / /dev/mqueue rw,nosuid,nodev,noexec,relatime shared:1798 master:17 - mqueue mqueue rw
+1957 1953 0:35 / /dev/hugepages rw,nosuid,nodev,relatime shared:1799 master:15 - hugetlbfs hugetlbfs rw,pagesize=2M
+1958 1951 253:1 /etc/ca-certificates /etc/ca-certificates ro,nosuid,relatime shared:1800 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1968 1951 253:1 /etc/fleet /etc/fleet rw,nosuid,relatime shared:1846 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1982 1951 253:1 /etc/fleetd /etc/fleetd ro,nosuid,relatime shared:1847 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1983 1951 253:1 /etc/gai.conf /etc/gai.conf ro,nosuid,relatime shared:1848 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1984 1951 253:1 /etc/host.conf /etc/host.conf ro,nosuid,relatime shared:1850 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1985 1951 253:1 /etc/hosts /etc/hosts ro,nosuid,relatime shared:1851 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1986 1951 253:1 /etc/ld.so.cache /etc/ld.so.cache ro,nosuid,relatime shared:1852 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1987 1951 253:1 /usr/share/zoneinfo/Etc/UTC /etc/localtime ro,nosuid,relatime shared:1853 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1988 1951 253:1 /etc/nsswitch.conf /etc/nsswitch.conf ro,nosuid,relatime shared:1854 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1989 1951 253:1 /usr/lib/os-release /etc/os-release ro,nosuid,relatime shared:1855 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1990 1951 0:27 /systemd/resolve/stub-resolv.conf /etc/resolv.conf ro,nosuid,nodev,noexec,relatime shared:1856 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+1991 1951 253:1 /etc/ssl/certs /etc/ssl/certs ro,nosuid,relatime shared:1857 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1992 1951 253:1 /usr/lib /lib ro,nosuid,relatime shared:1858 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1993 1951 253:1 /opt/fleet /opt/fleet rw,nosuid,relatime shared:1859 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+1994 1951 0:138 / /proc ro,nosuid,nodev,noexec,relatime shared:1860 - proc proc rw,hidepid=ptraceable
+1995 1994 0:37 / /proc/sys/fs/binfmt_misc ro,nosuid,nodev,noexec,relatime shared:1861 master:48 - binfmt_misc binfmt_misc rw
+1996 1994 0:27 /systemd/inaccessible/reg /proc/kallsyms ro,nosuid,nodev,noexec,relatime shared:1862 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+1997 1994 0:27 /systemd/inaccessible/reg /proc/kcore ro,nosuid,nodev,noexec,relatime shared:1863 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+1998 1994 0:27 /systemd/inaccessible/reg /proc/kmsg ro,nosuid,nodev,noexec,relatime shared:1864 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+1999 1994 0:138 /sys/kernel/domainname /proc/sys/kernel/domainname ro,nosuid,nodev,noexec,relatime shared:1865 - proc proc rw,hidepid=ptraceable
+2000 1994 0:138 /sys/kernel/hostname /proc/sys/kernel/hostname ro,nosuid,nodev,noexec,relatime shared:1866 - proc proc rw,hidepid=ptraceable
+2001 1951 0:139 / /run rw,nosuid,relatime shared:1867 - tmpfs tmpfs rw,inode64
+2002 2001 0:27 /fleetd /run/fleetd rw,nosuid,nodev,noexec,relatime shared:1868 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+2003 2001 0:27 /systemd/propagate/fleetd.service /run/systemd/incoming ro,nosuid,nodev,noexec,relatime master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+2004 2001 0:27 /systemd/private /run/systemd/private rw,nosuid,nodev,noexec,relatime shared:1870 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+2005 2001 0:27 /systemd/resolve /run/systemd/resolve ro,nosuid,nodev,noexec,relatime shared:1871 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+2006 2001 0:140 / /run/systemd/system ro,nosuid,nodev shared:1872 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
+2007 1951 253:1 /usr/sbin /sbin ro,nosuid,relatime shared:1873 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2008 1951 253:1 /usr/lib/fleetd/sys /sys ro,nosuid,noexec,relatime shared:1874 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2009 2008 0:24 /bus /sys/bus ro,nosuid,nodev,noexec,relatime shared:1875 master:7 - sysfs sysfs rw
+2010 2008 0:24 /class /sys/class ro,nosuid,nodev,noexec,relatime shared:1876 master:7 - sysfs sysfs rw
+2011 2008 0:24 /devices /sys/devices ro,nosuid,nodev,noexec,relatime shared:1877 master:7 - sysfs sysfs rw
+2012 2008 0:24 /firmware/devicetree /sys/firmware/devicetree ro,nosuid,nodev,noexec,relatime shared:1878 master:7 - sysfs sysfs rw
+2013 2008 0:24 /firmware/dmi /sys/firmware/dmi ro,nosuid,nodev,noexec,relatime shared:1879 master:7 - sysfs sysfs rw
+2014 2008 0:24 /hypervisor /sys/hypervisor ro,nosuid,nodev,noexec,relatime shared:1880 master:7 - sysfs sysfs rw
+2015 2008 0:24 /kernel/mm /sys/kernel/mm ro,nosuid,nodev,noexec,relatime shared:1881 master:7 - sysfs sysfs rw
+2016 2008 0:24 /module /sys/module ro,nosuid,nodev,noexec,relatime shared:1882 master:7 - sysfs sysfs rw
+2017 1951 0:141 / /tmp rw,nosuid,nodev shared:1883 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
+2018 1951 253:1 /usr /usr ro,nosuid,relatime shared:1884 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30
+2019 2018 0:27 /systemd/inaccessible/dir /usr/lib/modules ro,nosuid,nodev,noexec,relatime shared:1885 master:5 - tmpfs tmpfs rw,size=399916k,mode=755,inode64
+2020 2018 0:142 / /usr/local ro,nosuid,nodev shared:1886 - tmpfs tmpfs rw,size=399916k,nr_inodes=409600,mode=755,inode64
+2021 1951 253:1 /var/lib/fleetd /var/lib/fleetd rw,nosuid,relatime shared:1887 master:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30

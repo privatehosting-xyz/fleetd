@@ -478,7 +478,24 @@ func (o *Options) writeBinary(src []byte) error {
 	if err := o.mkdir(filepath.Dir(o.Layout.Binary), 0o755, "root"); err != nil {
 		return err
 	}
-	return o.write(o.Layout.Binary, src, 0o755, "root")
+	if err := o.write(o.Layout.Binary, src, 0o755, "root"); err != nil {
+		return err
+	}
+	if o.Layout.OS != "linux" {
+		return nil
+	}
+	// The skeleton the full sandbox binds at /sys (see sandboxConf). Uninstall removes it with
+	// the binary's directory.
+	sk := o.Layout.SysSkeleton()
+	if err := o.mkdir(sk, 0o755, "root"); err != nil {
+		return err
+	}
+	for _, d := range sysSkeletonDirs {
+		if err := o.mkdir(filepath.Join(sk, d), 0o755, "root"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // makeRecipeDirs makes the directories recipes write into, 0755 root, recording each one it

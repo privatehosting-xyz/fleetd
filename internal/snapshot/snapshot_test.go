@@ -148,7 +148,7 @@ func TestRefresh(t *testing.T) {
 	// The helper's command line is fixed and ends with the bare subcommand.
 	a := argvs[0]
 	if !strings.HasPrefix(a, "/usr/bin/systemd-run --quiet --collect --no-ask-password --service-type=oneshot --unit="+Unit+" ") ||
-		!strings.HasSuffix(a, " --property=UMask=0077 -- /usr/lib/fleetd/fleetd snapshot") || !strings.Contains(a, "--property=CapabilityBoundingSet= ") {
+		!strings.HasSuffix(a, " --property=UMask=0077 -- /usr/lib/fleetd/fleetd snapshot") || !strings.Contains(a, "--property=CapabilityBoundingSet=CAP_BLOCK_SUSPEND ") {
 		t.Fatalf("argv %s", a)
 	}
 	// A helper that wrote nothing is not taken for one that did: the old file is gone first.
@@ -164,5 +164,33 @@ func TestRefresh(t *testing.T) {
 	run = func(context.Context, []string) (int, error) { return 0, errors.New("no systemd-run") }
 	if _, err := Refresh(context.Background(), run, "/usr/bin/systemd-run", "/x", dir); err == nil {
 		t.Fatal("a helper that did not start was taken")
+	}
+}
+
+func TestCheckHelper(t *testing.T) {
+	ok := "Name:\tfleetd\nCapInh:\t0000000000000000\nCapPrm:\t0000001000000000\nCapEff:\t0000001000000000\nCapBnd:\t0000001000000000\nNoNewPrivs:\t1\n"
+	if err := CheckHelper([]byte(ok)); err != nil {
+		t.Fatal(err)
+	}
+	// The helper's sandbox names the marker and nothing else.
+	if all := strings.Join(Sandbox, "\n"); strings.Count(all, "CAP_") != 1 || !strings.Contains(all, "CapabilityBoundingSet="+MarkerCap+"\n") {
+		t.Fatalf("helper capabilities: %v", Sandbox)
+	}
+	for name, st := range map[string]string{
+		// No capability at all: the daemon, holding CAP_CHOWN, could reach it.
+		"none": strings.ReplaceAll(ok, "0000001000000000", "0000000000000000"),
+		// CAP_CHOWN alone: a subset of the daemon's.
+		"chown": strings.ReplaceAll(ok, "0000001000000000", "0000000000000001"),
+		// More than the marker: a drop-in added to it.
+		"more":      strings.ReplaceAll(ok, "0000001000000000", "0000001000000001"),
+		"all":       strings.ReplaceAll(ok, "0000001000000000", "000001ffffffffff"),
+		"eff only":  strings.Replace(ok, "CapPrm:\t0000001000000000", "CapPrm:\t0000001000000001", 1),
+		"no nnp":    strings.Replace(ok, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1),
+		"no fields": "Name:\tfleetd\n",
+		"empty":     "",
+	} {
+		if CheckHelper([]byte(st)) == nil {
+			t.Errorf("%s: taken", name)
+		}
 	}
 }

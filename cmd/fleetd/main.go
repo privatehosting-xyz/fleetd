@@ -77,6 +77,8 @@ type env struct {
 	openSelf func() (*os.File, error)
 	// readProc reads a file of /proc/self ("status", "mountinfo"); nil means the real one.
 	readProc func(name string) ([]byte, error)
+	// noDump makes the snapshot helper not dumpable; nil means the real one.
+	noDump func() error
 }
 
 // facts gathers the facts. helper says the mounts are measured by the snapshot helper: the full
@@ -357,6 +359,24 @@ func (e *env) sandbox() string {
 func (e *env) snapshot(args []string) int {
 	if len(args) != 0 || e.goos != "linux" {
 		return e.fail(exitUsage, "fleetd snapshot takes no argument and is run by the daemon on Linux")
+	}
+	nd := e.noDump
+	if nd == nil {
+		nd = noDump
+	}
+	if err := nd(); err != nil {
+		return e.fail(exitFail, "snapshot: %v", err)
+	}
+	read := e.readProc
+	if read == nil {
+		read = func(name string) ([]byte, error) { return os.ReadFile("/proc/self/" + name) }
+	}
+	status, err := read("status")
+	if err == nil {
+		err = snapshot.CheckHelper(status)
+	}
+	if err != nil {
+		return e.fail(exitFail, "%v", err)
 	}
 	l := install.Linux
 	pol, err := e.loadPolicy(l.PolicyFile)

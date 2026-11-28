@@ -36,7 +36,12 @@ func TestCheckSandboxFixtures(t *testing.T) {
 
 // A mount line for point, read-only or not, of a given file system type.
 func mountLine(point, opts, fstype string) string {
-	return "9001 1 0:99 / " + point + " " + opts + " shared:1 - " + fstype + " none rw\n"
+	return superLine(point, opts, fstype, "rw")
+}
+
+// superLine is mountLine with the file system's own options.
+func superLine(point, opts, fstype, super string) string {
+	return "9001 1 0:99 / " + point + " " + opts + " shared:1 - " + fstype + " none " + super + "\n"
 }
 
 func TestCheckSandboxMounts(t *testing.T) {
@@ -62,6 +67,25 @@ func TestCheckSandboxMounts(t *testing.T) {
 		{"etc shadow", mountLine("/etc/shadow", "ro", "ext4"), ""},
 		{"rw proc", mountLine("/proc", "rw", "proc"), ""},
 		{"rw cgroup root", mountLine("/sys/fs/cgroup", "rw", "cgroup2"), ""},
+		// /proc must be a procfs of its own that shows only the processes the daemon may trace.
+		{"proc shows all", superLine("/proc", "ro", "proc", "rw"), ""},
+		{"proc invisible", superLine("/proc", "ro", "proc", "rw,hidepid=invisible"), ""},
+		{"proc not proc", superLine("/proc", "ro", "tmpfs", "rw,hidepid=ptraceable"), ""},
+		{"proc ptraceable again", superLine("/proc", "ro", "proc", "rw,hidepid=ptraceable"), proto.SandboxFull},
+		{"rw binfmt_misc", mountLine("/proc/sys/fs/binfmt_misc", "rw", "binfmt_misc"), ""},
+		{"rw under proc", mountLine("/proc/sys/kernel/x", "rw", "proc"), ""},
+		{"ro lxcfs under proc", mountLine("/proc/meminfo", "ro", "fuse.lxcfs"), proto.SandboxFull},
+		// /sys must be the skeleton, with nothing on it but the read-only trees facts read.
+		{"host sysfs", mountLine("/sys", "ro", "sysfs"), ""},
+		{"rw skeleton", mountLine("/sys", "rw", "ext4"), ""},
+		{"efivarfs", mountLine("/sys/firmware/efi/efivars", "ro", "efivarfs"), ""},
+		{"rw efivarfs", mountLine("/sys/firmware/efi/efivars", "rw", "efivarfs"), ""},
+		{"bpffs", mountLine("/sys/fs/bpf", "rw", "bpf"), ""},
+		{"configfs", mountLine("/sys/kernel/config", "rw", "configfs"), ""},
+		{"debugfs", mountLine("/sys/kernel/debug", "ro", "debugfs"), ""},
+		{"rw under devices", mountLine("/sys/devices/virtual/x", "rw", "sysfs"), ""},
+		{"rw devices", mountLine("/sys/devices", "rw", "sysfs"), ""},
+		{"ro lxcfs cpus", mountLine("/sys/devices/system/cpu", "ro", "fuse.lxcfs"), proto.SandboxFull},
 		{"root not tmpfs", mountLine("/", "ro", "ext4"), ""},
 		{"root rw", mountLine("/", "rw", "tmpfs"), ""},
 		{"space escaped", mountLine(`/srv/a\040b`, "ro", "ext4"), ""},
