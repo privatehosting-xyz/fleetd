@@ -79,6 +79,22 @@ if [ "$1 $2" = "release create" ]; then
 	[ ! -f "$s/fail-create" ] || { rm -f "$r/assets/install.sh"; echo "upload failed" >&2; exit 1; }
 	exit 0
 fi
+if [ "$1 $2" = "release download" ]; then
+	id=$(find_tag "$3") || { echo "release not found" >&2; exit 1; }
+	shift 3
+	pat= dir=
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--pattern) pat=$2; shift 2 ;;
+		--dir) dir=$2; shift 2 ;;
+		--repo) shift 2 ;;
+		*) echo "fake gh: unexpected download $1" >&2; exit 2 ;;
+		esac
+	done
+	[ -f "$s/rel/$id/assets/$pat" ] || { echo "no assets match the file pattern" >&2; exit 1; }
+	cp "$s/rel/$id/assets/$pat" "$dir/"
+	exit 0
+fi
 [ "$1" = api ] || { echo "fake gh: unexpected $*" >&2; exit 2; }
 shift
 method=GET path= jq= draft= latest=
@@ -227,10 +243,12 @@ said() { grep -q -- "$1" "$work/run.out"; }
 called() { grep -q -- "$1" "$s/log"; }
 changed_nothing() { ! called "release create" && ! called "-X PATCH" && ! called "-X DELETE"; }
 latest_is() { [ "$(cat "$s/latest" 2> /dev/null)" = "$(basename "$(rel_of "$1")")" ]; }
-# publish_other TAG COMMIT makes a published release of another build, as its own run would.
+# publish_other TAG COMMIT [mutable] makes a published release of another build, as its own run
+# would (with this build's files, which are what its sha256sum.txt lists).
 publish_other() {
 	n=$(($(cat "$s/next") + 1)); printf '%s\n' "$n" > "$s/next"
 	mkdir -p "$s/rel/$n/assets"
+	cp "$work/out/dist/"* "$s/rel/$n/assets/"
 	printf '%s\n' "$1" > "$s/rel/$n/tag"; printf '%04d\n' "$n" > "$s/rel/$n/created"
 	printf '%s\n' "$2" > "$s/tags/$1"
 	[ "${3:-immutable}" != immutable ] || touch "$s/rel/$n/immutable"
@@ -362,6 +380,7 @@ case "\$*" in
 	"$work/bin/gh.real" "\$@" || exit 1
 	printf '%s\n' "$other" > "$s/tip"
 	n=99; mkdir -p "$s/rel/\$n/assets"; printf '%s\n' "$othertag" > "$s/rel/\$n/tag"; printf '0099\n' > "$s/rel/\$n/created"
+	cp "$work/out/dist/"* "$s/rel/\$n/assets/"; touch "$s/rel/\$n/immutable"
 	printf '%s\n' "$other" > "$s/tags/$othertag"
 	exit 0
 	;;
@@ -372,6 +391,41 @@ chmod 0755 "$work/bin/gh"
 run
 check "when the tip moves while publishing, the tip's release ends up latest" eval '[ "$status" -eq 0 ] && published && latest_is "$othertag" && said "marked $othertag as latest"'
 mv "$work/bin/gh.real" "$work/bin/gh"
+# The tip's release is checked in full before it is made latest.
+tip_case() {
+	fresh "$other"
+	publish_other build-old 1111111111111111111111111111111111111111
+	printf '%s\n' "$(basename "$(rel_of build-old)")" > "$s/latest"
+	publish_other "$othertag" "$other" "$@"
+}
+tip_case
+run
+check "a good tip release that is not latest is made latest" eval '[ "$status" -eq 0 ] && published && latest_is "$othertag" && called "release download $othertag"'
+tip_case mutable
+run
+check "a hand-published mutable release of the tip is not made latest" eval '[ "$status" -ne 0 ] && published && latest_is build-old && said "$othertag is published but not immutable; .*latest was left as it is" && ! called "make_latest=true"'
+tip_case
+printf '%s\n' "$commit" > "$s/tags/$othertag"
+run
+check "a tip release whose tag points elsewhere is not made latest" eval '[ "$status" -ne 0 ] && published && latest_is build-old && said "the tag $othertag does not point at $other; latest was left" && ! called "make_latest=true"'
+tip_case
+printf 'sha256:%064d\n' 0 > "$(rel_of "$othertag")/digest-fleetd-darwin-arm64"
+run
+check "a tip release with a file its sha256sum.txt does not list is not made latest" eval '[ "$status" -ne 0 ] && latest_is build-old && said "other files than its sha256sum.txt lists" && ! called "make_latest=true"'
+tip_case
+printf 'not a hash list\n' > "$(rel_of "$othertag")/assets/sha256sum.txt"
+run
+check "a tip release with a bad sha256sum.txt is not made latest" eval '[ "$status" -ne 0 ] && latest_is build-old && said "does not list the five files; latest was left" && ! called "make_latest=true"'
+tip_case
+rm "$(rel_of "$othertag")/assets/sha256sum.txt"
+run
+check "a tip release without sha256sum.txt is not made latest" eval '[ "$status" -ne 0 ] && latest_is build-old && said "downloading sha256sum.txt of $othertag failed" && ! called "make_latest=true"'
+# The same check on the no-op path: a rerun of a published older build.
+tip_case mutable
+publish_other "$tag" "$commit"
+: > "$s/log"
+run
+check "a rerun of a published build does not make a mutable tip release latest" eval '[ "$status" -ne 0 ] && latest_is build-old && changed_nothing'
 
 # Bad input.
 fresh

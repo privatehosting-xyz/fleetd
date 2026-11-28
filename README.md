@@ -149,6 +149,8 @@ left by a run that stopped part way is replaced, and a `build-` tag already poin
 commit stops the run. GitHub's latest release is always the release of the tip of `master`: a
 release is published as latest only if its commit is the tip, and at the end each run hands
 latest to the tip's release if that is published, so an older run never leaves itself as latest.
+Before it does, the tip's release gets the same full check against its own `sha256sum.txt`; if it
+fails, latest is left as it is and the run fails.
 
 Each release has:
 

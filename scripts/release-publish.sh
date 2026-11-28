@@ -51,7 +51,8 @@ fi
 short=$(printf '%s' "$commit" | cut -c 1-12)
 tag=build-$short
 err=$(mktemp)
-trap 'rm -f "$err"' EXIT
+dl=$(mktemp -d)
+trap 'rm -rf "$err" "$err.lines" "$dl"' EXIT
 
 # api ARGS... runs gh api and prints the response. Its status is 0 on success, 4 when GitHub said
 # 404 Not Found, 3 when it said 403 Forbidden, and 1 on any other failure.
@@ -69,45 +70,63 @@ api() {
 	return 1
 }
 
-# The expected assets: each file with its SHA-256, as "sha256:HEX NAME" lines, sorted.
-expected=$(
-	{
-		while read -r h name; do
-			printf 'sha256:%s %s\n' "$h" "${name#\*}"
-		done < dist/sha256sum.txt
-		h=$(sum dist/sha256sum.txt)
-		printf 'sha256:%s sha256sum.txt\n' "${h%% *}"
-	} | LC_ALL=C sort
-)
-[ "$(printf '%s\n' "$expected" | wc -l | tr -d ' ')" -eq 6 ] || die "dist/sha256sum.txt does not list the five files"
+# expected_of FILE prints the assets a release with that sha256sum.txt must have: each file with
+# its SHA-256, and sha256sum.txt itself, as "sha256:HEX NAME" lines, sorted. It fails unless FILE
+# lists exactly the five files, each with a SHA-256.
+expected_of() {
+	: > "$err.lines"
+	while read -r h name; do
+		case $h in
+		'' | *[!0-9a-f]*) return 1 ;;
+		esac
+		[ "${#h}" -eq 64 ] || return 1
+		printf 'sha256:%s %s\n' "$h" "${name#\*}" >> "$err.lines"
+	done < "$1"
+	h=$(sum "$1") || return 1
+	printf 'sha256:%s sha256sum.txt\n' "${h%% *}" >> "$err.lines"
+	lines=$(LC_ALL=C sort "$err.lines")
+	# shellcheck disable=SC2086 # the names are a list
+	[ "$(printf '%s\n' "$lines" | sed 's/^[^ ]* //' | LC_ALL=C sort)" = "$(printf '%s\n' $files | LC_ALL=C sort)" ] || return 1
+	printf '%s\n' "$lines"
+}
+expected=$(expected_of dist/sha256sum.txt) || die "dist/sha256sum.txt does not list the five files"
 
-# verify checks the published release of this build: immutable, tag at COMMIT, exactly these
-# files with these digests.
+# verify TAG COMMIT EXPECTED checks a published release: immutable, its tag a commit ref at
+# COMMIT, and exactly the files in EXPECTED (from expected_of) with those digests. Each failure
+# message ends with $after.
+after=
 verify() {
+	v_tag=$1 v_commit=$2 v_expected=$3
 	rc=0
-	rel=$(api "repos/$repo/releases/tags/$tag") || rc=$?
-	[ "$rc" -eq 0 ] || die "reading the release $tag failed"
-	[ "$(printf '%s' "$rel" | jq -r '.draft')" = false ] || die "$tag is not published"
+	rel=$(api "repos/$repo/releases/tags/$v_tag") || rc=$?
+	[ "$rc" -eq 0 ] || die "reading the release $v_tag failed$after"
+	[ "$(printf '%s' "$rel" | jq -r '.draft')" = false ] || die "$v_tag is not published$after"
 	[ "$(printf '%s' "$rel" | jq -r '.immutable')" = true ] ||
-		die "$tag is published but not immutable; turn immutable releases on for this repository"
+		die "$v_tag is published but not immutable; turn immutable releases on for this repository$after"
 	got=$(printf '%s' "$rel" | jq -r '.assets[] | "\(.digest) \(.name)"' | LC_ALL=C sort)
-	if [ "$got" != "$expected" ]; then
-		printf 'expected:\n%s\npublished:\n%s\n' "$expected" "$got" >&2
-		die "$tag is published with other files than this run built; it was left as it is"
+	if [ "$got" != "$v_expected" ]; then
+		printf 'expected:\n%s\npublished:\n%s\n' "$v_expected" "$got" >&2
+		die "$v_tag is published with other files than its sha256sum.txt lists; it was left as it is$after"
 	fi
 	rc=0
-	ref=$(api "repos/$repo/git/ref/tags/$tag") || rc=$?
-	[ "$rc" -eq 0 ] || die "reading the tag $tag failed"
-	[ "$(printf '%s' "$ref" | jq -r '.object.type + " " + .object.sha')" = "commit $commit" ] ||
-		die "the tag $tag does not point at $commit"
+	ref=$(api "repos/$repo/git/ref/tags/$v_tag") || rc=$?
+	[ "$rc" -eq 0 ] || die "reading the tag $v_tag failed$after"
+	[ "$(printf '%s' "$ref" | jq -r '.object.type + " " + .object.sha')" = "commit $v_commit" ] ||
+		die "the tag $v_tag does not point at $v_commit$after"
 }
 
 # set_latest makes sure GitHub's latest release is the release of the current tip of master, if
-# that commit has a published one. Otherwise latest is left to the run for the tip.
+# that commit has a published one. Otherwise latest is left to the run for the tip. The tip's
+# release is checked in full first, against its own sha256sum.txt; if that fails, latest is left
+# as it is and the run fails.
 set_latest() {
 	rc=0
 	tip=$(api "repos/$repo/commits/master" --jq .sha) || rc=$?
 	[ "$rc" -eq 0 ] || die "reading the tip of master failed"
+	case $tip in
+	'' | *[!0-9a-f]*) die "the tip of master '$tip' is not a commit hash" ;;
+	esac
+	[ "${#tip}" -eq 40 ] || die "the tip of master '$tip' is not a full commit hash"
 	tip_tag=build-$(printf '%s' "$tip" | cut -c 1-12)
 	rc=0
 	tip_rel=$(api "repos/$repo/releases/tags/$tip_tag") || rc=$?
@@ -123,6 +142,18 @@ set_latest() {
 		echo "the tip of master ($tip_tag) is not published yet; latest is left to its run"
 		return 0
 	fi
+	after="; latest was left as it is"
+	if [ "$tip" = "$commit" ]; then
+		tip_expected=$expected
+	else
+		rm -f "$dl/sha256sum.txt"
+		gh release download "$tip_tag" --repo "$repo" --pattern sha256sum.txt --dir "$dl" > /dev/null ||
+			die "downloading sha256sum.txt of $tip_tag failed$after"
+		tip_expected=$(expected_of "$dl/sha256sum.txt") ||
+			die "the sha256sum.txt of $tip_tag does not list the five files$after"
+	fi
+	verify "$tip_tag" "$tip" "$tip_expected"
+	after=
 	tip_id=$(printf '%s' "$tip_rel" | jq -r '.id')
 	rc=0
 	latest=$(api "repos/$repo/releases/latest" --jq .id) || rc=$?
@@ -146,7 +177,7 @@ mine=$(printf '%s' "$all" | jq -r --arg t "$tag" '.[] | select(.tag_name == $t) 
 
 # Already published: check it, leave it alone.
 if printf '%s\n' "$mine" | grep -q ' false$'; then
-	verify
+	verify "$tag" "$commit" "$expected"
 	echo "$tag is already published with these files; nothing to do"
 	set_latest
 	exit 0
@@ -222,6 +253,6 @@ fi
 api -X PATCH "repos/$repo/releases/$ids" -F draft=false -f make_latest=$make_latest > /dev/null ||
 	die "publishing the draft $tag failed; run the workflow again to check or replace it"
 
-verify
+verify "$tag" "$commit" "$expected"
 echo "published $tag"
 set_latest
