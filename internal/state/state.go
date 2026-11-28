@@ -1,0 +1,260 @@
+// Package state keeps the daemon's own files in its state directory: the machine key and what
+// enrollment returned. Every write is atomic (temporary file, fsync, rename, fsync of the
+// directory), so a crash leaves the old file or the new one, never half of either.
+package state
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/privatehosting-xyz/fleetd/proto"
+)
+
+// File names inside the state directory.
+const (
+	KeyFile     = "machine.key"
+	PendingFile = "pending.key"
+	StateFile   = "state.json"
+)
+
+const maxFileBytes = 16 << 10
+
+// ErrNotEnrolled is returned by Load when the machine has not finished enrollment.
+var ErrNotEnrolled = errors.New("not enrolled; run fleetd enroll")
+
+// ErrRemoved is returned by Load when the server removed this machine.
+var ErrRemoved = errors.New("this machine was removed from Fleet; reinstall to enroll it again")
+
+// Dir is a state directory.
+type Dir struct {
+	Path string
+	// SkipModeCheck turns off the permission checks, for tests on file systems that ignore modes.
+	SkipModeCheck bool
+}
+
+// Enrollment is what enrollment returned, kept in StateFile.
+type Enrollment struct {
+	Version  int    `json:"version"`
+	Machine  string `json:"machine"`
+	Name     string `json:"name"`
+	Class    string `json:"class"` // assigned by Fleet
+	Role     string `json:"role"`  // assigned by Fleet
+	URL      string `json:"url"`
+	Identity []byte `json:"identity"` // server identity public key
+	Enrolled int64  `json:"enrolled"` // Unix seconds
+	Removed  bool   `json:"removed,omitempty"`
+}
+
+func (e *Enrollment) check() error {
+	switch {
+	case e.Version != 1:
+		return fmt.Errorf("state: version %d not supported", e.Version)
+	case !proto.ValidID(e.Machine), !proto.ValidName(e.Name), !proto.ValidClass(e.Class), !proto.ValidRole(e.Role):
+		return errors.New("state: bad machine id, name, class or role")
+	case len(e.Identity) != ed25519.PublicKeySize:
+		return errors.New("state: bad identity key")
+	}
+	return proto.CheckServerURL(e.URL)
+}
+
+// IdentityKey returns the pinned server identity key.
+func (e *Enrollment) IdentityKey() ed25519.PublicKey { return ed25519.PublicKey(e.Identity) }
+
+// Load returns the machine key and enrollment. It fails with ErrNotEnrolled or ErrRemoved when the
+// daemon should not connect.
+func (d Dir) Load() (ed25519.PrivateKey, *Enrollment, error) {
+	var e Enrollment
+	data, err := d.read(StateFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, ErrNotEnrolled
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := proto.UnmarshalStrict(data, &e); err != nil {
+		return nil, nil, fmt.Errorf("state: %w", err)
+	}
+	if err := e.check(); err != nil {
+		return nil, nil, err
+	}
+	if e.Removed {
+		return nil, nil, ErrRemoved
+	}
+	key, err := d.readKey(KeyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return key, &e, nil
+}
+
+// PendingKey returns the key for an enrollment in progress, making it the first time. A retry
+// after a crash or a dropped connection reuses the same key, so the server sees the same machine.
+func (d Dir) PendingKey() (ed25519.PrivateKey, error) {
+	k, err := d.readKey(PendingFile)
+	if err == nil {
+		return k, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	_, k, err = ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	enc := base64.StdEncoding.EncodeToString(k.Seed()) + "\n"
+	if err := d.write(PendingFile, []byte(enc), 0o600); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+// Commit finishes enrollment: the pending key becomes the machine key and the state file is
+// written. The state file is written last, so a crash before it leaves the machine not enrolled
+// and the retry still holds the same key.
+func (d Dir) Commit(e *Enrollment) error {
+	if err := e.check(); err != nil {
+		return err
+	}
+	k, err := d.readKey(PendingFile)
+	if err != nil {
+		return fmt.Errorf("state: no pending key: %w", err)
+	}
+	enc := base64.StdEncoding.EncodeToString(k.Seed()) + "\n"
+	if err := d.write(KeyFile, []byte(enc), 0o600); err != nil {
+		return err
+	}
+	if err := d.writeState(e); err != nil {
+		return err
+	}
+	return d.remove(PendingFile)
+}
+
+// MarkRemoved records that the server removed this machine. The key is destroyed.
+func (d Dir) MarkRemoved() error {
+	data, err := d.read(StateFile)
+	if err != nil {
+		return err
+	}
+	var e Enrollment
+	if err := proto.UnmarshalStrict(data, &e); err != nil {
+		return err
+	}
+	e.Removed = true
+	if err := d.writeState(&e); err != nil {
+		return err
+	}
+	return d.remove(KeyFile)
+}
+
+// Enrolled reports whether a state file exists, removed or not.
+func (d Dir) Enrolled() bool {
+	_, err := os.Lstat(filepath.Join(d.Path, StateFile))
+	return err == nil
+}
+
+func (d Dir) writeState(e *Enrollment) error {
+	b, err := proto.Canonical(e)
+	if err != nil {
+		return err
+	}
+	return d.write(StateFile, append(b, '\n'), 0o600)
+}
+
+func (d Dir) readKey(name string) (ed25519.PrivateKey, error) {
+	data, err := d.read(name)
+	if err != nil {
+		return nil, err
+	}
+	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("state: %s is damaged", name)
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+func (d Dir) read(name string) ([]byte, error) {
+	p := filepath.Join(d.Path, name)
+	f, err := os.OpenFile(p, os.O_RDONLY|oNoFollow, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("state: %s is not a regular file", name)
+	}
+	if !d.SkipModeCheck && fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("state: %s must not be readable by group or others", name)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxFileBytes {
+		return nil, fmt.Errorf("state: %s is too large", name)
+	}
+	return data, nil
+}
+
+func (d Dir) write(name string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(d.Path, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(d.Path, "."+name+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(d.Path, name)); err != nil {
+		return err
+	}
+	ok = true
+	return d.syncDir()
+}
+
+func (d Dir) remove(name string) error {
+	err := os.Remove(filepath.Join(d.Path, name))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return d.syncDir()
+}
+
+func (d Dir) syncDir() error {
+	f, err := os.Open(d.Path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}

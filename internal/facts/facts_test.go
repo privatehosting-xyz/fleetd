@@ -1,0 +1,255 @@
+package facts
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/privatehosting-xyz/fleetd/proto"
+)
+
+func TestParseOSRelease(t *testing.T) {
+	r := ParseOSRelease([]byte("NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\nBUILD_ID=rolling\n# c\n"))
+	if r != (OSRelease{Name: "Arch Linux", ID: "arch", Version: "rolling"}) {
+		t.Fatalf("%+v", r)
+	}
+	r = ParseOSRelease([]byte("NAME='Debian GNU/Linux'\nID=debian\nVERSION_ID=\"12\"\n"))
+	if r != (OSRelease{Name: "Debian GNU/Linux", ID: "debian", Version: "12"}) {
+		t.Fatalf("%+v", r)
+	}
+	r = ParseOSRelease([]byte("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n"))
+	if r.ID != "ubuntu" || r.IDLike != "debian" || r.Version != "24.04" {
+		t.Fatalf("%+v", r)
+	}
+	r = ParseOSRelease([]byte("NAME=\"evil\\u0007\x1b[31m\"\nID=\"a b;rm\"\n"))
+	if strings.ContainsAny(r.Name, "\x07\x1b") || r.ID != "" {
+		t.Fatalf("hostile os-release kept: %+v", r)
+	}
+}
+
+func TestParseMeminfo(t *testing.T) {
+	tot, av, err := ParseMeminfo([]byte("MemTotal:       32768000 kB\nMemFree:  1 kB\nMemAvailable:   16384000 kB\n"))
+	if err != nil || tot != 32768000*1024 || av != 16384000*1024 {
+		t.Fatalf("%d %d %v", tot, av, err)
+	}
+	if _, _, err := ParseMeminfo([]byte("garbage")); err == nil {
+		t.Fatal("garbage parsed")
+	}
+}
+
+func TestParseCPUInfoAndUptime(t *testing.T) {
+	if m := ParseCPUInfo([]byte("processor\t: 0\nmodel name\t: AMD Ryzen 9 7950X 16-Core Processor\n")); m != "AMD Ryzen 9 7950X 16-Core Processor" {
+		t.Fatalf("%q", m)
+	}
+	if n, err := ParseUptime([]byte("12345.67 54321.00\n")); err != nil || n != 12345 {
+		t.Fatalf("%d %v", n, err)
+	}
+	for _, bad := range []string{"", "-5.0 1", "x 1"} {
+		if _, err := ParseUptime([]byte(bad)); err == nil {
+			t.Errorf("%q parsed", bad)
+		}
+	}
+}
+
+func TestParseNvidiaSMI(t *testing.T) {
+	g := ParseNvidiaSMI([]byte("NVIDIA GeForce RTX 4090, 24564, 1024, 550.54.14\nNVIDIA RTX A4000, 16376, 0, 550.54.14\nbad line\n"))
+	if len(g) != 2 || g[0].Name != "NVIDIA GeForce RTX 4090" || g[0].MemoryMB != 24564 || g[1].Driver != "550.54.14" {
+		t.Fatalf("%+v", g)
+	}
+}
+
+func TestParseSystemctlShow(t *testing.T) {
+	out := "Id=app.service\nLoadState=loaded\nActiveState=active\nSubState=running\nActiveEnterTimestamp=@1700000000\n\n" +
+		"Id=nope.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\n"
+	s := ParseSystemctlShow([]byte(out), []string{"app.service", "nope.service", "missing.service"})
+	if len(s) != 3 || s[0].Active != "active" || s[0].Sub != "running" || s[0].Since != 1700000000 {
+		t.Fatalf("%+v", s)
+	}
+	if s[1].Active != "not_found" || s[2].Active != "unknown" {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestParseDarwin(t *testing.T) {
+	vm := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               10.\nPages active:                            99.\nPages inactive:                           5.\nPages speculative:                        1.\n"
+	if b, err := ParseVMStat([]byte(vm)); err != nil || b != 16*16384 {
+		t.Fatalf("%d %v", b, err)
+	}
+	if _, err := ParseVMStat([]byte("nothing")); err == nil {
+		t.Fatal("no page size parsed")
+	}
+	sp := `{"SPDisplaysDataType":[{"sppci_model":"Apple M4","sppci_cores":"10"},{"sppci_model":"Radeon","spdisplays_vram":"8 GB"}]}`
+	g := ParseSystemProfilerDisplays([]byte(sp))
+	if len(g) != 2 || g[0].Name != "Apple M4" || g[1].MemoryMB != 8192 {
+		t.Fatalf("%+v", g)
+	}
+	if ParseSystemProfilerDisplays([]byte("{")) != nil {
+		t.Fatal("bad json parsed")
+	}
+	if s := ParseLaunchctlPrint([]byte("system/com.example.job = {\n\tactive count = 1\n\tstate = running\n\tpid = 99\n}\n")); s != "running" {
+		t.Fatalf("%q", s)
+	}
+}
+
+func TestCollectWithFakes(t *testing.T) {
+	var ran []string
+	c := &Collector{
+		Run: func(_ context.Context, path string, args ...string) ([]byte, error) {
+			ran = append(ran, path)
+			if !strings.HasPrefix(path, "/") {
+				t.Errorf("relative program path %q", path)
+			}
+			return nil, errors.New("boom")
+		},
+		ReadFile: func(string) ([]byte, error) { return nil, errors.New("no") },
+		Now:      func() time.Time { return time.Unix(1000, 0) },
+	}
+	f := c.Collect(context.Background(), Request{Mounts: []string{"/", "/does/not/exist"}, Services: []string{"x.service"}})
+	if f.Collected != 1000 || len(f.Disks) != 2 || f.Disks[1].Error != ErrDisk || len(f.Services) != 1 {
+		t.Fatalf("%+v", f)
+	}
+	if f.Disks[0].Total <= 0 {
+		t.Fatalf("root disk: %+v", f.Disks[0])
+	}
+	if len(f.Errors) == 0 {
+		t.Fatal("failures not reported")
+	}
+	for _, e := range f.Errors {
+		if !proto.ValidWord(e) {
+			t.Fatalf("error %q is not a fixed word", e)
+		}
+	}
+	if _, err := proto.Canonical(f); err != nil {
+		t.Fatalf("facts do not canonicalise: %v", err)
+	}
+}
+
+func TestExecCapsAndCleans(t *testing.T) {
+	if _, err := Exec(context.Background(), "/no/such/program"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing program: %v", err)
+	}
+	out, err := Exec(context.Background(), "/usr/bin/env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := string(out)
+	if !strings.Contains(env, "LC_ALL=C") || strings.Contains(env, "HOME=") {
+		t.Fatalf("environment not clean: %q", env)
+	}
+	c := capped{max: 4}
+	c.Write([]byte("abcdef"))
+	c.Write([]byte("gh"))
+	if c.buf.String() != "abcd" {
+		t.Fatalf("cap: %q", c.buf.String())
+	}
+}
+
+func TestParseVirtInputs(t *testing.T) {
+	if d := ParseEnvironContainer([]byte("PATH=/bin\x00container=lxc\x00HOME=/")); d != "lxc" {
+		t.Fatalf("%q", d)
+	}
+	if d := ParseEnvironContainer([]byte("container=$(evil)\x00")); d != "" {
+		t.Fatalf("hostile value kept: %q", d)
+	}
+	for in, want := range map[string][2]bool{
+		"         0          0 4294967295\n": {false, true},
+		"         0     100000      65536\n": {true, true},
+		"0 0 1000\n1000 1000 1\n":            {true, true},
+		"":                                   {false, false},
+	} {
+		ns, ok := ParseUIDMap([]byte(in))
+		if ns != want[0] || ok != want[1] {
+			t.Errorf("%q: %v %v", in, ns, ok)
+		}
+	}
+	if !ParseCPUInfoHypervisor([]byte("processor: 0\nflags\t\t: fpu vme hypervisor lahf_lm\n")) || ParseCPUInfoHypervisor([]byte("flags : fpu vme\n")) {
+		t.Fatal("hypervisor flag")
+	}
+}
+
+// fakeLinux is a Collector over a fake file system and fake programs.
+func fakeLinux(files map[string]string, detect string, detectErr error) (*Collector, *[]string) {
+	var ran []string
+	return &Collector{
+		ReadFile: func(p string) ([]byte, error) {
+			if v, ok := files[p]; ok {
+				return []byte(v), nil
+			}
+			return nil, errors.New("no")
+		},
+		Exists: func(p string) bool { _, ok := files[p]; return ok },
+		Run: func(_ context.Context, path string, _ ...string) ([]byte, error) {
+			ran = append(ran, path)
+			return []byte(detect), detectErr
+		},
+		Now: time.Now,
+	}, &ran
+}
+
+func TestLinuxVirt(t *testing.T) {
+	const userNS = "0 100000 65536\n"
+	for name, tc := range map[string]struct {
+		files  map[string]string
+		detect string
+		want   proto.VirtFacts
+		ranAny bool
+	}{
+		"unprivileged lxc via systemd": {
+			files: map[string]string{"/run/systemd/container": "lxc\n", "/proc/self/uid_map": userNS, "/usr/bin/systemd-detect-virt": ""},
+			want:  proto.VirtFacts{Kind: proto.VirtLXC, Detail: "lxc", Unprivileged: true, Source: "systemd"},
+		},
+		"privileged lxc via environ": {
+			files: map[string]string{"/proc/1/environ": "container=lxc\x00", "/proc/self/uid_map": "0 0 4294967295\n"},
+			want:  proto.VirtFacts{Kind: proto.VirtLXC, Detail: "lxc", Source: "environ"},
+		},
+		"docker via detect-virt": {
+			files:  map[string]string{"/usr/bin/systemd-detect-virt": ""},
+			detect: "docker\n", ranAny: true,
+			want: proto.VirtFacts{Kind: proto.VirtOther, Detail: "docker", Source: "detect-virt"},
+		},
+		"kvm via detect-virt in /bin": {
+			files:  map[string]string{"/bin/systemd-detect-virt": ""},
+			detect: "kvm\n", ranAny: true,
+			want: proto.VirtFacts{Kind: proto.VirtVM, Detail: "kvm", Source: "detect-virt"},
+		},
+		"bare metal": {
+			files:  map[string]string{"/usr/bin/systemd-detect-virt": ""},
+			detect: "none\n", ranAny: true,
+			want: proto.VirtFacts{Kind: proto.VirtNone, Source: "detect-virt"},
+		},
+		"no tools, hypervisor flag": {
+			files: map[string]string{},
+			want:  proto.VirtFacts{Kind: proto.VirtVM, Source: "cpuinfo"},
+		},
+	} {
+		c, ran := fakeLinux(tc.files, tc.detect, nil)
+		cpuinfo := []byte("flags : fpu\n")
+		if name == "no tools, hypervisor flag" {
+			cpuinfo = []byte("flags : fpu hypervisor\n")
+		}
+		if got := c.linuxVirt(context.Background(), cpuinfo); got != tc.want {
+			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		}
+		if (len(*ran) > 0) != tc.ranAny {
+			t.Errorf("%s: ran %v", name, *ran)
+		}
+	}
+	// Nothing to go on is "unknown", not a guess; hostile detect-virt output is not passed on.
+	c, _ := fakeLinux(map[string]string{"/usr/bin/systemd-detect-virt": ""}, "\x1b[31mevil output\n", nil)
+	if got := c.linuxVirt(context.Background(), nil); got.Kind != proto.VirtUnknown || got.Detail != "" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestPackageManager(t *testing.T) {
+	for files, want := range map[string]string{
+		"/usr/bin/apt-get": "apt", "/usr/bin/pacman": "pacman", "/opt/homebrew/bin/brew": "brew", "": "none",
+	} {
+		c, _ := fakeLinux(map[string]string{files: ""}, "", nil)
+		if got := c.packageManager(); got != want {
+			t.Errorf("%s: %q", files, got)
+		}
+	}
+}
