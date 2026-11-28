@@ -1,6 +1,7 @@
 // Package snapshot is how the root daemon learns what its sandbox hides from it: the account
-// files in /etc, the fleet-* names in /etc/systemd/system and the size of the mounts the policy
-// names. The daemon cannot see any of these itself. A helper, "fleetd snapshot", reads them in a
+// files in /etc, the fleet-* names in /etc/systemd/system, the size of the mounts the policy
+// names and how many root threads it could reach (RootThreads). The daemon cannot see any of
+// these itself. A helper, "fleetd snapshot", reads them in a
 // transient unit of its own and writes the result to Dir, where the daemon reads it.
 //
 // The helper's command line is fixed: it takes no argument from the daemon. It copies only the
@@ -100,7 +101,14 @@ type Snapshot struct {
 	Units map[string]string `json:"units"`
 	// Disks are the mounts the policy names, in its order.
 	Disks []proto.Disk `json:"disks"`
+	// RootThreads is how many threads the daemon could reach that are not its own (see
+	// RootThreads), or -1 when the helper could not count them. A snapshot without it, as from a
+	// helper of an older fleetd, is taken as -1 (see Clear).
+	RootThreads *int `json:"root_threads"`
 }
+
+// Clear reports whether the snapshot shows no thread the daemon could reach but its own.
+func (s *Snapshot) Clear() bool { return s != nil && s.RootThreads != nil && *s.RootThreads == 0 }
 
 // Sandbox is the sandbox of the helper's unit, one directive a line. The daemon passes it as
 // properties of the unit; fleetd install also writes it as a drop-in for the unit, named to sort
@@ -136,19 +144,38 @@ var Sandbox = []string{
 	"SystemCallErrorNumber=EPERM",
 	"UMask=0077",
 	// A oneshot has no start timeout of its own: a helper stuck on a dead network mount would stay
-	// active under the fixed name, and every later run would fail. systemd kills it after this,
-	// before the daemon gives up on systemd-run (a minute for the facts, two for a step).
-	"TimeoutStartSec=" + Timeout,
+	// active under the fixed name, and every later run would fail. systemd kills it after
+	// TimeoutStartSec, and kills it hard TimeoutStopSec after that, so it is gone well before the
+	// daemon gives up on systemd-run (a minute for the facts) and inside the 30 seconds Stop has.
+	"TimeoutStartSec=" + Seconds(Timeout),
+	"TimeoutStopSec=" + Seconds(StopTimeout),
 }
 
-// Timeout is how long systemd lets the helper run.
-const Timeout = "45s"
+const (
+	// Timeout is how long systemd lets the helper run.
+	Timeout = 35 * time.Second
+	// StopTimeout is how long systemd waits for a transient unit of the daemon's to end, once
+	// for SIGTERM and once more for SIGKILL: a unit that ran out of time is gone within twice
+	// this, unless the kernel cannot kill it (a process stuck on a dead network mount).
+	StopTimeout = 5 * time.Second
+)
 
-// Take reads the snapshot under root ("/" in the helper, a temporary directory in tests). measure
-// sizes one mount.
-func Take(root string, mounts []string, measure func(string) proto.Disk) (*Snapshot, error) {
+// Worst is the longest a transient unit with start limit limit can keep systemd-run waiting:
+// the limit, then the wait for SIGTERM and the wait for SIGKILL.
+func Worst(limit time.Duration) time.Duration { return limit + 2*StopTimeout }
+
+// Seconds writes d as a systemd time span in whole seconds.
+func Seconds(d time.Duration) string { return strconv.Itoa(int(d/time.Second)) + "s" }
+
+// Take reads the snapshot under root ("/" in the helper, a temporary directory in tests). The
+// daemon runs as unit daemonUnit. measure sizes one mount.
+func Take(root, daemonUnit string, mounts []string, measure func(string) proto.Disk) (*Snapshot, error) {
 	s := &Snapshot{Units: map[string]string{}, Disks: []proto.Disk{}}
-	var err error
+	n, err := RootThreads(filepath.Join(root, "proc"), daemonUnit)
+	if err != nil {
+		n = -1
+	}
+	s.RootThreads = &n
 	if s.Passwd, err = accountLines(filepath.Join(root, "etc/passwd"), 7); err != nil {
 		return nil, err
 	}

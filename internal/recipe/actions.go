@@ -72,7 +72,9 @@ func (r *runState) begin(ctx context.Context) error {
 func (r *runState) step(ctx context.Context, i int, s Step, content []byte) proto.RecipeStepStatus {
 	st := proto.RecipeStepStatus{Index: i, Step: s.ID, Action: s.Action}
 	changed, sum, err := r.do(ctx, i, s, content)
-	if err == nil && ctx.Err() != nil {
+	// A step that ran out of time fails with "timeout", whatever its last error was: a command
+	// killed at the deadline returns its own error, not the context's.
+	if ctx.Err() != nil {
 		err = errTimeout
 	}
 	if err != nil {

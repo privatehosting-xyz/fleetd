@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 )
@@ -240,13 +241,16 @@ var AccountUnitSandbox = []string{
 	"SystemCallErrorNumber=EPERM",
 	"UMask=0022",
 	// A oneshot has no start timeout of its own: useradd stuck on a lock or a dead name service
-	// would stay active under the account's unit name. systemd kills it after this, before the
-	// daemon gives up on systemd-run (two minutes).
-	"TimeoutStartSec=" + AccountUnitTimeout,
+	// would stay active under the account's unit name. systemd kills it after TimeoutStartSec,
+	// and kills it hard TimeoutStopSec after that.
+	"TimeoutStartSec=" + snapshot.Seconds(AccountUnitTimeout),
+	"TimeoutStopSec=" + snapshot.Seconds(snapshot.StopTimeout),
 }
 
-// AccountUnitTimeout is how long systemd lets useradd run.
-const AccountUnitTimeout = "90s"
+// AccountUnitTimeout is how long systemd lets useradd run. An account step runs useradd and
+// then the snapshot helper, so both at their worst (snapshot.Worst) must end inside the step's
+// two minutes, with time to spare; past them the step fails with "timeout".
+const AccountUnitTimeout = 55 * time.Second
 
 // CreateAccount runs useradd in a transient unit of its own: the daemon's sandbox cannot write
 // /etc. systemd-run starts the oneshot unit and waits for it to finish, and exits non-zero if

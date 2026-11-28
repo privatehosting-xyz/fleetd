@@ -35,7 +35,7 @@ func tree(t *testing.T) string {
 // The snapshot carries no password field and no unit but fleet-* ones.
 func TestTake(t *testing.T) {
 	root := tree(t)
-	s, err := Take(root, []string{"/", "/srv"}, func(m string) proto.Disk { return proto.Disk{Mount: m, Total: 1} })
+	s, err := Take(root, "fleetd.service", []string{"/", "/srv"}, func(m string) proto.Disk { return proto.Disk{Mount: m, Total: 1} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,11 +64,11 @@ func TestTake(t *testing.T) {
 	}
 	// No unit directory is no unit; no account file is an error.
 	os.RemoveAll(filepath.Join(root, "etc/systemd"))
-	if s, err := Take(root, nil, nil); err != nil || len(s.Units) != 0 {
+	if s, err := Take(root, "fleetd.service", nil, nil); err != nil || len(s.Units) != 0 {
 		t.Fatalf("%v %v", s, err)
 	}
 	os.Remove(filepath.Join(root, "etc/group"))
-	if _, err := Take(root, nil, nil); err == nil {
+	if _, err := Take(root, "fleetd.service", nil, nil); err == nil {
 		t.Fatal("taken without /etc/group")
 	}
 }
@@ -76,7 +76,7 @@ func TestTake(t *testing.T) {
 func TestWriteRead(t *testing.T) {
 	root := tree(t)
 	dir := filepath.Join(root, "run/fleetd")
-	s, err := Take(root, nil, nil)
+	s, err := Take(root, "fleetd.service", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestRefresh(t *testing.T) {
 	run := func(_ context.Context, argv []string) (int, error) {
 		argvs = append(argvs, strings.Join(argv, " "))
 		if write {
-			s, _ := Take(root, nil, nil)
+			s, _ := Take(root, "fleetd.service", nil, nil)
 			if err := Write(dir, s); err != nil {
 				t.Fatal(err)
 			}
@@ -148,7 +148,7 @@ func TestRefresh(t *testing.T) {
 	// The helper's command line is fixed and ends with the bare subcommand.
 	a := argvs[0]
 	if !strings.HasPrefix(a, "/usr/bin/systemd-run --quiet --collect --no-ask-password --service-type=oneshot --unit="+Unit+" ") ||
-		!strings.HasSuffix(a, " --property=TimeoutStartSec=45s -- /usr/lib/fleetd/fleetd snapshot") || !strings.Contains(a, "--property=CapabilityBoundingSet=CAP_BLOCK_SUSPEND ") {
+		!strings.HasSuffix(a, " --property=TimeoutStartSec=35s --property=TimeoutStopSec=5s -- /usr/lib/fleetd/fleetd snapshot") || !strings.Contains(a, "--property=CapabilityBoundingSet=CAP_BLOCK_SUSPEND ") {
 		t.Fatalf("argv %s", a)
 	}
 	if len(argvs) != 1 {
@@ -190,8 +190,9 @@ func TestRefresh(t *testing.T) {
 	if _, err := Refresh(ctx, run, "/usr/bin/systemd-run", "/usr/bin/systemctl", "/x", dir); err == nil || !stopped() {
 		t.Fatalf("a helper that did not finish: %v %v", err, argvs)
 	}
-	// The helper's unit has a time limit, as a oneshot has none of its own.
-	if !strings.Contains(strings.Join(Sandbox, "\n"), "TimeoutStartSec="+Timeout) {
+	// The helper's unit has a time limit, as a oneshot has none of its own, and is killed hard
+	// soon after it.
+	if all := strings.Join(Sandbox, "\n"); !strings.Contains(all, "\nTimeoutStartSec=35s\n") || !strings.HasSuffix(all, "\nTimeoutStopSec=5s") {
 		t.Fatalf("no time limit: %v", Sandbox)
 	}
 }
