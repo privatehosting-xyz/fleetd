@@ -67,6 +67,17 @@ func MeasureDisk(mount string) proto.Disk { return (&Collector{}).disk(mount) }
 // which is less than a result has (see internal/agent).
 const MaxFactsBytes = proto.MaxEnrollBytes - 2048
 
+// LateMargin is the room Collect leaves under MaxFactsBytes for what the caller adds after it:
+// `privileged`, `sandbox` (at most about 40 bytes together), the machine class (a short word from
+// a fixed list, under 100 bytes with its key) and one `sandbox_` error word (under 40 bytes),
+// all well under 512 bytes. 2 KiB covers them several times over.
+const LateMargin = 2048
+
+// CollectLimit is the size, encoded, over which Collect drops the model server part. It is lower
+// than MaxFactsBytes by LateMargin, so facts Collect passes still fit once the caller has added
+// its fields.
+const CollectLimit = MaxFactsBytes - LateMargin
+
 // MaxOutput caps what is read from any one program.
 const MaxOutput = 1 << 20
 
@@ -195,16 +206,16 @@ func (c *Collector) Collect(ctx context.Context, req Request) proto.Facts {
 		}
 		f.Services = append(f.Services, svcs...)
 	}
+	sort.Strings(errs)
+	f.Errors = errs
 	if c.modelBase != "" {
 		f.ModelServer = c.modelServer(ctx)
 		// The model part must never be why the facts do not fit a result or an enrollment: when
-		// the whole is over MaxFactsBytes, it is replaced by a down marker.
-		if b, err := json.Marshal(f); err != nil || len(b) > MaxFactsBytes {
+		// the whole, as returned from here, is over CollectLimit, it is replaced by a down marker.
+		if b, err := json.Marshal(f); err != nil || len(b) > CollectLimit {
 			f.ModelServer = &proto.ModelServer{Kind: "ollama", Reason: proto.ModelServerOversize, CheckedMS: f.ModelServer.CheckedMS}
 		}
 	}
-	sort.Strings(errs)
-	f.Errors = errs
 	return f
 }
 

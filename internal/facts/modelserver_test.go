@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
@@ -335,5 +336,88 @@ func TestModelServerNeverMakesFactsTooLarge(t *testing.T) {
 	f.ModelServer = nil
 	if rest, _ := JSON(f); len(rest) > MaxFactsBytes || len(rest)+31000 < MaxFactsBytes {
 		t.Fatalf("filler takes %d bytes", len(rest))
+	}
+}
+
+// realisticCollector fills the other facts to the policy's real caps: 32 mounts of 256 bytes,
+// 64 services of 128 bytes, 64 GPUs. pad lengthens each disk error to tune the total size.
+func realisticCollector(base string, pad int) (*Collector, Request) {
+	c := fakeCollector(base)
+	var req Request
+	for i := 0; i < policy.MaxMounts; i++ {
+		req.Mounts = append(req.Mounts, "/"+fmt.Sprintf("%0255d", i))
+	}
+	for i := 0; i < policy.MaxServices; i++ {
+		req.Services = append(req.Services, fmt.Sprintf("%0128d", i))
+	}
+	c.Disks = func(_ context.Context, mounts []string) []proto.Disk {
+		var d []proto.Disk
+		for _, m := range mounts {
+			d = append(d, proto.Disk{Mount: m, Total: 1 << 40, Free: 1 << 39, Error: strings.Repeat("e", pad)})
+		}
+		return d
+	}
+	c.Run = func(_ context.Context, path string, _ ...string) ([]byte, error) {
+		if strings.HasSuffix(path, "nvidia-smi") {
+			var b strings.Builder
+			for i := 0; i < 64; i++ {
+				fmt.Fprintf(&b, "%s, 24576, 1024, 550.54.14\n", strings.Repeat("G", 60))
+			}
+			return []byte(b.String()), nil
+		}
+		return nil, ErrNotFound
+	}
+	return c, req
+}
+
+func TestModelServerRealisticWorstCase(t *testing.T) {
+	ver, tags := worstTags()
+	srv := ollama(t, ver, tags)
+	c, req := realisticCollector(srv.URL, 40)
+	f := c.Collect(context.Background(), req)
+	all, err := JSON(f)
+	if err != nil || len(all) > CollectLimit {
+		t.Fatalf("facts take %d bytes: %v", len(all), err)
+	}
+	// The caller's later fields still fit the enrollment limit.
+	f.Privileged, f.Sandbox, f.Class = true, proto.SandboxMinimal, "worker"
+	f.Errors = append(f.Errors, "sandbox_processes")
+	if all, _ = JSON(f); len(all) > MaxFactsBytes {
+		t.Fatalf("with the late fields %d bytes", len(all))
+	}
+}
+
+func TestModelServerSizeBoundary(t *testing.T) {
+	// Errors are present (the fake has no files), and the filler is tuned one byte at a time
+	// across the point where the model part stops fitting: every result fits CollectLimit, with
+	// the late fields MaxFactsBytes, and the model part flips from carried to oversize once.
+	ver, tags := worstTags()
+	srv := ollama(t, ver, tags)
+	ups, downs := 0, 0
+	for pad := 0; pad <= 400; pad += 2 {
+		c, req := realisticCollector(srv.URL, pad)
+		f := c.Collect(context.Background(), req)
+		if len(f.Errors) == 0 {
+			t.Fatal("no errors in the facts")
+		}
+		all, _ := JSON(f)
+		if len(all) > CollectLimit {
+			t.Fatalf("pad %d: %d bytes", pad, len(all))
+		}
+		f.Privileged, f.Sandbox, f.Class = true, proto.SandboxMinimal, "worker"
+		f.Errors = append(f.Errors, "sandbox_processes")
+		if all, _ = JSON(f); len(all) > MaxFactsBytes {
+			t.Fatalf("pad %d: late fields %d bytes", pad, len(all))
+		}
+		if f.ModelServer.Up {
+			ups++
+		} else if f.ModelServer.Reason == proto.ModelServerOversize {
+			downs++
+		} else {
+			t.Fatalf("%+v", f.ModelServer)
+		}
+	}
+	if ups == 0 || downs == 0 {
+		t.Fatalf("boundary not crossed: %d up, %d down", ups, downs)
 	}
 }
