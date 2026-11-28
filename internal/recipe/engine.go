@@ -1,0 +1,318 @@
+package recipe
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/privatehosting-xyz/fleetd/internal/sshsig"
+	"github.com/privatehosting-xyz/fleetd/proto"
+)
+
+// Store keeps the recipe state file. state.Dir is the real one.
+type Store interface {
+	// ReadRecipeState returns the file, or nil when there is none yet.
+	ReadRecipeState() ([]byte, error)
+	// WriteRecipeState replaces the file atomically.
+	WriteRecipeState([]byte) error
+}
+
+// Config is what an Engine needs.
+type Config struct {
+	// OwnerKeys are the keys a recipe must be signed with. With none, every recipe is refused.
+	OwnerKeys []ed25519.PublicKey
+	// Class is the machine class fixed at enrollment. A recipe for another class is refused.
+	Class string
+	Store Store
+	// System changes the machine. Nil means recipes are not applied here; every apply is refused
+	// as unsupported.
+	System System
+	// Root is where file paths start: "/" in the daemon, a temporary directory in tests.
+	Root string
+	// LockPath is the file locked while an apply runs.
+	LockPath string
+	// StepTimeout bounds one step; default 2 minutes.
+	StepTimeout time.Duration
+	Logger      *slog.Logger
+
+	// hook, in tests, is called at each point where a crash is simulated.
+	hook func(point string)
+}
+
+// Engine applies recipes, one at a time.
+type Engine struct {
+	cfg Config
+	mu  sync.Mutex
+}
+
+// NewEngine returns an Engine for cfg.
+func NewEngine(cfg Config) *Engine {
+	if cfg.Root == "" {
+		cfg.Root = "/"
+	}
+	if cfg.StepTimeout <= 0 {
+		cfg.StepTimeout = 2 * time.Minute
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	return &Engine{cfg: cfg}
+}
+
+// Advertise reports whether this daemon lists recipe.apply@1 in its hello: only where recipes are
+// applied (Linux, as root) and an owner key is built in.
+func (e *Engine) Advertise() bool {
+	return e.cfg.System != nil && e.cfg.System.Privileged() && len(e.cfg.OwnerKeys) > 0
+}
+
+// Request is one recipe.apply command, already checked by the agent: signed by Fleet, for this
+// machine and session, and not expired.
+type Request struct {
+	Seq  int64
+	Args json.RawMessage
+}
+
+// Report is told about each step as it finishes.
+type Report func(recipe string, version int, hash string, st proto.RecipeStepStatus)
+
+// Persisted state. Only names, versions, hashes and step numbers are kept: never values or
+// contents.
+type stateFile struct {
+	Version int                    `json:"version"`
+	Seq     int64                  `json:"seq"` // the highest command seq accepted
+	Recipes map[string]recipeState `json:"recipes"`
+}
+
+type recipeState struct {
+	Version int    `json:"version"` // the highest version attempted
+	Hash    string `json:"hash"`    // of the recipe bytes and values of the last attempt
+	Step    int    `json:"step"`    // the last step of that attempt that finished; -1 for none
+}
+
+const (
+	stateVersion = 1
+	maxRecipes   = 64
+)
+
+func refuse(word string) *proto.ResultError {
+	return &proto.ResultError{Code: proto.ErrCodeRefused, Message: word}
+}
+
+func (e *Engine) at(point string) {
+	if e.cfg.hook != nil {
+		e.cfg.hook(point)
+	}
+}
+
+// Apply checks and applies one recipe. Nothing on the machine changes until every check passed:
+// the owner's signature, the class, the version, the command's seq and every value. Each step
+// checks the machine first and changes only what differs, so applying again, or after a crash at
+// any point, converges on the same result.
+func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.RawMessage, *proto.ResultError) {
+	log := e.cfg.Logger
+	// Nothing is read or written, and no seq is spent, where an apply could not succeed.
+	if e.cfg.System == nil || !e.cfg.System.Privileged() {
+		return nil, refuse(proto.RecipeUnsupported)
+	}
+	if len(e.cfg.OwnerKeys) == 0 {
+		return nil, refuse(proto.RecipeNoOwnerKey)
+	}
+	if req.Seq <= 0 {
+		return nil, refuse(proto.RecipeNeedsSeq)
+	}
+	if !e.mu.TryLock() {
+		return nil, &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.RecipeBusy}
+	}
+	defer e.mu.Unlock()
+	unlock, err := lockFile(e.cfg.LockPath)
+	if errors.Is(err, errLocked) {
+		return nil, &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.RecipeBusy}
+	}
+	if err != nil {
+		log.Warn("recipe lock", "err", err)
+		return nil, refuse(proto.RecipeStateError)
+	}
+	defer unlock()
+
+	st, err := e.load()
+	if err != nil {
+		log.Warn("recipe state", "err", err)
+		return nil, refuse(proto.RecipeStateError)
+	}
+	// The seq is spent before anything else is looked at, so a command is used at most once even
+	// if it is refused below.
+	if req.Seq <= st.Seq {
+		return nil, refuse(proto.RecipeReplayed)
+	}
+	st.Seq = req.Seq
+	if err := e.save(st); err != nil {
+		log.Warn("recipe state", "err", err)
+		return nil, refuse(proto.RecipeStateError)
+	}
+
+	var args proto.RecipeApplyArgs
+	if len(req.Args) == 0 || proto.UnmarshalStrict(req.Args, &args) != nil ||
+		len(args.Recipe) == 0 || len(args.Recipe) > proto.MaxRecipeBytes ||
+		len(args.Signature) == 0 || len(args.Signature) > proto.MaxRecipeSignatureBytes ||
+		len(args.Values) > MaxValues {
+		return nil, refuse(proto.RecipeBadArgs)
+	}
+	if _, err := sshsig.Verify([]byte(args.Signature), args.Recipe, Namespace, e.cfg.OwnerKeys); err != nil {
+		return nil, refuse(proto.RecipeBadSig)
+	}
+	r, err := Parse(args.Recipe)
+	if err != nil {
+		// Signed by the owner but not valid for this daemon (a newer format, perhaps).
+		log.Warn("signed recipe refused", "err", err)
+		return nil, refuse(proto.RecipeBadRecipe)
+	}
+	if r.Class != e.cfg.Class {
+		return nil, refuse(proto.RecipeWrongClass)
+	}
+	prev, had := st.Recipes[r.Name]
+	if had && r.Version < prev.Version {
+		return nil, refuse(proto.RecipeRollback)
+	}
+	if !had && len(st.Recipes) >= maxRecipes {
+		return nil, refuse(proto.RecipeStateError)
+	}
+	if r.CheckValues(args.Values) != nil {
+		return nil, refuse(proto.RecipeBadValues)
+	}
+	plan, err := r.prepare(args.Values)
+	if err != nil {
+		return nil, refuse(proto.RecipeBadValues)
+	}
+	hash := applyHash(args.Recipe, args.Values)
+
+	// A unit.restart step restarts its unit if an earlier step of this run changed something, or
+	// if this exact recipe and values never got past it (a crash may have stopped an earlier run
+	// after its changes but before the restart), or if the unit is not running.
+	done := -1
+	if had && prev.Hash == hash {
+		done = prev.Step
+	}
+	st.Recipes[r.Name] = recipeState{Version: r.Version, Hash: hash, Step: done}
+	if err := e.save(st); err != nil {
+		log.Warn("recipe state", "err", err)
+		return nil, refuse(proto.RecipeStateError)
+	}
+
+	res := proto.RecipeApplyResult{Recipe: r.Name, Version: r.Version, Hash: hash, Steps: []proto.RecipeStepStatus{}}
+	data := func() json.RawMessage {
+		b, _ := json.Marshal(res)
+		return b
+	}
+	run := &runState{e: e, recipe: r, done: done}
+	if err := run.begin(); err != nil {
+		return nil, refuse(proto.RecipeStateError)
+	}
+	for i, s := range r.Steps {
+		if ctx.Err() != nil {
+			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
+		}
+		e.at("step")
+		// A step is not cut off when the session ends: stopping a change half way helps nothing.
+		// It has its own deadline instead.
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
+		status := run.step(sctx, i, s, plan[i])
+		cancel()
+		res.Steps = append(res.Steps, status)
+		if report != nil {
+			report(r.Name, r.Version, hash, status)
+		}
+		if status.Status == proto.StepFailed {
+			log.Warn("recipe step failed", "recipe", r.Name, "step", s.ID, "err", status.Error)
+			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeStepFailed}
+		}
+		if i > st.Recipes[r.Name].Step {
+			st.Recipes[r.Name] = recipeState{Version: r.Version, Hash: hash, Step: i}
+			if err := e.save(st); err != nil {
+				log.Warn("recipe state", "err", err)
+				return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeStateError}
+			}
+		}
+		e.at("saved")
+	}
+	res.Done = true
+	return data(), nil
+}
+
+// applyHash names one recipe with one set of values.
+func applyHash(recipe []byte, vals map[string]string) string {
+	if vals == nil {
+		vals = map[string]string{}
+	}
+	cv, _ := proto.Canonical(vals)
+	h := sha256.New()
+	rs := sha256.Sum256(recipe)
+	h.Write(rs[:])
+	h.Write(cv)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// prepare renders every file's content before anything runs, so a value that a slot refuses
+// stops the apply before the first change.
+func (r *Recipe) prepare(vals map[string]string) ([][]byte, error) {
+	decl := map[string]ValueDecl{}
+	for _, d := range r.Values {
+		decl[d.Name] = d
+	}
+	out := make([][]byte, len(r.Steps))
+	for i, s := range r.Steps {
+		switch s.Action {
+		case ActFilePut:
+			t, err := parseTemplate(s.File.Template, s.File.Content, decl)
+			if err != nil {
+				return nil, err
+			}
+			if out[i], err = t.render(vals); err != nil {
+				return nil, err
+			}
+		case ActUnitPut:
+			out[i] = renderUnit(r.Name, s.Unit)
+		}
+	}
+	return out, nil
+}
+
+func (e *Engine) load() (*stateFile, error) {
+	b, err := e.cfg.Store.ReadRecipeState()
+	if err != nil {
+		return nil, err
+	}
+	st := &stateFile{Version: stateVersion, Recipes: map[string]recipeState{}}
+	if b == nil {
+		return st, nil
+	}
+	if err := proto.UnmarshalStrict(b, st); err != nil {
+		return nil, fmt.Errorf("recipe state: %w", err)
+	}
+	if st.Version != stateVersion || st.Seq < 0 || len(st.Recipes) > maxRecipes {
+		return nil, errors.New("recipe state: damaged")
+	}
+	if st.Recipes == nil {
+		st.Recipes = map[string]recipeState{}
+	}
+	for name, rs := range st.Recipes {
+		if !proto.ValidRecipeName(name) || rs.Version < 1 || !proto.ValidHexHash(rs.Hash) || rs.Step < -1 || rs.Step >= MaxSteps {
+			return nil, errors.New("recipe state: damaged")
+		}
+	}
+	return st, nil
+}
+
+func (e *Engine) save(st *stateFile) error {
+	b, err := proto.Canonical(st)
+	if err != nil {
+		return err
+	}
+	return e.cfg.Store.WriteRecipeState(append(b, '\n'))
+}

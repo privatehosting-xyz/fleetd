@@ -43,7 +43,9 @@ func ParseActionRef(s string) (string, int, error) {
 }
 
 // Command asks the daemon to run one action. Seq 0 marks a read-only command, valid only in the
-// session it names. Issued and NotAfter are Unix seconds.
+// session it names. A command that changes the machine (recipe.apply) carries Seq above 0: the
+// daemon accepts it only if Seq is above every Seq it accepted before, on any session, and keeps
+// the last one across restarts. Issued and NotAfter are Unix seconds.
 type Command struct {
 	Machine  string          `json:"machine"`
 	Session  string          `json:"session"`

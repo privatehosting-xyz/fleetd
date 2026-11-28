@@ -190,6 +190,7 @@ const (
 	PurposeCommand         = "command"
 	PurposeResult          = "result"
 	PurposeGoodbye         = "goodbye"
+	PurposeRecipeStep      = "recipe-step"
 )
 
 // SigningInput returns the bytes that are signed for purpose over v: the prefix, the purpose, a NUL

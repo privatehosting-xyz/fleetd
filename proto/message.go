@@ -52,6 +52,7 @@ const (
 	TypeHeartbeat       = "heartbeat"
 	TypeHeartbeatAck    = "heartbeat_ack"
 	TypeGoodbye         = "goodbye"
+	TypeRecipeStep      = "recipe_step"
 )
 
 // Message is the envelope of every websocket message.

@@ -23,6 +23,8 @@ const (
 	KeyFile     = "machine.key"
 	PendingFile = "pending.key"
 	StateFile   = "state.json"
+	RecipeFile  = "recipes.json"
+	RecipeLock  = "recipes.lock"
 )
 
 const maxFileBytes = 16 << 10
@@ -159,6 +161,22 @@ func (d Dir) Enrolled() bool {
 	_, err := os.Lstat(filepath.Join(d.Path, StateFile))
 	return err == nil
 }
+
+// ReadRecipeState returns the recipe state file, or nil when there is none yet. The recipe
+// package owns its format.
+func (d Dir) ReadRecipeState() ([]byte, error) {
+	b, err := d.read(RecipeFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+// WriteRecipeState replaces the recipe state file atomically.
+func (d Dir) WriteRecipeState(b []byte) error { return d.write(RecipeFile, b, 0o600) }
+
+// RecipeLockPath is the file the recipe engine locks while it applies.
+func (d Dir) RecipeLockPath() string { return filepath.Join(d.Path, RecipeLock) }
 
 func (d Dir) writeState(e *Enrollment) error {
 	b, err := proto.Canonical(e)
