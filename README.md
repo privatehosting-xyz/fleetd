@@ -70,9 +70,14 @@ Any directory missing on the way to those paths (such as `/usr/local/libexec` on
 made root-owned and mode 755 whatever the umask, and listed in `/etc/fleetd/created-dirs`. A
 directory that is already there is left as it is: install stops, naming it, if it is not owned by
 root, can be written by another user, or cannot be passed through by the daemon user. The one
-exception is a directory an earlier fleetd install left at 700 holding only fleetd's own entries,
-which is opened to 755. Just before enrolling, install checks that the daemon user can reach and
-run the binary and use its state directory, and names the directory that stops it if not.
+exception is a directory an earlier fleetd install left at 700 with nothing under it, all the way
+down, but fleetd's own entries, which is opened to 755. A link on the way is followed only if it
+and every directory leading to its target are root's and not writable by others. Just before
+enrolling, install checks that the daemon user can reach and run the binary and use its state
+directory, and names the directory that stops it if not. Only mode bits are read: extended ACLs
+on macOS parent directories are not inspected, and the reach check does not count supplementary
+groups (the daemon runs without them, so a directory passable only through one fails at
+enrollment).
 
 The binary installs itself instead of shipping as .deb, .pkg or AUR packages. One file then works
 the same way on every supported system without assuming a package manager, and the paths, user,
