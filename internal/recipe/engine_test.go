@@ -526,31 +526,80 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+// With no owner key (a build whose key file is empty), the action is not offered and every apply
+// is refused before anything is read. The key set is injected, so the test does not depend on the
+// key built into this tree.
 func TestNoOwnerKey(t *testing.T) {
-	keys, err := EmbeddedOwnerKeys()
-	if err != nil {
-		t.Fatal(err)
+	for name, keys := range map[string][]ed25519.PublicKey{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			e := r.engine(nil)
+			e.cfg.OwnerKeys = keys
+			if e.Advertise() {
+				t.Fatal("advertised with no owner key")
+			}
+			_, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+			refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeNoOwnerKey)
+			r.untouched()
+		})
 	}
-	if len(keys) != 0 {
-		t.Fatal("the tracked owner key file must hold no key")
+	// An empty key file, as a build without the owner's key has, gives that empty set.
+	if keys, err := ParseOwnerKeys("# no key\n\n"); err != nil || len(keys) != 0 {
+		t.Fatalf("keys %v err %v", keys, err)
 	}
+
 	r := newRig(t)
 	e := r.engine(nil)
-	e.cfg.OwnerKeys = keys
-	if e.Advertise() {
-		t.Fatal("advertised with no owner key")
-	}
-	_, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
-	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeNoOwnerKey)
-	r.untouched()
-
-	e = r.engine(nil)
 	e.cfg.System = nil
-	_, rerr = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	_, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
 	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
 	if e.Advertise() {
 		t.Fatal("advertised with no system")
 	}
+}
+
+// The key file built into this tree parses and holds exactly one Ed25519 key, with no comment but
+// a neutral label.
+func TestEmbeddedOwnerKey(t *testing.T) {
+	keys, err := EmbeddedOwnerKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || len(keys[0]) != ed25519.PublicKeySize {
+		t.Fatalf("want one Ed25519 owner key, got %d", len(keys))
+	}
+	var lines []string
+	for _, l := range strings.Split(ownerKeysFile, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			lines = append(lines, l)
+		}
+	}
+	if f := strings.Fields(lines[0]); len(lines) != 1 || f[0] != "ssh-ed25519" || len(f) > 3 || (len(f) == 3 && f[2] != "owner") {
+		t.Fatalf("owner key line: %q", lines)
+	}
+}
+
+// A recipe signed by any other key, here one made for the test, is refused by the build's real
+// key set, and nothing changes.
+func TestEmbeddedOwnerKeyRefusesOthers(t *testing.T) {
+	keys, err := EmbeddedOwnerKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRig(t)
+	for _, k := range keys {
+		if k.Equal(r.pub) {
+			t.Fatal("the test key is the owner key")
+		}
+	}
+	e := r.engine(nil)
+	e.cfg.OwnerKeys = keys
+	if !e.Advertise() {
+		t.Fatal("not advertised with the owner key built in")
+	}
+	_, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeBadSig)
+	r.untouched()
 }
 
 func TestParseOwnerKeys(t *testing.T) {

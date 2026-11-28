@@ -2,4 +2,6 @@
 # each. Lines starting with # and blank lines are ignored. This file is built into the fleetd
 # binary; the daemon trusts no other key for recipes, and with no key here it refuses every recipe.
 #
-# This tree holds no key, so builds from it apply no recipe.
+# The key below is the owner's. A build of this tree applies only recipes it signs; to apply your
+# own, replace it with your key and build again.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGoZ4HMhG4uZ+G4q9UF42mqJ5mUUlVmvxWN2Q9z1Zo03 owner
