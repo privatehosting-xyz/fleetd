@@ -128,10 +128,10 @@ func ValidID(s string) bool { return idRe.MatchString(s) }
 // ValidName reports whether s is a well-formed machine name.
 func ValidName(s string) bool { return nameRe.MatchString(s) }
 
-// ValidClass reports whether s is a well-formed machine class, such as "gpu" or "mini".
+// ValidClass reports whether s is a well-formed machine class, such as "worker" or "desk".
 func ValidClass(s string) bool { return classRe.MatchString(s) }
 
-// ValidRole reports whether s is a well-formed role, such as "gpu-node" or "server". Roles are
+// ValidRole reports whether s is a well-formed role, such as "worker-node" or "server". Roles are
 // chosen in Fleet and tied to the enrollment code; a daemon never claims one.
 func ValidRole(s string) bool { return len(s) <= 32 && roleRe.MatchString(s) }
 

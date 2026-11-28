@@ -331,7 +331,7 @@ func TestEnroll(t *testing.T) {
 	ik, mk := key(t, 2), key(t, 1)
 	ipub := ik.Public().(ed25519.PublicKey)
 	c, h, ch, r := enrollExchange(t, ik, mk)
-	e, err := SignEnrolled(ik, h, ch, r, "m1", "mini0", "mini", "gpu-node")
+	e, err := SignEnrolled(ik, h, ch, r, "m1", "desk0", "desk", "worker-node")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,11 +372,11 @@ func TestEnroll(t *testing.T) {
 		t.Error("duplicate key in facts accepted")
 	}
 	// The name must carry the class, and role and class must be well formed.
-	if _, err := SignEnrolled(ik, h, ch, r, "m1", "gpu0", "mini", "server"); err == nil {
+	if _, err := SignEnrolled(ik, h, ch, r, "m1", "worker0", "desk", "server"); err == nil {
 		t.Error("name without class prefix signed")
 	}
 	for _, role := range []string{"", "GPU", "-x", "x-", "a b", strings.Repeat("a", 33)} {
-		if _, err := SignEnrolled(ik, h, ch, r, "m1", "mini0", "mini", role); err == nil {
+		if _, err := SignEnrolled(ik, h, ch, r, "m1", "desk0", "desk", role); err == nil {
 			t.Errorf("role %q signed", role)
 		}
 	}
@@ -387,11 +387,11 @@ func TestEnroll(t *testing.T) {
 		t.Error("changed role accepted")
 	}
 	moved = e
-	moved.Class, moved.Name = "gpu", "gpu0"
+	moved.Class, moved.Name = "worker", "worker0"
 	if err := VerifyEnrolled(ipub, h, ch, r, moved); err == nil {
 		t.Error("changed class accepted")
 	}
-	forged, _ := SignEnrolled(evil, h, ch, r, "m1", "mini0", "mini", "gpu-node")
+	forged, _ := SignEnrolled(evil, h, ch, r, "m1", "desk0", "desk", "worker-node")
 	if err := VerifyEnrolled(ipub, h, ch, r, forged); err == nil {
 		t.Error("forged enrolled accepted")
 	}
