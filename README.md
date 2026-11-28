@@ -52,6 +52,31 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   cannot be read. The facts also carry the `class` the daemon stored at enrollment, for display:
   Fleet keeps its own record and never takes the class from the facts. Every newer field is
   optional, so an older Fleet ignores it.
+- **Model server.** The facts carry `model_server`, whether a local Ollama server answers and
+  what it holds. The daemon makes two read-only GETs, `/api/version` and `/api/tags`, to
+  `127.0.0.1:11434`: the address, port and paths are constants, nothing from Fleet, the policy or
+  the environment (no proxy) can change them, the request has no headers beyond Go's defaults
+  (`Host`, `User-Agent`, `Accept-Encoding` off), and redirects are not followed. The loopback
+  connection is inside the sandbox (`AF_INET` is allowed, no address filter is set). The whole
+  check has a 2 s limit and each answer is read up to 256 KiB. It never fails the report: on a
+  refused connection, a timeout, a status other than 200, an oversize answer or one that does not
+  parse, `up` is false and `reason` is one fixed word (`unreachable`, `timeout`, `bad_status`,
+  `oversize`, `bad_answer`), never error text or response bytes. When up, the facts carry `kind`
+  (`ollama`), `version` and `models`, each with `name`, `digest`, `size` (bytes),
+  `parameter_size`, `quantization` and `family`, plus `checked_ms` (Unix milliseconds). Every
+  string is limited to letters, digits and `. _ - : / +`, which JSON never escapes, so its
+  encoded size is its length: a name is at most 128 bytes, any other string and the version 64.
+  A version outside the set is `bad_answer`; a model with a string outside the set or over its
+  limit is dropped and `truncated` is set, as it is when more than 64 models are held (the 65th
+  entry is only checked for, nothing after it is read). When the facts are complete, with their
+  errors list, Collect encodes them and, if they take more than 60 KiB (`CollectLimit`), replaces
+  the `model_server` part by `up: false` with reason `oversize`. That limit is 2 KiB
+  (`LateMargin`) under what an enrollment allows (`MaxFactsBytes`, 62 KiB, less than a result may
+  carry), which leaves room for the fields the daemon adds afterwards (`privileged`, `sandbox`,
+  `class`, one `sandbox_` error word). So the model part is never why the facts are too large;
+  the other facts are bounded by their own limits, not by this check.
+  Any local user could answer on that port when no model server runs, so Fleet must treat
+  `model_server` as display-only, self-reported data and never as proof of what runs there.
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.
