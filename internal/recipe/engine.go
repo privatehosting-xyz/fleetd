@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -398,8 +399,16 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		}
 		e.at("saved")
 	}
-	// Fingerprints of paths this recipe no longer writes are dropped.
+	// Fingerprints of paths this recipe no longer writes are dropped, but for unit files: a unit
+	// a later version leaves out stays linked, and only its fingerprint lets unit.remove check
+	// its file before systemctl disable reads it. unit.remove drops it.
 	kept := map[string]string{}
+	units, _ := unitPath(r.Name, "")
+	for p, fp := range run.files {
+		if strings.HasPrefix(p, units) {
+			kept[p] = fp
+		}
+	}
 	for _, s := range r.Steps {
 		var p string
 		switch s.Action {

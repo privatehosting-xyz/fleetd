@@ -1711,7 +1711,7 @@ func TestHostSystem(t *testing.T) {
 	// The helper is played by the runner: on its command line it takes the snapshot of root.
 	var calls []string
 	helperFails, useraddFails := false, false
-	stopExit, isActive := 0, ""
+	stopExit, isActive, isActiveExit := 0, "", 3
 	const binary = "/usr/lib/fleetd/fleetd"
 	snapArgv := strings.Join(snapshot.Argv("/usr/bin/systemd-run", binary), " ")
 	s, err := newHostSystem(root, binary, func(_ context.Context, argv []string) ([]byte, int, error) {
@@ -1734,7 +1734,7 @@ func TestHostSystem(t *testing.T) {
 		case argv[1] == "stop" && strings.HasPrefix(argv[len(argv)-1], "fleet-"):
 			return nil, stopExit, nil
 		case argv[1] == "is-active" && argv[2] == "--":
-			return []byte(isActive + "\n"), 3, nil
+			return []byte(isActive + "\n"), isActiveExit, nil
 		}
 		return nil, 0, nil
 	})
@@ -1836,6 +1836,14 @@ func TestHostSystem(t *testing.T) {
 			t.Fatalf("calls: %s", got)
 		}
 	}
+	// "unknown" with any other status is not is-active's answer for an unknown unit.
+	for code, want := range map[int]bool{3: true, 4: true, 0: false, 1: false} {
+		isActive, isActiveExit = "unknown", code
+		if got, _ := s.UnitStopped(ctx, "fleet-db.service"); got != want {
+			t.Errorf("unknown, exit %d: stopped %v", code, got)
+		}
+	}
+	isActiveExit = 3
 
 	// A unit is linked only as systemd links it: a symbolic link to the recipe's file. The links
 	// are seen as of the last snapshot.

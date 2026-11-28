@@ -397,8 +397,9 @@ For the recipe's unit, the step:
    the unit is then `inactive` or `failed`.
 2. if the link is there, checks the unit file against the fingerprint in the state, since
    `systemctl disable` reads its `[Install]` section. A file that differs, or one the state has
-   no fingerprint for, fails the step with `unit_changed` before `disable`. Then it runs
-   `systemctl disable`, which removes the enablement links and the link `unit.put` made, and
+   no fingerprint for, fails the step with `unit_changed` before `disable`. A missing file
+   passes, as there is nothing to read, so `disable` runs on a dangling link. `systemctl
+   disable` removes the enablement links and the link `unit.put` made, and
    fails with `system` if the unit is still linked after.
 3. deletes `/etc/fleet/<recipe>/units/<unit>` and any temporary file a crash left beside it, and
    runs `systemctl daemon-reload`.
@@ -434,6 +435,13 @@ The daemon keeps `recipes.json` in its state directory, written atomically, mode
 - per recipe: the highest version tried, the hash of the last attempt, and the last step of that
   attempt that finished (`-1` for none), and the fingerprints of the files and unpacked
   directories the recipe wrote.
+
+After an apply that finishes, the fingerprints of paths the recipe no longer writes are dropped,
+except those of unit files: a unit a later version leaves out stays linked, and `unit.remove`
+needs its fingerprint, which it drops itself. A daemon from before this kept no such
+fingerprint, so a unit it saw left out fails `unit.remove` with `unit_changed` on every apply;
+that unit is taken out by hand (`systemctl disable --now <unit>` and deleting its file) and the
+next `unit.remove` is then `unchanged`.
 
 The hash is the hex SHA-256 of the SHA-256 of the recipe bytes followed by the canonical JSON of
 the values. No value or file content is stored. A damaged or unknown state file refuses every

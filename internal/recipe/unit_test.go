@@ -573,6 +573,59 @@ func TestUnitRemoveFails(t *testing.T) {
 	}
 }
 
+// leftOut applies version 2 of the web recipe without its unit steps: the apply succeeds and the
+// unit stays linked, enabled and running, as no step takes it out.
+func leftOut(t *testing.T, r *rig) {
+	t.Helper()
+	v2 := webRecipe(2)
+	v2.Steps = v2.Steps[:4]
+	if res, rerr := r.apply(r.engine(nil), r.args(encode(t, v2), goodValues)); rerr != nil || !res.Done {
+		t.Fatalf("v2: %v %s", rerr, statuses(res))
+	}
+	if r.sys.links["fleet-web.service"] == "" || !r.sys.active["fleet-web.service"] {
+		t.Fatalf("v2 touched the unit: %v %v", r.sys.links, r.sys.active)
+	}
+	if _, ok := r.stateFiles()["/"+webUnitFile]; !ok {
+		t.Fatal("v2 dropped the unit file's fingerprint")
+	}
+}
+
+// A unit one version puts and the next leaves out is still removed by a later unit.remove: its
+// fingerprint outlives the versions that no longer write it.
+func TestUnitRemoveAfterLeftOut(t *testing.T) {
+	r := installed(t)
+	leftOut(t, r)
+	r.events = nil
+	res, rerr := r.apply(r.engine(nil), r.args(encode(t, removeRecipe(3)), nil))
+	if rerr != nil || statuses(res) != "changed" {
+		t.Fatalf("v3: %v %s", rerr, statuses(res))
+	}
+	if !strings.Contains(strings.Join(r.events, ","), "disable fleet-web.service") {
+		t.Fatalf("not disabled: %v", r.events)
+	}
+	r.removed("after left out")
+}
+
+// A unit file changed by hand after a version left it out is still refused.
+func TestUnitRemoveAfterLeftOutEdited(t *testing.T) {
+	r := installed(t)
+	leftOut(t, r)
+	os.WriteFile(filepath.Join(r.root, webUnitFile), []byte("[Install]\nAlso=ssh.service\n"), 0o644)
+	r.events = nil
+	res, _ := r.apply(r.engine(nil), r.args(encode(t, removeRecipe(3)), nil))
+	if statuses(res) != "failed:unit_changed" {
+		t.Fatalf("statuses %s", statuses(res))
+	}
+	for _, e := range r.events {
+		if strings.HasPrefix(e, "disable") {
+			t.Fatalf("disabled a hand-edited unit: %v", r.events)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(r.root, webUnitFile)); err != nil {
+		t.Fatalf("unit file gone: %v", err)
+	}
+}
+
 // dropFingerprint takes the unit file out of the state, as a state from before it was kept.
 func (r *rig) dropFingerprint() {
 	e := r.engine(nil)

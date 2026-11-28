@@ -346,15 +346,19 @@ func (s *hostSystem) StopUnit(ctx context.Context, unit string) error {
 }
 
 // UnitStopped reads the unit's state from systemctl is-active, which prints it whatever its exit
-// status. A unit systemd has not loaded is "inactive" ("unknown" before systemd 230 or so).
+// status. A unit systemd has not loaded is "inactive" ("unknown" on older systemd).
 func (s *hostSystem) UnitStopped(ctx context.Context, unit string) (bool, error) {
-	out, _, err := s.exec(ctx, s.systemd, "is-active", "--", unit)
+	out, code, err := s.exec(ctx, s.systemd, "is-active", "--", unit)
 	if err != nil {
 		return false, err
 	}
 	switch string(bytes.TrimSpace(out)) {
-	case "inactive", "failed", "unknown":
+	case "inactive", "failed":
 		return true, nil
+	case "unknown":
+		// Only as is-active's own answer for a unit it does not know: not running (3) or no such
+		// unit (4).
+		return code == 3 || code == 4, nil
 	}
 	return false, nil
 }
