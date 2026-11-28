@@ -131,10 +131,11 @@ func TestUnpackOwnDeadline(t *testing.T) {
 	if l := r.leftovers(); len(l) != 0 {
 		t.Fatalf("left: %v", l)
 	}
-	// With room for its declared size, the same slow unpack finishes.
+	// With room for its declared size, the same slow unpack finishes. The room (about 20s) is
+	// wide so a loaded -race runner still finishes the 2.5s pause and the unpack inside it.
 	e = r.fetchEngine(b, slow)
 	e.cfg.StepTimeout = time.Millisecond
-	e.cfg.fetchRate, e.cfg.unpackRate = 1<<40, int64(len(arch)+1<<20)/4
+	e.cfg.fetchRate, e.cfg.unpackRate = 1<<40, int64(len(arch)+1<<20)/20
 	res, rerr := r.applyRecipe(e, fetchRecipe(1, fetchStep(b.url("/f/a"), arch, unpackSpec(FormatTarGz))))
 	if rerr != nil || statuses(res) != "changed" {
 		t.Fatalf("%v %s", rerr, statuses(res))

@@ -171,7 +171,6 @@ func (e *Engine) stepTimeout(s Step) time.Duration {
 	return min(d, fetchMaxStep)
 }
 
-// atRate is how long n bytes take at rate bytes a second, rounded up to a whole second.
 // applyBound is how long the steps of r may run, checked between them: timeout, or
 // applyDefaultTimeout for none, plus each file.fetch step's own deadline, at most applyMax.
 func (e *Engine) applyBound(r *Recipe, timeout time.Duration) time.Duration {
@@ -186,6 +185,7 @@ func (e *Engine) applyBound(r *Recipe, timeout time.Duration) time.Duration {
 	return min(timeout, e.cfg.applyMax)
 }
 
+// atRate is how long n bytes take at rate bytes a second, rounded up to a whole second.
 func atRate(n, rate int64) time.Duration {
 	return time.Duration((n+rate-1)/rate) * time.Second
 }
