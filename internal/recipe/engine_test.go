@@ -13,11 +13,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig/sshsigtest"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/internal/testguard"
@@ -29,15 +31,17 @@ func TestMain(m *testing.M) { testguard.Main(m) }
 // fakeSystem is the machine as far as accounts and systemd go. It outlives a simulated crash, as
 // a real machine would.
 type fakeSystem struct {
-	mu       sync.Mutex
-	accounts map[string]Account
-	enabled  map[string]bool
-	active   map[string]bool
-	reloads  int
-	restarts int
-	events   *[]string
-	hook     func(string)
-	failOn   string // a method name that fails
+	mu        sync.Mutex
+	accounts  map[string]Account
+	enabled   map[string]bool
+	active    map[string]bool
+	links     map[string]string // unit name to the file systemd links it to
+	reloads   int
+	restarts  int
+	refreshes int
+	events    *[]string
+	hook      func(string)
+	failOn    string // a method name that fails
 	// unprivileged makes Privileged false, as for a daemon not running as root.
 	unprivileged bool
 }
@@ -47,6 +51,7 @@ func newFakeSystem(events *[]string) *fakeSystem {
 		accounts: map[string]Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid(), Home: "/root", Shell: "/bin/sh"}},
 		enabled:  map[string]bool{},
 		active:   map[string]bool{},
+		links:    map[string]string{},
 		events:   events,
 	}
 }
@@ -67,6 +72,16 @@ func (f *fakeSystem) fail(m string) error {
 	return nil
 }
 
+func (f *fakeSystem) Refresh(context.Context) error {
+	if err := f.fail("Refresh"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.refreshes++
+	f.mu.Unlock()
+	return nil
+}
+
 func (f *fakeSystem) LookupAccount(name string) (Account, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -84,6 +99,29 @@ func (f *fakeSystem) CreateAccount(_ context.Context, name, home string) error {
 	f.accounts[name] = Account{Name: name, UID: os.Getuid(), GID: os.Getgid(), Group: name, Home: home, Shell: "/usr/sbin/nologin"}
 	f.mu.Unlock()
 	f.event("useradd " + name)
+	return nil
+}
+
+func (f *fakeSystem) UnitLinked(u, path string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch t, ok := f.links[u]; {
+	case !ok:
+		return false, nil
+	case t != path:
+		return false, errUnitExists
+	}
+	return true, nil
+}
+
+func (f *fakeSystem) LinkUnit(_ context.Context, path string) error {
+	if err := f.fail("LinkUnit"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.links[filepath.Base(path)] = path
+	f.mu.Unlock()
+	f.event("link " + path)
 	return nil
 }
 
@@ -146,6 +184,8 @@ type rig struct {
 	key    ed25519.PrivateKey
 	seq    int64
 	events []string
+	// unsandboxed is set for a daemon that did not find itself under the full sandbox.
+	unsandboxed bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -178,6 +218,7 @@ func (r *rig) engine(hook func(string)) *Engine {
 		System:    r.sys,
 		Root:      r.root,
 		LockPath:  r.dir.RecipeLockPath(),
+		Sandboxed: func() bool { return !r.unsandboxed },
 		hook:      hook,
 	})
 }
@@ -318,7 +359,7 @@ func TestApplyAndReapply(t *testing.T) {
 	if fi, _ := os.Stat(filepath.Join(r.root, "etc/fleet/web")); fi.Mode().Perm() != 0o755 {
 		t.Fatalf("made directory mode %v", fi.Mode())
 	}
-	unit, _ := os.ReadFile(filepath.Join(r.root, "etc/systemd/system/fleet-web.service"))
+	unit, _ := os.ReadFile(filepath.Join(r.root, "etc/fleet/web/units/fleet-web.service"))
 	for _, want := range []string{"User=fleet-web\n", "NoNewPrivileges=yes\n", "ProtectSystem=strict\n", "ProtectHome=yes\n",
 		"PrivateTmp=yes\n", "CapabilityBoundingSet=\n", `ExecStart="/opt/fleet/web/bin/web" "--config" "/etc/fleet/web/web.conf" "$$HOME"` + "\n",
 		`Environment="MODE=a \"b\" $c"` + "\n", "Description=Fleet web 100%%\n"} {
@@ -331,6 +372,10 @@ func TestApplyAndReapply(t *testing.T) {
 	}
 	if i, j := indexOf(r.events, "reload"), indexOf(r.events, "enable fleet-web.service"); i < 0 || i > j {
 		t.Fatalf("daemon-reload must run before enable: %v", r.events)
+	}
+	if r.sys.links["fleet-web.service"] != "/etc/fleet/web/units/fleet-web.service" ||
+		indexOf(r.events, "link /etc/fleet/web/units/fleet-web.service") > indexOf(r.events, "reload") {
+		t.Fatalf("unit not linked before the reload: %v %v", r.sys.links, r.events)
 	}
 	before := r.tree()
 	restarts := r.sys.restarts
@@ -567,54 +612,57 @@ func TestParseRefuses(t *testing.T) {
 	setPath := func(p string) *Recipe { return mod(func(r *Recipe) { r.Steps[2].File.Path = p }) }
 	setMode := func(m string) *Recipe { return mod(func(r *Recipe) { r.Steps[2].File.Mode = m }) }
 	cases := map[string]*Recipe{
-		"etc passwd":           setPath("/etc/passwd"),
-		"etc fleet prefix":     setPath("/etc/fleetx/a"),
-		"etc fleet itself":     setPath("/etc/fleet"),
-		"other recipe":         setPath("/opt/fleet/other/a"),
-		"systemd by file.put":  setPath("/etc/systemd/system/fleet-x.service"),
-		"dot dot":              setPath("/etc/fleet/../passwd"),
-		"dot":                  setPath("/etc/fleet/./a"),
-		"relative":             setPath("etc/fleet/a"),
-		"double slash":         setPath("/etc/fleet//a"),
-		"trailing slash":       setPath("/etc/fleet/a/"),
-		"newline":              setPath("/etc/fleet/a\nb"),
-		"space":                setPath("/etc/fleet/a b"),
-		"hidden":               setPath("/etc/fleet/.a"),
-		"setuid":               setMode("4755"),
-		"setgid":               setMode("2755"),
-		"sticky":               setMode("1755"),
-		"world writable":       setMode("0666"),
-		"short mode":           setMode("755"),
-		"bad content hash":     mod(func(r *Recipe) { r.Steps[2].File.SHA256 = sum("other") }),
-		"unknown owner":        mod(func(r *Recipe) { r.Steps[2].File.Owner = "nobody" }),
-		"owner before account": mod(func(r *Recipe) { r.Steps[0], r.Steps[1] = r.Steps[1], r.Steps[0] }),
-		"undeclared slot":      mod(func(r *Recipe) { r.Steps[1].File.Content = "{{secret}}"; r.Steps[1].File.SHA256 = sum("{{secret}}") }),
-		"unclosed slot":        mod(func(r *Recipe) { r.Steps[1].File.Content = "{{addr"; r.Steps[1].File.SHA256 = sum("{{addr") }),
-		"account name":         mod(func(r *Recipe) { r.Steps[0].Account.Name = "web" }),
-		"account home":         mod(func(r *Recipe) { r.Steps[0].Account.Home = "/home/web" }),
-		"unit name":            mod(func(r *Recipe) { r.Steps[4].Unit.Name = "web.service" }),
-		"unit name path":       mod(func(r *Recipe) { r.Steps[4].Unit.Name = "fleet-../x.service" }),
-		"unit user root":       mod(func(r *Recipe) { r.Steps[4].Unit.User = "root" }),
-		"exec outside":         mod(func(r *Recipe) { r.Steps[4].Unit.Exec[0] = "/bin/sh" }),
-		"exec other recipe":    mod(func(r *Recipe) { r.Steps[4].Unit.Exec[0] = "/opt/fleet/other/x" }),
-		"exec arg newline":     mod(func(r *Recipe) { r.Steps[4].Unit.Exec[1] = "a\nExecStartPre=/bin/sh" }),
-		"env newline":          mod(func(r *Recipe) { r.Steps[4].Unit.Environment[0].Value = "a\n[Service]" }),
-		"description newline":  mod(func(r *Recipe) { r.Steps[4].Unit.Description = "a\nUser=root" }),
-		"credentials":          mod(func(r *Recipe) { r.Steps[4].Unit.Credentials = []string{"x"} }),
-		"restart policy":       mod(func(r *Recipe) { r.Steps[4].Unit.Restart = "on-abort" }),
-		"enable foreign unit":  mod(func(r *Recipe) { r.Steps[5].Name = "fleet-other.service" }),
-		"enable sshd":          mod(func(r *Recipe) { r.Steps[5].Name = "ssh.service" }),
-		"two fields":           mod(func(r *Recipe) { r.Steps[5].File = r.Steps[1].File }),
-		"unknown action":       mod(func(r *Recipe) { r.Steps[5].Action = "pkg.install" }),
-		"repeated id":          mod(func(r *Recipe) { r.Steps[1].ID = "s0" }),
-		"bad class":            mod(func(r *Recipe) { r.Class = "GPU" }),
-		"version zero":         mod(func(r *Recipe) { r.Version = 0 }),
-		"format":               mod(func(r *Recipe) { r.Format = 2 }),
-		"cidr not masked":      mod(func(r *Recipe) { r.Values[0].CIDR = "192.0.2.1/24" }),
-		"suffix bad":           mod(func(r *Recipe) { r.Values[2].Suffix = "example.com." }),
-		"port with params":     mod(func(r *Recipe) { r.Values[1].CIDR = "192.0.2.0/24" }),
-		"repeated value":       mod(func(r *Recipe) { r.Values[1].Name = "addr" }),
-		"same path twice":      mod(func(r *Recipe) { r.Steps[3].File.Path = r.Steps[2].File.Path }),
+		"etc passwd":              setPath("/etc/passwd"),
+		"etc fleet prefix":        setPath("/etc/fleetx/a"),
+		"etc fleet itself":        setPath("/etc/fleet"),
+		"other recipe":            setPath("/opt/fleet/other/a"),
+		"systemd by file.put":     setPath("/etc/systemd/system/fleet-x.service"),
+		"units by file.put":       setPath("/etc/fleet/web/units/fleet-web.service"),
+		"units dir by file.put":   setPath("/etc/fleet/web/units"),
+		"other units by file.put": setPath("/etc/fleet/units/fleet-units.service"),
+		"dot dot":                 setPath("/etc/fleet/../passwd"),
+		"dot":                     setPath("/etc/fleet/./a"),
+		"relative":                setPath("etc/fleet/a"),
+		"double slash":            setPath("/etc/fleet//a"),
+		"trailing slash":          setPath("/etc/fleet/a/"),
+		"newline":                 setPath("/etc/fleet/a\nb"),
+		"space":                   setPath("/etc/fleet/a b"),
+		"hidden":                  setPath("/etc/fleet/.a"),
+		"setuid":                  setMode("4755"),
+		"setgid":                  setMode("2755"),
+		"sticky":                  setMode("1755"),
+		"world writable":          setMode("0666"),
+		"short mode":              setMode("755"),
+		"bad content hash":        mod(func(r *Recipe) { r.Steps[2].File.SHA256 = sum("other") }),
+		"unknown owner":           mod(func(r *Recipe) { r.Steps[2].File.Owner = "nobody" }),
+		"owner before account":    mod(func(r *Recipe) { r.Steps[0], r.Steps[1] = r.Steps[1], r.Steps[0] }),
+		"undeclared slot":         mod(func(r *Recipe) { r.Steps[1].File.Content = "{{secret}}"; r.Steps[1].File.SHA256 = sum("{{secret}}") }),
+		"unclosed slot":           mod(func(r *Recipe) { r.Steps[1].File.Content = "{{addr"; r.Steps[1].File.SHA256 = sum("{{addr") }),
+		"account name":            mod(func(r *Recipe) { r.Steps[0].Account.Name = "web" }),
+		"account home":            mod(func(r *Recipe) { r.Steps[0].Account.Home = "/home/web" }),
+		"unit name":               mod(func(r *Recipe) { r.Steps[4].Unit.Name = "web.service" }),
+		"unit name path":          mod(func(r *Recipe) { r.Steps[4].Unit.Name = "fleet-../x.service" }),
+		"unit user root":          mod(func(r *Recipe) { r.Steps[4].Unit.User = "root" }),
+		"exec outside":            mod(func(r *Recipe) { r.Steps[4].Unit.Exec[0] = "/bin/sh" }),
+		"exec other recipe":       mod(func(r *Recipe) { r.Steps[4].Unit.Exec[0] = "/opt/fleet/other/x" }),
+		"exec arg newline":        mod(func(r *Recipe) { r.Steps[4].Unit.Exec[1] = "a\nExecStartPre=/bin/sh" }),
+		"env newline":             mod(func(r *Recipe) { r.Steps[4].Unit.Environment[0].Value = "a\n[Service]" }),
+		"description newline":     mod(func(r *Recipe) { r.Steps[4].Unit.Description = "a\nUser=root" }),
+		"credentials":             mod(func(r *Recipe) { r.Steps[4].Unit.Credentials = []string{"x"} }),
+		"restart policy":          mod(func(r *Recipe) { r.Steps[4].Unit.Restart = "on-abort" }),
+		"enable foreign unit":     mod(func(r *Recipe) { r.Steps[5].Name = "fleet-other.service" }),
+		"enable sshd":             mod(func(r *Recipe) { r.Steps[5].Name = "ssh.service" }),
+		"two fields":              mod(func(r *Recipe) { r.Steps[5].File = r.Steps[1].File }),
+		"unknown action":          mod(func(r *Recipe) { r.Steps[5].Action = "pkg.install" }),
+		"repeated id":             mod(func(r *Recipe) { r.Steps[1].ID = "s0" }),
+		"bad class":               mod(func(r *Recipe) { r.Class = "GPU" }),
+		"version zero":            mod(func(r *Recipe) { r.Version = 0 }),
+		"format":                  mod(func(r *Recipe) { r.Format = 2 }),
+		"cidr not masked":         mod(func(r *Recipe) { r.Values[0].CIDR = "192.0.2.1/24" }),
+		"suffix bad":              mod(func(r *Recipe) { r.Values[2].Suffix = "example.com." }),
+		"port with params":        mod(func(r *Recipe) { r.Values[1].CIDR = "192.0.2.0/24" }),
+		"repeated value":          mod(func(r *Recipe) { r.Values[1].Name = "addr" }),
+		"same path twice":         mod(func(r *Recipe) { r.Steps[3].File.Path = r.Steps[2].File.Path }),
 		// Each recipe owns only its own files, accounts and units.
 		"etc fleet shared":       setPath("/etc/fleet/a"),
 		"etc fleet other recipe": setPath("/etc/fleet/other/a"),
@@ -760,6 +808,67 @@ func TestUnprivileged(t *testing.T) {
 	}
 }
 
+// A daemon that did not find itself under the full sandbox neither advertises nor applies, and
+// refuses before the seq or the state is touched.
+func TestUnsandboxed(t *testing.T) {
+	r := newRig(t)
+	r.unsandboxed = true
+	e := r.engine(nil)
+	if e.Advertise() {
+		t.Fatal("advertised without the full sandbox")
+	}
+	args := r.args(encode(t, webRecipe(1)), goodValues)
+	_, rerr := e.Apply(context.Background(), Request{Seq: 5, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
+	r.untouched()
+	if b, _ := r.dir.ReadRecipeState(); b != nil {
+		t.Fatalf("state written: %s", b)
+	}
+	if _, err := os.Stat(r.dir.RecipeLockPath()); err == nil {
+		t.Fatal("lock file made")
+	}
+	// The check is made at each call, so the same engine applies once the sandbox is whole, and
+	// refuses again when it no longer is (a mount that appeared later, say).
+	r.unsandboxed = false
+	if r.sys.refreshes != 0 {
+		t.Fatal("a refused apply took a snapshot")
+	}
+	if !e.Advertise() {
+		t.Fatal("not advertised under the full sandbox")
+	}
+	if _, rerr := e.Apply(context.Background(), Request{Seq: 5, Args: args}, nil); rerr != nil {
+		t.Fatalf("after: %+v", rerr)
+	}
+	if r.sys.refreshes != 1 {
+		t.Fatalf("an apply took %d snapshots", r.sys.refreshes)
+	}
+	r.unsandboxed = true
+	before, _ := r.dir.ReadRecipeState()
+	_, rerr = e.Apply(context.Background(), Request{Seq: 6, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
+	if after, _ := r.dir.ReadRecipeState(); string(after) != string(before) {
+		t.Fatal("state changed by a refused apply")
+	}
+	// No check at all is no sandbox.
+	cfg := r.engine(nil).cfg
+	cfg.Sandboxed = nil
+	if NewEngine(cfg).Advertise() {
+		t.Fatal("advertised with no sandbox check")
+	}
+}
+
+// An apply whose snapshot of the accounts fails stops before any step.
+func TestRefreshFails(t *testing.T) {
+	r := newRig(t)
+	r.sys.failOn = "Refresh"
+	_, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeStateError)
+	r.untouched()
+	if len(r.events) != 0 {
+		t.Fatalf("a step ran: %v", r.events)
+	}
+}
+
 func TestExistingDirsKept(t *testing.T) {
 	r := newRig(t)
 	for d, m := range map[string]os.FileMode{"etc/fleet": 0o700, "etc/fleet/web": 0o750, "opt/fleet": 0o711} {
@@ -854,14 +963,16 @@ func TestUnsafeTree(t *testing.T) {
 		t.Fatalf("directory at file path: %s", statuses(res))
 	}
 
-	// A missing fixed root (/etc/systemd/system) is not made.
+	// A missing fixed root (/etc) is not made.
 	r = newRig(t)
-	os.Remove(filepath.Join(r.root, "etc/systemd/system"))
+	for _, d := range []string{"etc/systemd/system", "etc/systemd", "etc"} {
+		os.Remove(filepath.Join(r.root, d))
+	}
 	res, _ = r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
 	if !strings.Contains(statuses(res), "failed:missing_parent") {
-		t.Fatalf("missing unit dir: %s", statuses(res))
+		t.Fatalf("missing /etc: %s", statuses(res))
 	}
-	if _, err := os.Stat(filepath.Join(r.root, "etc/systemd/system")); err == nil {
+	if _, err := os.Stat(filepath.Join(r.root, "etc")); err == nil {
 		t.Fatal("made a fixed root")
 	}
 
@@ -918,6 +1029,132 @@ func TestSystemFailure(t *testing.T) {
 	res, rerr = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
 	if rerr != nil || !strings.HasSuffix(statuses(res), "unchanged changed") {
 		t.Fatalf("rerun after a failed restart: %v %s", rerr, statuses(res))
+	}
+}
+
+// unreadableRecipe writes one file the daemon cannot read back once written: mode 0200, as a file
+// given to an account with no read bit for its owner's group or others is to a root daemon
+// without CAP_DAC_OVERRIDE.
+func unreadableRecipe() *Recipe {
+	rec := webRecipe(1)
+	rec.Steps = []Step{file("/etc/fleet/web/secret.conf", "0200", "root", TemplateNone, "token\n")}
+	rec.Steps[0].ID = "s0"
+	return rec
+}
+
+func TestUnreadableFileFingerprint(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	r := newRig(t)
+	e := r.engine(nil)
+	p := filepath.Join(r.root, "etc/fleet/web/secret.conf")
+	res, rerr := r.apply(e, r.args(encode(t, unreadableRecipe()), goodValues))
+	if rerr != nil || statuses(res) != "changed" {
+		t.Fatalf("first apply: %v %s", rerr, statuses(res))
+	}
+	if _, err := os.Open(p); err == nil {
+		t.Fatal("the test file is readable; the case is not covered")
+	}
+	// Unchanged by its fingerprint, with no read.
+	res, rerr = r.apply(e, r.args(encode(t, unreadableRecipe()), goodValues))
+	if rerr != nil || statuses(res) != "unchanged" {
+		t.Fatalf("second apply: %v %s", rerr, statuses(res))
+	}
+	// Any change to the file (here a write of the same size) moves its change time, so it is
+	// written again.
+	if err := os.WriteFile(p, []byte("TOKEN\n"), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	res, rerr = r.apply(e, r.args(encode(t, unreadableRecipe()), goodValues))
+	if rerr != nil || statuses(res) != "changed" {
+		t.Fatalf("after tampering: %v %s", rerr, statuses(res))
+	}
+	os.Chmod(p, 0o600)
+	if b, _ := os.ReadFile(p); string(b) != "token\n" {
+		t.Fatalf("not rewritten: %q", b)
+	}
+	os.Chmod(p, 0o200)
+	// With no fingerprint kept (state lost, or from before), it is written again too.
+	b, _ := r.dir.ReadRecipeState()
+	var st stateFile
+	json.Unmarshal(b, &st)
+	if len(st.Recipes["web"].Files) != 1 {
+		t.Fatalf("fingerprint not kept: %s", b)
+	}
+	rs := st.Recipes["web"]
+	rs.Files = nil
+	st.Recipes["web"] = rs
+	b, _ = json.Marshal(st)
+	if err := r.dir.WriteRecipeState(b); err != nil {
+		t.Fatal(err)
+	}
+	res, rerr = r.apply(e, r.args(encode(t, unreadableRecipe()), goodValues))
+	if rerr != nil || statuses(res) != "changed" {
+		t.Fatalf("no fingerprint: %v %s", rerr, statuses(res))
+	}
+	res, rerr = r.apply(e, r.args(encode(t, unreadableRecipe()), goodValues))
+	if rerr != nil || statuses(res) != "unchanged" {
+		t.Fatalf("after the rewrite: %v %s", rerr, statuses(res))
+	}
+}
+
+func TestDamagedFingerprints(t *testing.T) {
+	good := sum("x")
+	for _, files := range []string{
+		`{"/etc/fleet/web/a":"nonsense"}`,
+		`{"etc/fleet/web/a":"1:2:3.000000000:4:644:0:0:` + good + `"}`,
+		`{"/etc/fleet/web/../a":"1:2:3.000000000:4:644:0:0:` + good + `"}`,
+		`{"/etc/fleet/web/a":"1:2:3.0:4:644:0:0:` + good + `"}`,
+	} {
+		r := newRig(t)
+		s := `{"version":1,"seq":1,"recipes":{"web":{"version":1,"hash":"` + sum("h") + `","step":0,"files":` + files + `}}}`
+		if err := r.dir.WriteRecipeState([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		_, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+		refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeStateError)
+		r.untouched()
+	}
+	// The same state with a well-formed fingerprint is accepted.
+	r := newRig(t)
+	s := `{"version":1,"seq":1,"recipes":{"web":{"version":1,"hash":"` + sum("h") + `","step":0,"files":{"/etc/fleet/web/a":"1:2:3.000000000:4:644:0:0:` + good + `"}}}}`
+	if err := r.dir.WriteRecipeState([]byte(s)); err != nil {
+		t.Fatal(err)
+	}
+	r.seq = 1
+	if _, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues)); rerr != nil {
+		t.Fatalf("good fingerprint refused: %+v", rerr)
+	}
+}
+
+func TestLinkFailure(t *testing.T) {
+	r := newRig(t)
+	r.sys.failOn = "LinkUnit"
+	e := r.engine(nil)
+	res, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+	if !strings.HasSuffix(statuses(res), "failed:system") || len(res.Steps) != 5 {
+		t.Fatalf("statuses %s", statuses(res))
+	}
+	r.sys.failOn = ""
+	res, rerr = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	if rerr != nil || !res.Done || res.Steps[4].Status != proto.StepChanged {
+		t.Fatalf("rerun: %v %s", rerr, statuses(res))
+	}
+}
+
+func TestUnitExists(t *testing.T) {
+	r := newRig(t)
+	// A unit of the same name that is not the recipe's link: left alone, the step fails.
+	r.sys.links["fleet-web.service"] = "/usr/lib/systemd/system/fleet-web.service"
+	res, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+	if !strings.HasSuffix(statuses(res), "failed:unit_exists") {
+		t.Fatalf("statuses %s", statuses(res))
+	}
+	if r.sys.links["fleet-web.service"] != "/usr/lib/systemd/system/fleet-web.service" || indexOf(r.events, "reload") >= 0 {
+		t.Fatalf("other unit touched: %v %v", r.sys.links, r.events)
 	}
 }
 
@@ -1100,7 +1337,7 @@ func TestReportsAreWellFormed(t *testing.T) {
 
 func TestHostSystem(t *testing.T) {
 	root := t.TempDir()
-	for _, p := range []string{"usr/sbin/useradd", "usr/sbin/nologin", "usr/bin/systemctl"} {
+	for _, p := range []string{"usr/sbin/useradd", "usr/sbin/nologin", "usr/bin/systemctl", "usr/bin/systemd-run"} {
 		os.MkdirAll(filepath.Join(root, filepath.Dir(p)), 0o755)
 		os.WriteFile(filepath.Join(root, p), nil, 0o755)
 	}
@@ -1108,15 +1345,44 @@ func TestHostSystem(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("root:x:0:0:root:/root:/bin/bash\n# c\nfleet-web:x:998:997::/var/lib/fleet/web:/usr/sbin/nologin\n"+
 		"fleet-db:x:996:995::/var/lib/fleet/db:/usr/sbin/nologin\n"), 0o644)
 	os.WriteFile(filepath.Join(root, "etc/group"), []byte("root:x:0:\nsudo:x:27:alice,fleet-web\nfleet-web:x:997:\nfleet-db:x:995:\nshare:x:995:\n"), 0o644)
+	unitDir := filepath.Join(root, "etc/systemd/system")
+	os.MkdirAll(unitDir, 0o755)
+	if err := os.MkdirAll(filepath.Join(root, snapshot.Dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The helper is played by the runner: on its command line it takes the snapshot of root.
 	var calls []string
-	s, err := newHostSystem(root, func(_ context.Context, argv []string) ([]byte, int, error) {
-		calls = append(calls, strings.Join(argv, " "))
-		if argv[1] == "is-enabled" {
+	helperFails, useraddFails := false, false
+	const binary = "/usr/lib/fleetd/fleetd"
+	snapArgv := strings.Join(snapshot.Argv("/usr/bin/systemd-run", binary), " ")
+	s, err := newHostSystem(root, binary, func(_ context.Context, argv []string) ([]byte, int, error) {
+		line := strings.Join(argv, " ")
+		calls = append(calls, line)
+		switch {
+		case line == snapArgv:
+			if helperFails {
+				return nil, 1, nil
+			}
+			snap, err := snapshot.Take(root, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return nil, 0, snapshot.Write(filepath.Join(root, snapshot.Dir), snap)
+		case useraddFails && strings.Contains(line, "/usr/sbin/useradd"):
+			return nil, 1, nil
+		case argv[1] == "is-enabled":
 			return []byte("disabled\n"), 1, nil
 		}
 		return nil, 0, nil
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LookupAccount("root"); !errors.Is(err, errNoSnapshot) {
+		t.Fatalf("lookup before a snapshot: %v", err)
+	}
+	ctx := context.Background()
+	if err := s.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
 	a, ok, err := s.LookupAccount("fleet-web")
@@ -1138,7 +1404,7 @@ func TestHostSystem(t *testing.T) {
 	if _, ok, _ := s.LookupAccount("fleet-none"); ok {
 		t.Fatal("found a missing account")
 	}
-	ctx := context.Background()
+	calls = nil
 	s.CreateAccount(ctx, "fleet-db", "/var/lib/fleet/db")
 	s.DaemonReload(ctx)
 	on, _ := s.UnitEnabled(ctx, "fleet-db.service")
@@ -1148,8 +1414,21 @@ func TestHostSystem(t *testing.T) {
 	if on || !act {
 		t.Fatal("unit state misread")
 	}
+	// useradd keeps CAP_CHOWN, and the marker that puts it out of the daemon's reach, and nothing
+	// else. Drop-ins add to a capability set, so none may name more.
+	if all := strings.Join(AccountUnitSandbox, "\n"); !strings.Contains(all, "CapabilityBoundingSet=CAP_CHOWN "+snapshot.MarkerCap+"\n") ||
+		strings.Count(all, "CAP_") != 2 {
+		t.Fatalf("useradd capabilities: %v", AccountUnitSandbox)
+	}
+	props := ""
+	for _, p := range AccountUnitSandbox {
+		props += " --property=" + p
+	}
 	want := []string{
-		"/usr/sbin/useradd --system --user-group --no-create-home --home-dir /var/lib/fleet/db --shell /usr/sbin/nologin -- fleet-db",
+		"/usr/bin/systemd-run --quiet --collect --no-ask-password --service-type=oneshot --unit=fleetd-account-fleet-db.service" +
+			" --description=fleetd: make account fleet-db" + props +
+			" -- /usr/sbin/useradd --system --user-group --no-create-home --no-log-init --home-dir /var/lib/fleet/db --shell /usr/sbin/nologin -- fleet-db",
+		snapArgv,
 		"/usr/bin/systemctl daemon-reload",
 		"/usr/bin/systemctl is-enabled -- fleet-db.service",
 		"/usr/bin/systemctl enable -- fleet-db.service",
@@ -1158,6 +1437,58 @@ func TestHostSystem(t *testing.T) {
 	}
 	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("calls:\n%s", strings.Join(calls, "\n"))
+	}
+
+	// A unit is linked only as systemd links it: a symbolic link to the recipe's file. The links
+	// are seen as of the last snapshot.
+	const p = "/etc/fleet/db/units/fleet-db.service"
+	if ok, err := s.UnitLinked("fleet-db.service", p); ok || err != nil {
+		t.Fatalf("missing link: %v %v", ok, err)
+	}
+	os.Symlink(p, filepath.Join(unitDir, "fleet-db.service"))
+	if ok, _ := s.UnitLinked("fleet-db.service", p); ok {
+		t.Fatal("link seen before a snapshot")
+	}
+	os.Symlink("/etc/fleet/x/units/fleet-db.service", filepath.Join(unitDir, "fleet-dbx.service"))
+	os.WriteFile(filepath.Join(unitDir, "fleet-dby.service"), nil, 0o644)
+	if err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.UnitLinked("fleet-db.service", p); !ok || err != nil {
+		t.Fatalf("link: %v %v", ok, err)
+	}
+	for _, u := range []string{"fleet-dbx.service", "fleet-dby.service"} {
+		if _, err := s.UnitLinked(u, "/etc/fleet/db/units/"+u); !errors.Is(err, errUnitExists) {
+			t.Fatalf("%s: %v", u, err)
+		}
+	}
+	calls = nil
+	s.LinkUnit(ctx, p)
+	if fmt.Sprint(calls) != "[/usr/bin/systemctl link -- "+p+"]" {
+		t.Fatalf("link: %v", calls)
+	}
+	// useradd's unit failing is CreateAccount failing, and nothing is refreshed after it.
+	useraddFails = true
+	calls = nil
+	if err := s.CreateAccount(ctx, "fleet-x", "/var/lib/fleet/x"); err == nil || len(calls) != 1 {
+		t.Fatalf("a failing useradd: %v, calls %v", err, calls)
+	}
+	useraddFails = false
+	// A helper that fails leaves no snapshot, so nothing is looked up from an old one.
+	helperFails = true
+	if err := s.Refresh(ctx); err == nil {
+		t.Fatal("refresh with a failing helper")
+	}
+	if _, _, err := s.LookupAccount("root"); !errors.Is(err, errNoSnapshot) {
+		t.Fatalf("lookup after a failed refresh: %v", err)
+	}
+	if _, err := s.UnitLinked("fleet-db.service", p); !errors.Is(err, errNoSnapshot) {
+		t.Fatalf("link after a failed refresh: %v", err)
+	}
+	// Without systemd-run, recipes cannot make accounts, and the system is not made at all.
+	os.Remove(filepath.Join(root, "usr/bin/systemd-run"))
+	if _, err := newHostSystem(root, binary, nil); err == nil {
+		t.Fatal("made without systemd-run")
 	}
 }
 
@@ -1174,5 +1505,160 @@ func TestNoTempFilesLeft(t *testing.T) {
 	sort.Strings(names)
 	if len(names) != 0 {
 		t.Fatalf("temporary files left: %v", names)
+	}
+}
+
+// TestUnitPinned changes the unit file just before each time the daemon checks it against the
+// recipe, which is just before each call that has systemd read it (link, reload, enable,
+// restart): the step fails with unit_changed and systemd is not asked to do anything more.
+func TestUnitPinned(t *testing.T) {
+	p, _ := unitPath("web", "fleet-web.service")
+	for _, second := range []bool{false, true} {
+		for n := 1; ; n++ {
+			r := newRig(t)
+			if second {
+				if _, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues)); rerr != nil {
+					t.Fatal(rerr)
+				}
+				// Not running: the second apply restarts it, so it checks the file there too.
+				r.sys.active["fleet-web.service"] = false
+			}
+			pins, mark := 0, -1
+			hook := func(point string) {
+				if point != "pin" {
+					return
+				}
+				if pins++; pins == n {
+					mark = len(r.events)
+					f := filepath.Join(r.root, p)
+					b, err := os.ReadFile(f)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The same size, mode and owner: only the content tells.
+					b[len(b)-2] ^= 1
+					if err := os.WriteFile(f, b, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			res, rerr := r.apply(r.engine(hook), r.args(encode(t, webRecipe(1)), goodValues))
+			if mark < 0 {
+				if rerr != nil || n < 3 {
+					t.Fatalf("second=%v: only %d checks: %v", second, n-1, rerr)
+				}
+				break
+			}
+			if rerr == nil || rerr.Message != proto.RecipeStepFailed {
+				t.Fatalf("second=%v check %d: %v %s", second, n, rerr, statuses(res))
+			}
+			last := res.Steps[len(res.Steps)-1]
+			if last.Error != "unit_changed" {
+				t.Fatalf("second=%v check %d: %+v", second, n, last)
+			}
+			if after := r.events[mark:]; len(after) != 0 {
+				t.Fatalf("second=%v check %d: systemd was asked %v after the change", second, n, after)
+			}
+			// The next apply writes the file again and goes on.
+			if res, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues)); rerr != nil || !res.Done {
+				t.Fatalf("second=%v check %d: rerun %v", second, n, rerr)
+			}
+		}
+	}
+}
+
+// TestUnitPinnedMissing: a unit file removed or replaced by a link after it was written is not
+// handed to systemd either.
+func TestUnitPinnedMissing(t *testing.T) {
+	p, _ := unitPath("web", "fleet-web.service")
+	for _, how := range []string{"remove", "link", "chmod"} {
+		r := newRig(t)
+		done := false
+		hook := func(point string) {
+			if point != "pin" || done {
+				return
+			}
+			done = true
+			f := filepath.Join(r.root, p)
+			switch how {
+			case "remove":
+				os.Remove(f)
+			case "link":
+				os.Rename(f, f+".x")
+				os.Symlink(f+".x", f)
+			case "chmod":
+				os.Chmod(f, 0o664)
+			}
+		}
+		res, rerr := r.apply(r.engine(hook), r.args(encode(t, webRecipe(1)), goodValues))
+		if rerr == nil || indexOf(r.events, "link "+p) >= 0 {
+			t.Fatalf("%s: %v %v", how, rerr, r.events)
+		}
+		if w := res.Steps[len(res.Steps)-1].Error; w != "unit_changed" && w != "symlink" {
+			t.Fatalf("%s: %s", how, w)
+		}
+	}
+}
+
+// TestSandboxLostDuringApply: the sandbox is asked again once the apply holds its lock, and
+// before each step. Lost under the lock, the apply is refused before the seq is spent; lost
+// before a step, the apply stops there and nothing more is changed.
+func TestSandboxLostDuringApply(t *testing.T) {
+	steps := len(webRecipe(1).Steps)
+	// Calls: 1 before the lock, 2 under it, then one before each step.
+	for fail := 2; fail <= steps+2; fail++ {
+		r := newRig(t)
+		cfg := r.engine(nil).cfg
+		calls := 0
+		cfg.Sandboxed = func() bool { calls++; return calls < fail }
+		e := NewEngine(cfg)
+		data, rerr := e.Apply(context.Background(), Request{Seq: 5, Args: r.args(encode(t, webRecipe(1)), goodValues)}, nil)
+		if fail == 2 {
+			refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
+			if b, _ := r.dir.ReadRecipeState(); b != nil || r.sys.refreshes != 0 {
+				t.Fatalf("refused under the lock, yet state %s, %d snapshots", b, r.sys.refreshes)
+			}
+			r.untouched()
+			continue
+		}
+		if rerr == nil || rerr.Code != proto.ErrCodeFailed || rerr.Message != proto.RecipeUnsupported {
+			t.Fatalf("lost before step %d: %+v", fail-3, rerr)
+		}
+		var res proto.RecipeApplyResult
+		if err := json.Unmarshal(data, &res); err != nil || len(res.Steps) != fail-3 || res.Done {
+			t.Fatalf("lost before step %d: ran %d steps (%s)", fail-3, len(res.Steps), data)
+		}
+		if calls != fail {
+			t.Fatalf("asked %d times", calls)
+		}
+	}
+}
+
+// TestMarkerKept: systemd takes some capabilities out of the bounding set for some directives,
+// and does so after CapabilityBoundingSet. The snapshot helper and useradd's unit both hold
+// snapshot.MarkerCap to keep the daemon out, so no directive of either may take it. The helper
+// checks it got the marker when it runs; useradd's unit has the same such directives as the
+// helper's, so a helper that runs means useradd's unit kept the marker too.
+func TestMarkerKept(t *testing.T) {
+	strips := map[string][]string{
+		"ProtectClock=yes":         {"CAP_SYS_TIME", "CAP_WAKE_ALARM"},
+		"ProtectKernelModules=yes": {"CAP_SYS_MODULE"},
+		"ProtectKernelLogs=yes":    {"CAP_SYSLOG"},
+		"PrivateDevices=yes":       {"CAP_MKNOD", "CAP_SYS_RAWIO"},
+	}
+	stripping := func(props []string) []string {
+		var out []string
+		for _, p := range props {
+			if caps, ok := strips[p]; ok {
+				out = append(out, p)
+				if slices.Contains(caps, snapshot.MarkerCap) {
+					t.Errorf("%s takes %s out", p, snapshot.MarkerCap)
+				}
+			}
+		}
+		return out
+	}
+	if h, a := stripping(snapshot.Sandbox), stripping(AccountUnitSandbox); !slices.Equal(h, a) {
+		t.Errorf("the helper's unit has %v, useradd's %v", h, a)
 	}
 }

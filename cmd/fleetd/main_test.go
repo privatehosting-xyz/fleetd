@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,7 +57,8 @@ func (b *box) env(stdin string) *env {
 	client := agent.NewHTTPClient(b.srv.Roots(), testguard.Control)
 	return &env{
 		stdin: strings.NewReader(stdin), stdout: &b.out, stderr: &b.errOut, goos: "linux",
-		skipOwnerCheck: true, geteuid: func() int { return 1000 },
+		// The Linux daemon runs as root; skipOwnerCheck stands in for the root-owned files.
+		skipOwnerCheck: true, geteuid: func() int { return 0 },
 		collect:   func(context.Context, facts.Request) proto.Facts { return proto.Facts{Hostname: "box.example.com"} },
 		enrollCfg: func(c *agent.EnrollConfig) { c.HTTPClient = client },
 		agentConfig: func(c *agent.Config) {
@@ -118,12 +120,9 @@ func TestEnrollRunAndRemove(t *testing.T) {
 	defer cancel()
 	done := make(chan int, 1)
 	re := b.env("")
-	re.getenv = func(k string) string {
-		if k == "FLEETD_SANDBOX" {
-			return "minimal"
-		}
-		return ""
-	}
+	var status atomic.Value
+	status.Store(sandboxedStatus)
+	re.readProc = func(name string) ([]byte, error) { return []byte(status.Load().(string)), nil }
 	go func() { done <- re.main(ctx, b.args("run")) }()
 	sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 	defer scancel()
@@ -132,8 +131,15 @@ func TestEnrollRunAndRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := s.Do(sctx, s.NewCommand(proto.ActionFacts, 1, nil))
-	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") || !strings.Contains(string(r.Result.Data), `"sandbox":"minimal"`) {
+	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") || !strings.Contains(string(r.Result.Data), `"sandbox":"minimal"`) ||
+		!strings.Contains(string(r.Result.Data), `"privileged":true`) {
 		t.Fatalf("facts: %v %+v", err, r)
+	}
+	// Not full: the facts say why in a fixed word, and report no sandbox.
+	status.Store(strings.Replace(sandboxedStatus, "0000000000000000", "0000000000000001", 1))
+	r, err = s.Do(sctx, s.NewCommand(proto.ActionFacts, 1, nil))
+	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), `"sandbox_mounts"`) || strings.Contains(string(r.Result.Data), `"sandbox":`) {
+		t.Fatalf("facts, not full: %v %+v", err, r)
 	}
 
 	// Removal in Fleet stops the daemon for good, with status 0 so the service manager leaves it.
@@ -215,7 +221,9 @@ func TestEnrollRefusesCodeForAnotherServer(t *testing.T) {
 func TestInstallNeedsRootOrDryRun(t *testing.T) {
 	b := newBox(t)
 	code := b.srv.NewCode("worker", "worker-node", time.Hour)
-	if st := b.env(code.String()).main(context.Background(), []string{"install"}); st != exitUsage || !strings.Contains(b.errOut.String(), "root") {
+	e := b.env(code.String())
+	e.geteuid = func() int { return 1000 }
+	if st := e.main(context.Background(), []string{"install"}); st != exitUsage || !strings.Contains(b.errOut.String(), "root") {
 		t.Fatalf("%d %q", st, b.errOut.String())
 	}
 	for _, goos := range []string{"linux", "darwin"} {
@@ -236,24 +244,31 @@ func TestInstallNeedsRootOrDryRun(t *testing.T) {
 	}
 }
 
-func TestRunRefusesRootAndStopsLaunchdRestarts(t *testing.T) {
+func TestRunNeedsRootOnLinuxOnly(t *testing.T) {
 	b := newBox(t)
 	code := b.srv.NewCode("worker", "worker-node", time.Hour)
 	b.writePolicy(code)
 	b.enroll(code)
 
+	// On Linux the daemon is root, as its unit runs it; as anyone else it stops at once.
 	e := b.env("")
-	e.geteuid = func() int { return 0 }
+	e.geteuid = func() int { return 1000 }
+	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "must run as root") {
+		t.Fatalf("run as a user on Linux: %d %q", st, b.errOut.String())
+	}
+	// On macOS it runs as its own user and refuses root.
+	e = b.env("")
+	e.goos = "darwin"
 	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "root") {
-		t.Fatalf("run as root: %d %q", st, b.errOut.String())
+		t.Fatalf("run as root on macOS: %d %q", st, b.errOut.String())
 	}
 	if b.srv.Conns() != 0 {
-		t.Fatal("connected as root")
+		t.Fatal("connected")
 	}
 
 	// Under launchd an error a restart cannot fix exits 0, so KeepAlive does not restart it.
 	e = b.env("")
-	e.geteuid = func() int { return 0 }
+	e.goos = "darwin"
 	if st := e.main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK || !strings.Contains(b.errOut.String(), "not restarting") {
 		t.Fatalf("launchd, root: %d %q", st, b.errOut.String())
 	}
@@ -261,16 +276,100 @@ func TestRunRefusesRootAndStopsLaunchdRestarts(t *testing.T) {
 	if st := b.env("").main(context.Background(), b.args("run")); st != exitConfig {
 		t.Fatalf("bad policy: %d", st)
 	}
-	if st := b.env("").main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK {
+	e = b.env("")
+	e.goos, e.geteuid = "darwin", func() int { return 1000 }
+	if st := e.main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK {
 		t.Fatalf("launchd, bad policy: %d", st)
 	}
 }
 
-func TestSandboxFromEnvironment(t *testing.T) {
-	for in, want := range map[string]string{"full": "full", "minimal": "minimal", "": "", "none": "", "full\n": ""} {
-		e := &env{getenv: func(string) string { return in }}
-		if got := e.sandbox(); got != want {
-			t.Errorf("%q: %q", in, got)
+// sandboxedStatus is the part of /proc/self/status the sandbox check reads, as the minimal
+// sandbox leaves it: no capability.
+const sandboxedStatus = "Name:\tfleetd\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n"
+
+// TestSandboxFromProc: the sandbox is what /proc shows (install.CheckSandbox, tested there); no
+// environment or unit is asked. It is none on macOS and when /proc cannot be read, and not full
+// while /proc lists a process that is not the daemon's own.
+func TestSandboxFromProc(t *testing.T) {
+	vm, err := os.ReadFile("../../internal/install/testdata/mountinfo-vm.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := strings.Replace(sandboxedStatus, "0000000000000000", "0000000000000001", 1)
+	proc := func(status, mountinfo string, err error) func(string) ([]byte, error) {
+		return func(name string) ([]byte, error) {
+			if name == "mountinfo" {
+				return []byte(mountinfo), err
+			}
+			return []byte(status), err
+		}
+	}
+	own := func() (int, []install.Proc, error) {
+		return 40, []install.Proc{{PID: 40, PPID: 1}, {PID: 41, PPID: 40}, {PID: 42, PPID: 41}}, nil
+	}
+	foreign := func() (int, []install.Proc, error) {
+		return 40, []install.Proc{{PID: 40, PPID: 1}, {PID: 900, PPID: 899}}, nil
+	}
+	failing := func() (int, []install.Proc, error) { return 40, nil, os.ErrPermission }
+	t.Setenv("FLEETD_SANDBOX", "full")
+	for _, tc := range []struct {
+		goos, status, mountinfo string
+		err                     error
+		procs                   func() (int, []install.Proc, error)
+		want, why               string
+	}{
+		{"linux", sandboxedStatus, "", nil, own, "minimal", ""},
+		{"linux", full, string(vm), nil, own, "full", ""},
+		{"linux", full, string(vm), nil, foreign, "", install.NotFullProcesses},
+		{"linux", full, string(vm), nil, failing, "", install.NotFullProcesses},
+		{"linux", full, "21 1 8:1 / / rw - ext4 /dev/root rw\n", nil, own, "", install.NotFullMounts},
+		{"linux", strings.Replace(sandboxedStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1), string(vm), nil, own, "", install.NotFullFilter},
+		{"linux", sandboxedStatus, "", os.ErrNotExist, own, "", install.NotFullFilter},
+		{"darwin", full, string(vm), nil, own, "", ""},
+	} {
+		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.mountinfo, tc.err), listProcs: tc.procs}
+		if got, why := e.sandbox(); got != tc.want || why != tc.why {
+			t.Errorf("%s %q %v: %q %q, want %q %q", tc.goos, tc.status, tc.err, got, why, tc.want, tc.why)
+		}
+	}
+}
+
+// TestSnapshotCommand: the helper takes no argument, and is for Linux only.
+func TestSnapshotCommand(t *testing.T) {
+	var out bytes.Buffer
+	e := &env{goos: "linux", stdout: &out, stderr: &out}
+	if st := e.main(context.Background(), []string{"snapshot", "--policy", "/tmp/x"}); st != exitUsage {
+		t.Fatalf("snapshot with an argument: %d", st)
+	}
+	e.goos = "darwin"
+	if st := e.main(context.Background(), []string{"snapshot"}); st != exitUsage {
+		t.Fatalf("snapshot on macOS: %d", st)
+	}
+	// On Linux it first makes itself not dumpable, then refuses to run unless it holds the marker
+	// capability alone: the daemon could reach it otherwise. Nothing is read or written then.
+	marker := "NoNewPrivs:\t1\nCapPrm:\t0000001000000000\nCapEff:\t0000001000000000\n"
+	for _, tc := range []struct {
+		status string
+		dump   error
+	}{
+		{strings.ReplaceAll(marker, "0000001000000000", "0000000000000000"), nil}, // no marker
+		{strings.ReplaceAll(marker, "0000001000000000", "0000001000000001"), nil}, // more than it
+		{strings.Replace(marker, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1), nil},
+		{marker, errors.New("prctl refused")},
+	} {
+		out.Reset()
+		dumped, read := false, []string{}
+		e := &env{goos: "linux", stdout: &out, stderr: &out,
+			noDump: func() error { dumped = true; return tc.dump },
+			readProc: func(name string) ([]byte, error) {
+				read = append(read, name)
+				return []byte(tc.status), nil
+			}}
+		if st := e.main(context.Background(), []string{"snapshot"}); st != exitFail || !dumped {
+			t.Fatalf("%q: %d %v %s", tc.status, st, dumped, out.String())
+		}
+		if tc.dump == nil && (len(read) != 1 || !strings.Contains(out.String(), "CAP_BLOCK_SUSPEND")) {
+			t.Fatalf("%q: read %q: %s", tc.status, read, out.String())
 		}
 	}
 }

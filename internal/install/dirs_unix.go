@@ -149,12 +149,12 @@ func (o *Options) planParents(dir, entry string) ([]dirStep, error) {
 // qualify stops the install before anything at all is made.
 func (o *Options) checkAllParents() error {
 	l := o.Layout
-	paths := []string{l.PolicyDir, filepath.Dir(l.Binary), l.StateDir, l.Service, o.userMarker()}
+	paths := []string{l.PolicyDir, filepath.Dir(l.Binary), l.StateDir, l.Service}
 	switch l.OS {
 	case "linux":
-		paths = append(paths, l.Sysusers)
+		paths = append(paths, l.RecipeDirs...)
 	case "darwin":
-		paths = append(paths, l.LogDir, l.NewsysConf)
+		paths = append(paths, o.userMarker(), l.LogDir, l.NewsysConf)
 	}
 	for _, p := range paths {
 		if _, err := o.planParents(filepath.Dir(p), filepath.Base(p)); err != nil {
@@ -347,7 +347,7 @@ func (o *Options) adoptable(d string, m fs.FileMode, next string) bool {
 func (o *Options) onlyOurs(d string, entries []fs.DirEntry) bool {
 	own := o.ownPaths()
 	l := o.Layout
-	ownDirs := []string{filepath.Dir(l.Binary), l.PolicyDir, l.StateDir, l.LogDir}
+	ownDirs := append([]string{filepath.Dir(l.Binary), l.PolicyDir, l.StateDir, l.LogDir}, l.RecipeDirs...)
 	for _, e := range entries {
 		p := filepath.Join(d, e.Name())
 		switch {
@@ -370,7 +370,7 @@ func (o *Options) onlyOurs(d string, entries []fs.DirEntry) bool {
 func (o *Options) ownPaths() []string {
 	l := o.Layout
 	var out []string
-	for _, p := range []string{l.Binary, l.PolicyFile, l.StateDir, l.LogDir, l.Service, l.NewsysConf, l.Sysusers} {
+	for _, p := range append([]string{l.Binary, l.PolicyFile, l.StateDir, l.LogDir, l.Service, l.NewsysConf, l.Sysusers}, l.RecipeDirs...) {
 		if p != "" {
 			out = append(out, p)
 		}
@@ -419,7 +419,7 @@ func (o *Options) saveDirs() error {
 }
 
 // madeDirs reads the marker, sorted. Only entries that are directories above one of install's own
-// paths are taken; anything else in the file is ignored.
+// paths, or are one of the recipe directories, are taken; anything else in the file is ignored.
 func (o *Options) madeDirs() []string {
 	b, err := os.ReadFile(o.path(o.dirMarker()))
 	if err != nil {
@@ -430,6 +430,10 @@ func (o *Options) madeDirs() []string {
 	for _, line := range strings.Split(string(b), "\n") {
 		d := strings.TrimSpace(line)
 		if d == "" || d == "/" || !filepath.IsAbs(d) || filepath.Clean(d) != d {
+			continue
+		}
+		if slices.Contains(o.Layout.RecipeDirs, d) {
+			out = append(out, d)
 			continue
 		}
 		for _, p := range ours {

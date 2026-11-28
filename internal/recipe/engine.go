@@ -34,6 +34,13 @@ type Config struct {
 	// System changes the machine. Nil means recipes are not applied here; every apply is refused
 	// as unsupported.
 	System System
+	// Sandboxed reports whether the daemon runs under the full sandbox, as /proc shows it now (see
+	// cmd/fleetd). It is asked before recipe.apply is advertised, before each apply, again once
+	// the apply holds its lock and before each step. When it is nil or false before the seq is
+	// spent the apply is refused as unsupported and no state is touched; later the apply stops
+	// before the next step, as failed with the same word: recipes are applied only by a daemon
+	// that cannot read client data.
+	Sandboxed func() bool
 	// Root is where file paths start: "/" in the daemon, a temporary directory in tests.
 	Root string
 	// LockPath is the file locked while an apply runs.
@@ -67,9 +74,11 @@ func NewEngine(cfg Config) *Engine {
 }
 
 // Advertise reports whether this daemon lists recipe.apply@1 in its hello: only where recipes are
-// applied (Linux, as root) and an owner key is built in.
-func (e *Engine) Advertise() bool {
-	return e.cfg.System != nil && e.cfg.System.Privileged() && len(e.cfg.OwnerKeys) > 0
+// applied (Linux, as root, under the full sandbox) and an owner key is built in.
+func (e *Engine) Advertise() bool { return e.supported() && len(e.cfg.OwnerKeys) > 0 }
+
+func (e *Engine) supported() bool {
+	return e.cfg.System != nil && e.cfg.System.Privileged() && e.cfg.Sandboxed != nil && e.cfg.Sandboxed()
 }
 
 // Request is one recipe.apply command, already checked by the agent: signed by Fleet, for this
@@ -82,8 +91,8 @@ type Request struct {
 // Report is told about each step as it finishes.
 type Report func(recipe string, version int, hash string, st proto.RecipeStepStatus)
 
-// Persisted state. Only names, versions, hashes and step numbers are kept: never values or
-// contents.
+// Persisted state. Only names, versions, hashes, step numbers and file fingerprints are kept:
+// never values or contents.
 type stateFile struct {
 	Version int                    `json:"version"`
 	Seq     int64                  `json:"seq"` // the highest command seq accepted
@@ -94,6 +103,9 @@ type recipeState struct {
 	Version int    `json:"version"` // the highest version attempted
 	Hash    string `json:"hash"`    // of the recipe bytes and values of the last attempt
 	Step    int    `json:"step"`    // the last step of that attempt that finished; -1 for none
+	// Files are the fingerprints of the files the recipe wrote, by path: what the daemon knows of
+	// a file it may not read (see fileTree.same). They are not tied to one attempt.
+	Files map[string]string `json:"files,omitempty"`
 }
 
 const (
@@ -118,7 +130,7 @@ func (e *Engine) at(point string) {
 func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.RawMessage, *proto.ResultError) {
 	log := e.cfg.Logger
 	// Nothing is read or written, and no seq is spent, where an apply could not succeed.
-	if e.cfg.System == nil || !e.cfg.System.Privileged() {
+	if !e.supported() {
 		return nil, refuse(proto.RecipeUnsupported)
 	}
 	if len(e.cfg.OwnerKeys) == 0 {
@@ -140,6 +152,11 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		return nil, refuse(proto.RecipeStateError)
 	}
 	defer unlock()
+	// Asked again under the lock: the sandbox may have changed since the check above (a mount
+	// made in a directory the daemon sees, say), and it is asked once more before each step.
+	if !e.supported() {
+		return nil, refuse(proto.RecipeUnsupported)
+	}
 
 	st, err := e.load()
 	if err != nil {
@@ -199,7 +216,11 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	if had && prev.Hash == hash {
 		done = prev.Step
 	}
-	st.Recipes[r.Name] = recipeState{Version: r.Version, Hash: hash, Step: done}
+	files := map[string]string{}
+	for p, fp := range prev.Files {
+		files[p] = fp
+	}
+	st.Recipes[r.Name] = recipeState{Version: r.Version, Hash: hash, Step: done, Files: prev.Files}
 	if err := e.save(st); err != nil {
 		log.Warn("recipe state", "err", err)
 		return nil, refuse(proto.RecipeStateError)
@@ -210,8 +231,12 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		b, _ := json.Marshal(res)
 		return b
 	}
-	run := &runState{e: e, recipe: r, done: done}
-	if err := run.begin(); err != nil {
+	run := &runState{e: e, recipe: r, done: done, files: files}
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
+	err = run.begin(bctx)
+	cancel()
+	if err != nil {
+		log.Warn("recipe start", "err", err)
 		return nil, refuse(proto.RecipeStateError)
 	}
 	for i, s := range r.Steps {
@@ -219,6 +244,10 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
 		}
 		e.at("step")
+		if !e.supported() {
+			log.Warn("recipe stopped: the daemon is no longer in the full sandbox", "recipe", r.Name, "step", s.ID)
+			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeUnsupported}
+		}
 		// A step is not cut off when the session ends: stopping a change half way helps nothing.
 		// It has its own deadline instead.
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
@@ -232,17 +261,55 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			log.Warn("recipe step failed", "recipe", r.Name, "step", s.ID, "err", status.Error)
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeStepFailed}
 		}
-		if i > st.Recipes[r.Name].Step {
-			st.Recipes[r.Name] = recipeState{Version: r.Version, Hash: hash, Step: i}
+		if cur := st.Recipes[r.Name]; i > cur.Step || run.dirty {
+			st.Recipes[r.Name] = recipeState{Version: r.Version, Hash: hash, Step: max(i, cur.Step), Files: copyFiles(run.files)}
 			if err := e.save(st); err != nil {
 				log.Warn("recipe state", "err", err)
 				return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeStateError}
 			}
+			run.dirty = false
 		}
 		e.at("saved")
 	}
+	// Fingerprints of paths this recipe no longer writes are dropped.
+	kept := map[string]string{}
+	for _, s := range r.Steps {
+		var p string
+		switch s.Action {
+		case ActFilePut:
+			p = s.File.Path
+		case ActUnitPut:
+			p, _ = unitPath(r.Name, s.Unit.Name)
+		default:
+			continue
+		}
+		if fp, ok := run.files[p]; ok {
+			kept[p] = fp
+		}
+	}
+	if len(kept) != len(run.files) {
+		cur := st.Recipes[r.Name]
+		cur.Files = copyFiles(kept)
+		st.Recipes[r.Name] = cur
+		if err := e.save(st); err != nil {
+			log.Warn("recipe state", "err", err)
+			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeStateError}
+		}
+	}
 	res.Done = true
 	return data(), nil
+}
+
+// copyFiles copies a fingerprint map, or returns nil for an empty one.
+func copyFiles(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // applyHash names one recipe with one set of values.
@@ -302,8 +369,14 @@ func (e *Engine) load() (*stateFile, error) {
 		st.Recipes = map[string]recipeState{}
 	}
 	for name, rs := range st.Recipes {
-		if !proto.ValidRecipeName(name) || rs.Version < 1 || !proto.ValidHexHash(rs.Hash) || rs.Step < -1 || rs.Step >= MaxSteps {
+		if !proto.ValidRecipeName(name) || rs.Version < 1 || !proto.ValidHexHash(rs.Hash) || rs.Step < -1 || rs.Step >= MaxSteps ||
+			len(rs.Files) > MaxSteps {
 			return nil, errors.New("recipe state: damaged")
+		}
+		for p, fp := range rs.Files {
+			if checkPathSyntax(p) != nil || !fingerprintRe.MatchString(fp) {
+				return nil, errors.New("recipe state: damaged")
+			}
 		}
 	}
 	return st, nil

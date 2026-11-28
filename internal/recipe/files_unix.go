@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -45,46 +47,99 @@ type fileState struct {
 	data     []byte
 	mode     uint32
 	uid, gid int
+	// known is the fingerprint the last put of this path recorded, or "". It stands in for the
+	// content when the daemon may not read the file (see same).
+	known string
 }
 
-// put makes p hold want, atomically: a temporary file in the same directory, written, owned,
-// moded and synced, then renamed over p, then the directory synced. The first fixed components of
-// p must exist; later missing directories are made, mode 0755, owned by DirUID:DirGID. It returns
-// whether anything changed and the SHA-256 of the file now at p.
-func (t *fileTree) put(p string, fixed int, want fileState) (bool, string, error) {
+// putResult is what a put did.
+type putResult struct {
+	changed bool
+	hash    string // SHA-256 of the file now at the path
+	fp      string // its fingerprint, to keep for the next put
+}
+
+// put makes p hold want, atomically: a temporary file in the same directory, written, moded,
+// owned and synced, then renamed over p, then the directory synced. The first fixed components of
+// p must exist; later missing directories are made, mode 0755, owned by DirUID:DirGID.
+func (t *fileTree) put(p string, fixed int, want fileState) (putResult, error) {
 	sum := sha256.Sum256(want.data)
 	hash := hex.EncodeToString(sum[:])
 	comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	if len(comps) < 2 || fixed >= len(comps) {
-		return false, "", errMissingParent
+		return putResult{}, errMissingParent
 	}
 	dir, err := unix.Open(t.Root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false, "", errIO
+		return putResult{}, errIO
 	}
 	defer func() { unix.Close(dir) }()
 	changed := false
 	for i, c := range comps[:len(comps)-1] {
 		next, made, err := t.openDir(dir, c, i >= fixed)
 		if err != nil {
-			return false, "", err
+			return putResult{}, err
 		}
 		unix.Close(dir)
 		dir = next
 		changed = changed || made
 	}
 	name := comps[len(comps)-1]
-	same, err := t.same(dir, name, want, sum)
+	fp, err := t.same(dir, name, want, sum)
 	if err != nil {
-		return false, "", err
+		return putResult{}, err
 	}
-	if same {
-		return changed, hash, nil
+	if fp != "" {
+		return putResult{changed: changed, hash: hash, fp: fp}, nil
 	}
-	if err := t.replace(dir, name, want); err != nil {
-		return false, "", err
+	if fp, err = t.replace(dir, name, want, sum); err != nil {
+		return putResult{}, err
 	}
-	return true, hash, nil
+	return putResult{changed: true, hash: hash, fp: fp}, nil
+}
+
+// verify reports whether p holds want now, without changing anything: no directory is made and
+// nothing written. Every directory on the way is checked as put checks it. A path that does not
+// hold want is errUnitChanged; one that cannot be walked is the error put would give.
+func (t *fileTree) verify(p string, want fileState) error {
+	sum := sha256.Sum256(want.data)
+	comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	if len(comps) < 2 {
+		return errMissingParent
+	}
+	dir, err := unix.Open(t.Root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return errIO
+	}
+	defer func() { unix.Close(dir) }()
+	for _, c := range comps[:len(comps)-1] {
+		next, _, err := t.openDir(dir, c, false)
+		if err != nil {
+			return err
+		}
+		unix.Close(dir)
+		dir = next
+	}
+	fp, err := t.same(dir, comps[len(comps)-1], want, sum)
+	if err != nil {
+		return err
+	}
+	if fp == "" {
+		return errUnitChanged
+	}
+	return nil
+}
+
+// fingerprintRe matches what fingerprint returns.
+var fingerprintRe = regexp.MustCompile(`^[0-9]{1,20}:[0-9]{1,20}:-?[0-9]{1,20}\.[0-9]{9}:[0-9]{1,20}:[0-7]{1,6}:[0-9]{1,10}:[0-9]{1,10}:[0-9a-f]{64}$`)
+
+// fingerprint names one version of a file: its device, inode, change time, size, mode and owner,
+// and the SHA-256 of what was written to it. Any write, chmod, chown or rename of the file sets a
+// new change time, and only the kernel sets it, so a file with the same fingerprint still holds
+// what was written.
+func fingerprint(st *unix.Stat_t, sum [32]byte) string {
+	return fmt.Sprintf("%d:%d:%d.%09d:%d:%o:%d:%d:%x", uint64(st.Dev), uint64(st.Ino), int64(st.Ctim.Sec), int64(st.Ctim.Nsec), st.Size,
+		uint32(st.Mode)&0o7777, st.Uid, st.Gid, sum)
 }
 
 // openDir opens the directory c in dir without following a link. If it is missing and create is
@@ -143,10 +198,11 @@ func (t *fileTree) mkdir(dir int, c string) error {
 	if err != nil {
 		return fail()
 	}
-	// Owner first, then mode: a chown may clear mode bits.
-	err = unix.Fchown(fd, t.DirUID, t.DirGID)
+	// Mode first, then owner, as in replace. The owner is root in the daemon, which needs no
+	// CAP_FOWNER either way.
+	err = unix.Fchmod(fd, 0o755)
 	if err == nil {
-		err = unix.Fchmod(fd, 0o755)
+		err = unix.Fchown(fd, t.DirUID, t.DirGID)
 	}
 	if err == nil {
 		err = unix.Fsync(fd)
@@ -186,76 +242,105 @@ func classify(dir int, c string) error {
 	return errNotDirectory
 }
 
-// same reports whether name in dir is already a regular file with want's bytes, owner and mode.
-func (t *fileTree) same(dir int, name string, want fileState, sum [32]byte) (bool, error) {
+// same returns the fingerprint of name in dir if it is already a regular file with want's bytes,
+// owner and mode, and "" if it must be written.
+//
+// The daemon has no CAP_DAC_OVERRIDE, so it cannot read a file it gave to an account with a mode
+// that does not let others read. Such a file is taken to be unchanged when its fingerprint is the
+// one the last put recorded for the same bytes; with no fingerprint (a crash between the write
+// and the state save, or state from before) it is written again.
+func (t *fileTree) same(dir int, name string, want fileState, sum [32]byte) (string, error) {
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
 		var st unix.Stat_t
-		if unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
-			return false, errSymlink
+		if unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			return "", errIO
 		}
-		return false, errIO
+		switch {
+		case st.Mode&unix.S_IFMT == unix.S_IFLNK:
+			return "", errSymlink
+		case st.Mode&unix.S_IFMT != unix.S_IFREG:
+			return "", errNotRegular
+		case !errors.Is(err, unix.EACCES):
+			return "", errIO
+		}
+		if fp := fingerprint(&st, sum); want.known != "" && fp == want.known && t.sameMeta(&st, want) {
+			return fp, nil
+		}
+		return "", nil
 	}
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return false, errIO
+		return "", errIO
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, errNotRegular
+		return "", errNotRegular
 	}
-	if int(st.Uid) != want.uid || int(st.Gid) != want.gid || uint32(st.Mode)&0o7777 != want.mode || st.Size != int64(len(want.data)) {
-		return false, nil
+	if !t.sameMeta(&st, want) {
+		return "", nil
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, io.LimitReader(f, int64(len(want.data))+1)); err != nil {
-		return false, errIO
+		return "", errIO
 	}
-	return [32]byte(h.Sum(nil)) == sum, nil
+	if [32]byte(h.Sum(nil)) != sum {
+		return "", nil
+	}
+	return fingerprint(&st, sum), nil
 }
 
-// replace writes want to a temporary name in dir and renames it over name.
-func (t *fileTree) replace(dir int, name string, want fileState) error {
+// sameMeta reports whether st has want's owner, mode and size.
+func (t *fileTree) sameMeta(st *unix.Stat_t, want fileState) bool {
+	return int(st.Uid) == want.uid && int(st.Gid) == want.gid && uint32(st.Mode)&0o7777 == want.mode &&
+		st.Size == int64(len(want.data))
+}
+
+// replace writes want to a temporary name in dir and renames it over name. It returns the new
+// file's fingerprint.
+func (t *fileTree) replace(dir int, name string, want fileState, sum [32]byte) (string, error) {
 	tmp := "." + name + ".fleet-tmp"
 	if err := unix.Unlinkat(dir, tmp, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-		return errIO
+		return "", errIO
 	}
 	fd, err := unix.Openat(dir, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		return errIO
+		return "", errIO
 	}
 	f := os.NewFile(uintptr(fd), tmp)
+	defer f.Close()
 	// On an error the temporary file is removed. After a crash it is left, and the next put
 	// removes it first.
-	fail := func() error {
-		f.Close()
+	fail := func() (string, error) {
 		unix.Unlinkat(dir, tmp, 0)
-		return errIO
+		return "", errIO
 	}
 	t.at("write")
 	if _, err := f.Write(want.data); err != nil {
 		return fail()
 	}
-	// Owner first, then mode: a chown may clear mode bits.
-	if unix.Fchown(fd, want.uid, want.gid) != nil || unix.Fchmod(fd, want.mode) != nil || f.Sync() != nil {
+	// Mode first, while the file is still the daemon's own: without CAP_FOWNER it may not chmod a
+	// file once it belongs to an account. The mode never has a setuid or setgid bit (parseMode),
+	// so the chown, which would clear those, changes no mode bit.
+	if unix.Fchmod(fd, want.mode) != nil || unix.Fchown(fd, want.uid, want.gid) != nil || f.Sync() != nil {
 		return fail()
-	}
-	if f.Close() != nil {
-		unix.Unlinkat(dir, tmp, 0)
-		return errIO
 	}
 	t.at("rename")
 	if err := unix.Renameat(dir, tmp, dir, name); err != nil {
-		unix.Unlinkat(dir, tmp, 0)
-		return errIO
+		return fail()
 	}
 	t.at("dirsync")
 	if unix.Fsync(dir) != nil {
-		return errIO
+		return "", errIO
 	}
-	return nil
+	// Taken through the descriptor after the rename, which sets the change time.
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil {
+		return "", errIO
+	}
+	return fingerprint(&st, sum), nil
 }

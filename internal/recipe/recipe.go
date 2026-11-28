@@ -135,8 +135,13 @@ var (
 const (
 	rootEtcFleet = "/etc/fleet"
 	rootOpt      = "/opt/fleet"
-	rootUnits    = "/etc/systemd/system"
 	rootVarLib   = "/var/lib/fleet"
+	// rootSystemd is where systemd itself links the units a recipe writes; the daemon never
+	// writes there.
+	rootSystemd = "/etc/systemd/system"
+	// unitsDir is the directory below /etc/fleet/<recipe>/ that holds the recipe's unit files.
+	// file.put may not write there, so a unit always carries the hardening unit.put adds.
+	unitsDir = "units"
 )
 
 // Parse checks recipe bytes. It reads strict JSON: unknown, duplicate or wrong-case keys, invalid
@@ -417,13 +422,16 @@ func under(p, dir string) bool { return strings.HasPrefix(p, dir+"/") && len(p) 
 func atOrUnder(p, dir string) bool { return p == dir || under(p, dir) }
 
 // filePathRoot checks a file.put path and returns how many of its leading components must
-// already exist. file.put may write under /etc/fleet/<recipe>/ and /opt/fleet/<recipe>/. Units under
-// /etc/systemd/system/ are written by unit.put only, so the hardening it adds cannot be bypassed.
+// already exist. file.put may write under /etc/fleet/<recipe>/ and /opt/fleet/<recipe>/, but not at
+// or below /etc/fleet/<recipe>/units, which holds the recipe's unit files: those are written by
+// unit.put only, so the hardening it adds cannot be bypassed.
 func filePathRoot(recipe, p string) (int, error) {
 	if err := checkPathSyntax(p); err != nil {
 		return 0, err
 	}
 	switch {
+	case atOrUnder(p, rootEtcFleet+"/"+recipe+"/"+unitsDir):
+		return 0, errors.New("path is in /etc/fleet/<recipe>/units/, which only unit.put writes")
 	case under(p, rootEtcFleet+"/"+recipe):
 		return 1, nil // /etc must exist
 	case under(p, rootOpt+"/"+recipe):
@@ -432,8 +440,11 @@ func filePathRoot(recipe, p string) (int, error) {
 	return 0, errors.New("path is outside /etc/fleet/<recipe>/ and /opt/fleet/<recipe>/")
 }
 
-// unitPath returns the path of a unit file and how many leading components must exist.
-func unitPath(name string) (string, int) { return rootUnits + "/" + name, 3 }
+// unitPath returns the path of a recipe's unit file and how many leading components must exist.
+// The daemon writes it there; systemd links it into /etc/systemd/system/ when asked to.
+func unitPath(recipe, name string) (string, int) {
+	return rootEtcFleet + "/" + recipe + "/" + unitsDir + "/" + name, 1
+}
 
 func validHostname(s string) bool {
 	if s == "" || len(s) > 253 {

@@ -30,8 +30,13 @@ type Facts struct {
 	Disks     []Disk    `json:"disks"`
 	GPUs      []GPU     `json:"gpus"`
 	Services  []Service `json:"services"`
+	// Privileged is true when the daemon runs as root, which applying recipes needs: the systemd
+	// service on Linux. The macOS daemon runs as its own user.
+	Privileged bool `json:"privileged,omitempty"`
 	// Sandbox is the systemd sandbox the daemon runs under: SandboxFull, or SandboxMinimal when
-	// the installer fell back because the host could not set up namespaces. Empty elsewhere.
+	// the installer fell back because the host could not set up namespaces. The daemon reports it
+	// only after checking, from /proc, that the restrictions are in force; empty otherwise and on
+	// macOS.
 	Sandbox string   `json:"sandbox,omitempty"`
 	Errors  []string `json:"errors,omitempty"`
 }

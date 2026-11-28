@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// NewSystem returns the real System for this machine.
-func NewSystem() (System, error) {
-	s, err := newHostSystem("/", execRunner)
+// NewSystem returns the real System for this machine. binary is the installed fleetd, which
+// takes the snapshot of accounts and unit links in a transient unit.
+func NewSystem(binary string) (System, error) {
+	s, err := newHostSystem("/", binary, execRunner)
 	if err != nil {
 		return nil, err // not a nil *hostSystem in a non-nil System
 	}
@@ -25,7 +26,10 @@ func execRunner(ctx context.Context, argv []string) ([]byte, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
+	// The daemon's root is a sandbox of its own, which systemctl would take for a chroot and then
+	// refuse to ask systemd anything; SYSTEMD_IN_CHROOT=0 tells it otherwise.
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0",
+		"SYSTEMD_IN_CHROOT=0"}
 	cmd.Dir = "/"
 	var out bytes.Buffer
 	cmd.Stdout = &out

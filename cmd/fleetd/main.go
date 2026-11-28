@@ -1,12 +1,16 @@
 // Command fleetd is the Fleet daemon. It keeps one outbound websocket to the Fleet server, proves
 // which machine it is, and answers the read-only actions the server signs.
 //
-//	fleetd install [--mount PATH]... [--service NAME]... [--sandbox auto|full|minimal] [--dry-run] < code
+//	fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
 //	fleetd uninstall [--dry-run]
 //	fleetd run [--policy FILE] [--state DIR] [--launchd]
 //	fleetd enroll [--policy FILE] [--state DIR] < code
 //	fleetd fingerprint [--state DIR]
+//	fleetd snapshot
 //	fleetd version
+//
+// fleetd snapshot is run by the daemon itself, in a transient unit (see internal/snapshot); it
+// takes no argument.
 package main
 
 import (
@@ -19,17 +23,22 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/agent"
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/install"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
+	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -67,15 +76,72 @@ type env struct {
 	collect func(context.Context, facts.Request) proto.Facts
 	// openSelf opens the running fleetd binary for install; nil means selfExecutable.
 	openSelf func() (*os.File, error)
-	// getenv reads the environment; nil means os.Getenv.
-	getenv func(string) string
+	// readProc reads a file of /proc/self ("status", "mountinfo"); nil means the real one.
+	readProc func(name string) ([]byte, error)
+	// listProcs lists the processes /proc shows, with the daemon's pid; nil means the real ones.
+	listProcs func() (self int, procs []install.Proc, err error)
+	// noDump makes the snapshot helper not dumpable; nil means the real one.
+	noDump func() error
 }
 
-func (e *env) facts(ctx context.Context, req facts.Request) proto.Facts {
+// facts gathers the facts. helper says the mounts are measured by the snapshot helper: the full
+// sandbox does not show the daemon the mounts the policy names.
+func (e *env) facts(ctx context.Context, req facts.Request, helper bool) proto.Facts {
 	if e.collect != nil {
 		return e.collect(ctx, req)
 	}
-	return facts.New().Collect(ctx, req)
+	c := facts.New()
+	if helper {
+		c.Disks = helperDisks
+	}
+	return c.Collect(ctx, req)
+}
+
+// helperDisks measures the mounts with the snapshot helper, at most once a minute.
+func helperDisks(ctx context.Context, mounts []string) []proto.Disk {
+	diskCache.Lock()
+	defer diskCache.Unlock()
+	if diskCache.disks == nil || time.Since(diskCache.at) > time.Minute {
+		diskCache.disks, diskCache.at = nil, time.Now()
+		sdrun := "/usr/bin/systemd-run"
+		if _, err := os.Stat(sdrun); err != nil {
+			sdrun = "/bin/systemd-run"
+		}
+		l, _ := install.LayoutFor("linux")
+		run := func(ctx context.Context, argv []string) (int, error) {
+			ctx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "SYSTEMD_IN_CHROOT=0"}
+			cmd.Dir = "/"
+			err := cmd.Run()
+			var ee *exec.ExitError
+			if errors.As(err, &ee) && ee.Exited() {
+				return ee.ExitCode(), nil
+			}
+			return 0, err
+		}
+		if s, err := snapshot.Refresh(ctx, run, sdrun, l.Binary, snapshot.Dir); err == nil {
+			diskCache.disks = s.Disks
+		}
+	}
+	out := make([]proto.Disk, 0, len(mounts))
+	for _, m := range mounts {
+		d := proto.Disk{Mount: m, Error: facts.ErrDisk}
+		for _, got := range diskCache.disks {
+			if got.Mount == m {
+				d = got
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+var diskCache struct {
+	sync.Mutex
+	at    time.Time
+	disks []proto.Disk
 }
 
 func main() {
@@ -102,6 +168,8 @@ func (e *env) main(ctx context.Context, args []string) int {
 		return e.uninstall(ctx, args[1:])
 	case "fingerprint":
 		return e.fingerprint(args[1:])
+	case "snapshot":
+		return e.snapshot(args[1:])
 	case "version", "--version", "-v":
 		fmt.Fprintln(e.stdout, versionLine())
 		return exitOK
@@ -131,7 +199,7 @@ func shortCommit(c string) string {
 
 func (e *env) usage() {
 	fmt.Fprint(e.stderr, `usage:
-  fleetd install [--mount PATH]... [--service NAME]... [--sandbox auto|full|minimal] [--dry-run] < code
+  fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
   fleetd uninstall [--dry-run]
   fleetd run [--policy FILE] [--state DIR] [--launchd]
   fleetd enroll [--policy FILE] [--state DIR] < code
@@ -191,14 +259,23 @@ func (e *env) run(ctx context.Context, args []string) int {
 		}
 		return e.fail(exitConfig, format, args...)
 	}
-	if e.geteuid() == 0 {
+	// On Linux the daemon is the systemd service, which runs as root so recipes can change the
+	// machine; started as anyone else it would only refuse every recipe, so it does not start. The
+	// macOS daemon runs as its own user and never as root.
+	root := e.geteuid() == 0
+	switch {
+	case e.goos == "linux" && !root:
+		return configErr("fleetd run must run as root, as its systemd unit runs it")
+	case e.goos != "linux" && root:
 		return configErr("fleetd run does not run as root; the service runs it as its own user")
 	}
 	pol, err := e.loadPolicy(policyFile)
 	if err != nil {
 		return configErr("%v", err)
 	}
-	dir := state.Dir{Path: stateDir, SkipModeCheck: e.skipModeCheck}
+	// As root, every state file must be root's: one left by the daemon user of an older install
+	// is moved to root by fleetd install, not trusted here.
+	dir := state.Dir{Path: stateDir, SkipModeCheck: e.skipModeCheck, RootOwned: root && !e.skipOwnerCheck}
 	key, enr, err := dir.Load()
 	if errors.Is(err, state.ErrRemoved) {
 		// Exit 0 so the service manager does not start it again.
@@ -214,16 +291,30 @@ func (e *env) run(ctx context.Context, args []string) int {
 		return configErr("the enrollment in %s does not match the server in %s", stateDir, policyFile)
 	}
 	req := facts.Request{Mounts: pol.Report.Mounts, Services: pol.Report.Services}
-	sandbox := e.sandbox()
+	l, _ := e.layout()
+	sys, sysErr := recipe.NewSystem(l.Binary)
+	if sysErr != nil && !errors.Is(sysErr, recipe.ErrUnsupported) {
+		log.Warn("recipes disabled", "err", sysErr)
+	}
+	// The sandbox is read from /proc again for each report and each recipe: a mount that appears
+	// later where none may be ends recipes from then on.
+	sandboxed := func() bool { sb, _ := e.sandbox(); return sb == proto.SandboxFull }
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
 		Facts: func(ctx context.Context) proto.Facts {
-			f := e.facts(ctx, req)
-			f.Sandbox = sandbox
+			sb, why := e.sandbox()
+			f := e.facts(ctx, req, sb == proto.SandboxFull && sysErr == nil)
+			f.Privileged = root
+			f.Sandbox = sb
+			if why != "" {
+				// Why the full sandbox is not in force, as a fixed word: sandbox_processes and so on.
+				f.Errors = append(f.Errors, "sandbox_"+why)
+				sort.Strings(f.Errors)
+			}
 			return f
 		},
 		Logger:  log,
-		Recipes: recipeEngine(log, dir, enr.Class),
+		Recipes: recipeEngine(log, dir, enr.Class, sys, sandboxed),
 	}
 	if e.agentConfig != nil {
 		e.agentConfig(&cfg)
@@ -250,18 +341,72 @@ func (e *env) run(ctx context.Context, args []string) int {
 	return exitOK
 }
 
-// sandbox is the systemd sandbox the unit says the daemon runs under, or "" when it says nothing
-// fleetd knows (on macOS, or when started by hand).
-func (e *env) sandbox() string {
-	get := e.getenv
-	if get == nil {
-		get = os.Getenv
+// sandbox is the systemd sandbox the daemon runs under, as /proc shows it: proto.SandboxFull,
+// proto.SandboxMinimal or "", and for "" on Linux why (install.NotFull...). Nothing the unit says
+// is believed. It is "" on macOS.
+func (e *env) sandbox() (level, why string) {
+	if e.goos != "linux" {
+		return "", ""
 	}
-	switch s := get("FLEETD_SANDBOX"); s {
-	case proto.SandboxFull, proto.SandboxMinimal:
-		return s
+	read := e.readProc
+	if read == nil {
+		read = func(name string) ([]byte, error) { return os.ReadFile("/proc/self/" + name) }
 	}
-	return ""
+	status, err := read("status")
+	if err != nil {
+		return "", install.NotFullFilter
+	}
+	mountinfo, err := read("mountinfo")
+	if err != nil {
+		return "", install.NotFullMounts
+	}
+	list := e.listProcs
+	if list == nil {
+		list = func() (int, []install.Proc, error) {
+			procs, err := install.ReadProcs("/proc")
+			return os.Getpid(), procs, err
+		}
+	}
+	return install.Linux.CheckSandbox(status, mountinfo, list)
+}
+
+// snapshot is the helper the daemon runs in a transient unit: it writes what the sandbox hides
+// from the daemon to snapshot.Dir. It takes no argument and reads nothing from the daemon.
+func (e *env) snapshot(args []string) int {
+	if len(args) != 0 || e.goos != "linux" {
+		return e.fail(exitUsage, "fleetd snapshot takes no argument and is run by the daemon on Linux")
+	}
+	nd := e.noDump
+	if nd == nil {
+		nd = noDump
+	}
+	if err := nd(); err != nil {
+		return e.fail(exitFail, "snapshot: %v", err)
+	}
+	read := e.readProc
+	if read == nil {
+		read = func(name string) ([]byte, error) { return os.ReadFile("/proc/self/" + name) }
+	}
+	status, err := read("status")
+	if err == nil {
+		err = snapshot.CheckHelper(status)
+	}
+	if err != nil {
+		return e.fail(exitFail, "%v", err)
+	}
+	l := install.Linux
+	pol, err := e.loadPolicy(l.PolicyFile)
+	if err != nil {
+		return e.fail(exitFail, "%v", err)
+	}
+	s, err := snapshot.Take("/", pol.Report.Mounts, facts.MeasureDisk)
+	if err == nil {
+		err = snapshot.Write(snapshot.Dir, s)
+	}
+	if err != nil {
+		return e.fail(exitFail, "%v", err)
+	}
+	return exitOK
 }
 
 // readCode reads one enrollment code from standard input. Empty input gives "". When standard
@@ -312,7 +457,7 @@ func (e *env) enroll(ctx context.Context, args []string) int {
 	}
 	cfg := agent.EnrollConfig{
 		Code: code, Dir: state.Dir{Path: stateDir, SkipModeCheck: e.skipModeCheck}, Version: version,
-		Facts: e.facts(ctx, facts.Request{Mounts: pol.Report.Mounts, Services: pol.Report.Services}),
+		Facts: e.facts(ctx, facts.Request{Mounts: pol.Report.Mounts, Services: pol.Report.Services}, false),
 	}
 	if e.enrollCfg != nil {
 		e.enrollCfg(&cfg)
@@ -364,7 +509,7 @@ func (e *env) installOptions(name string, args []string, forInstall bool) (insta
 	if forInstall {
 		fs.Var(&mounts, "mount", "a mount point to report on (repeatable)")
 		fs.Var(&services, "service", "a systemd unit or launchd label to report on (repeatable)")
-		fs.StringVar(&o.Sandbox, "sandbox", "auto", "linux: auto, full or minimal")
+		fs.StringVar(&o.Sandbox, "sandbox", "full", "linux: full, or minimal (no recipes, and the daemon can read all data)")
 	}
 	if err := fs.Parse(args); err != nil {
 		return o, false, err
@@ -483,17 +628,14 @@ func (e *env) uninstall(ctx context.Context, args []string) int {
 // recipeEngine returns the engine for recipe.apply. It fails closed: with no owner key built in,
 // or a malformed key file, it trusts no key and refuses every recipe; where recipes are not
 // applied (anything but Linux) it refuses every recipe as unsupported.
-func recipeEngine(log *slog.Logger, dir state.Dir, class string) *recipe.Engine {
+func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.System, sandboxed func() bool) *recipe.Engine {
 	keys, err := recipe.EmbeddedOwnerKeys()
 	if err != nil {
 		log.Error("owner keys built into this binary are malformed; refusing every recipe", "err", err)
 		keys = nil
 	}
-	sys, err := recipe.NewSystem()
-	if err != nil && !errors.Is(err, recipe.ErrUnsupported) {
-		log.Warn("recipes disabled", "err", err)
-	}
 	return recipe.NewEngine(recipe.Config{
 		OwnerKeys: keys, Class: class, Store: dir, System: sys, LockPath: dir.RecipeLockPath(), Logger: log,
+		Sandboxed: sandboxed,
 	})
 }

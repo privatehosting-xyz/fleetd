@@ -6,11 +6,41 @@ recipe to apply and supplies the values the recipe declares. A Fleet server that
 trustworthy can therefore make the daemon do only what the owner signed, with values inside the
 grammar the owner wrote.
 
-Recipes are applied on Linux only, and only by a daemon running as root. This release runs the
-daemon as its own unprivileged user under a systemd sandbox, so no apply can succeed yet: the
-daemon does not offer the action and refuses it with `unsupported` before it reads or writes any
-state, spends any seq or looks at the recipe. Running the daemon as root is a later change. On
-other systems the daemon likewise does not offer the action and refuses it with `unsupported`.
+Recipes are applied on Linux only, by the daemon, which runs there as root under a systemd
+sandbox (see Privilege in the [README](../README.md)). The daemon offers the action only when it
+also has an owner key built in. A build with no owner key, as every build of this repository is,
+does not offer it and refuses every apply with `no_owner_key`, so a Fleet server can make it
+change nothing. On other systems, on Linux when the daemon is not root, and on Linux when
+`/proc` does not show the full sandbox in force (the daemon was installed with
+`--sandbox minimal`, started by hand or by an edited unit, a mount has appeared where none may
+be, or `/proc` lists a process that is not the daemon's own, such as one in a container), the daemon does not offer the action and refuses it with `unsupported`. The sandbox is read
+from `/proc` again for every apply, again once the apply lock is held and again before each
+step; a step it fails before stops the apply as `failed` with `unsupported`. Each refusal comes before the daemon reads or writes any
+state, spends any seq or looks at the recipe.
+
+The sandbox shapes what a step can reach. The daemon sees only the system's programs and
+libraries, a few files of `/etc` (name resolution, time zone, TLS roots), its policy, its state,
+`/etc/fleet` and `/opt/fleet`; everything else, `/home`, `/srv`, `/var/www`, the rest of `/etc`
+and `/etc/systemd/system` among it, is not there. It writes only `/etc/fleet`, `/opt/fleet` and
+its state. So:
+
+- Files are written under `/etc/fleet/<recipe>/` and `/opt/fleet/<recipe>/`.
+- A unit file is written to `/etc/fleet/<recipe>/units/<unit>` and systemd is asked, with
+  `systemctl link`, to link it into `/etc/systemd/system/`; the daemon never writes there.
+- An account is made by `useradd --system --user-group --no-create-home --no-log-init` in a
+  transient unit of its own, `fleetd-account-<name>.service`, started with `systemd-run`. Its
+  command line is fixed but for the name and home the recipe gives, both checked first. That unit
+  can write `/etc` and nothing else of the system, and keeps only `CAP_CHOWN` (and
+`CAP_BLOCK_SUSPEND`, unused, which keeps the daemon out of it; see the README), which is enough
+  where the account files are root's with an owner write bit (the Debian family, mode 0640, and
+  Arch, 0600). Where they are mode 0000 (the Red Hat family) useradd fails and the step with it:
+  making accounts there is not supported. A home under `/var/lib/fleet` is named, never created.
+- The daemon learns which accounts and `fleet-*` units exist from a snapshot: a helper,
+  `fleetd snapshot`, run in its own transient unit `fleetd-snapshot.service` with no capability
+but the unused `CAP_BLOCK_SUSPEND`,
+  reads `/etc/passwd`, `/etc/group` (password fields dropped) and the `fleet-*` names in
+  `/etc/systemd/system`, and writes them to `/run/fleetd`. It runs before each apply and after
+  each account it makes.
 
 ## Format
 
@@ -117,8 +147,10 @@ SHA-256 of `content` as written in the recipe, before any substitution.
 An apply is checked in this order. Nothing on the machine changes until every check has passed,
 and each refusal is the error code `refused` with the fixed word shown.
 
-1. The platform applies recipes and the daemon runs as root (`unsupported`), and the build has an
-   owner key (`no_owner_key`). Neither refusal reads or writes any state.
+1. The platform applies recipes, the daemon runs as root and `/proc/self` shows the full sandbox
+   (`unsupported`), and the build has an owner key (`no_owner_key`). Neither refusal reads or
+   writes any state. The sandbox is checked again once the lock below is held, before the seq is
+   spent, and again before every step.
 2. The command carries a seq (`seq_required`).
 3. No other apply is running, in this process or another (`apply_running`, code `busy`). A mutex
    and a non-blocking `flock` on `recipes.lock` in the state directory guard this.
@@ -143,7 +175,7 @@ Each action looks at the machine first and changes only what differs, so running
 nothing. A step reports only its status (`changed`, `unchanged` or `failed`) and, for the actions
 that write a file, the SHA-256 of the file now in place. A failure is a fixed word: `symlink`,
 `not_directory`, `not_regular`, `unsafe_directory`, `missing_parent`, `io`, `no_account`,
-`account_mismatch`, `timeout` or `system`.
+`account_mismatch`, `unit_changed`, `timeout` or `system`.
 
 ### file.put
 
@@ -175,8 +207,16 @@ shell, is in another group or has another home, the step fails with `account_mis
 
 ### unit.put
 
-Writes `/etc/systemd/system/<unit>`, a unit named for the recipe (see above), mode `0644`, owned
-by root, built from typed fields; nothing in it is substituted.
+Writes `/etc/fleet/<recipe>/units/<unit>`, a unit named for the recipe (see above), mode `0644`,
+owned by root, built from typed fields; nothing in it is substituted. If
+`/etc/systemd/system/<unit>` is not yet a link to that file, it then runs `systemctl link` on it.
+Anything else of that name there (a file, or a link elsewhere) fails the step and is left alone.
+The file is pinned to the recipe: right before each `systemctl link`, `daemon-reload`, `enable`
+and `restart` of the unit, in this step and in later steps and applies, the daemon reads it again
+and checks it against the content the signed recipe gives. A file that differs or is gone fails
+the step with `unit_changed` (a path that cannot be walked, with the word `file.put` would give),
+and systemd is not asked.
+`file.put` cannot write below `/etc/fleet/<recipe>/units/`.
 
 - `user`: an account an earlier step makes; never root. The group is the account's own.
 - `exec`: an absolute path under `/opt/fleet/<recipe>/`, then at most 31 arguments. Each word is

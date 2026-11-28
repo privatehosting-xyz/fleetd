@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
+	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -30,15 +31,22 @@ func testCode(t *testing.T) proto.Code {
 	return proto.Code{URL: "https://fleet.example.com", Fingerprint: proto.Fingerprint(pub), Secret: bytes.Repeat([]byte{1}, proto.SecretSize)}
 }
 
-// Where the default fake Linux host keeps its programs: a merged /usr with systemd-sysusers.
-const (
-	systemctl = "/usr/bin/systemctl"
-	sysusers  = "/usr/bin/systemd-sysusers"
-	useradd   = "/usr/sbin/useradd"
-	userdel   = "/usr/sbin/userdel"
-)
+// Where the default fake Linux host keeps its programs: a merged /usr.
+const systemctl = "/usr/bin/systemctl"
 
-var defaultLinuxTools = []string{systemctl, sysusers, useradd, userdel, "/usr/sbin/nologin"}
+var defaultLinuxTools = []string{systemctl, "/usr/sbin/useradd", "/usr/sbin/nologin"}
+
+// testEnrollment is what the fake enroll writes: an enrollment with the server of testCode.
+func testEnrollment(t *testing.T) []byte {
+	t.Helper()
+	pub := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32)).Public().(ed25519.PublicKey)
+	b, err := proto.Canonical(&state.Enrollment{Version: 1, Machine: strings.Repeat("a", 32), Name: "worker0", Class: "worker",
+		Role: "worker-node", URL: "https://fleet.example.com", Identity: pub, Enrolled: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(b, '\n')
+}
 
 // fakeHost records commands and plays the part of the OS tools.
 type fakeHost struct {
@@ -47,6 +55,7 @@ type fakeHost struct {
 	layout   Layout
 	ran      []Cmd
 	user     bool // the daemon user exists
+	oldUser  bool // the Linux daemon user of older installs exists, as uid+1
 	fail     map[string]error
 	status   []string // systemctl show output, one per call; the last one repeats
 	launchd  string   // launchctl print output; empty means a running job
@@ -96,11 +105,15 @@ func (h *fakeHost) run(_ context.Context, c Cmd) ([]byte, error) {
 	case base(c) == "userdel", len(c.Argv) > 3 && c.Argv[0] == dscl && c.Argv[2] == "-delete" && strings.HasPrefix(c.Argv[3], "/Users/"):
 		h.user = false
 	case len(c.Argv) > 1 && c.Argv[1] == "enroll":
-		if c.AsUser != h.layout.User || !strings.HasPrefix(c.Stdin, proto.CodePrefix) {
+		want := h.layout.User
+		if h.layout.OS == "linux" {
+			want = "" // the Linux daemon is root, and so is its enrollment
+		}
+		if c.AsUser != want || !strings.HasPrefix(c.Stdin, proto.CodePrefix) {
 			h.t.Errorf("enroll run as %q with stdin %q", c.AsUser, c.Stdin)
 		}
 		h.enrolled = true
-		os.WriteFile(filepath.Join(h.root, h.layout.StateDir, "state.json"), []byte("{}"), 0o600)
+		os.WriteFile(filepath.Join(h.root, h.layout.StateDir, state.StateFile), testEnrollment(h.t), 0o600)
 		return []byte("enrolled as worker0 (class worker, role worker-node)\nmachine key SHA256:testfingerprint\n"), nil
 	case base(c) == "systemctl" && c.Argv[1] == "show":
 		return h.show(), nil
@@ -128,6 +141,9 @@ func (h *fakeHost) run(_ context.Context, c Cmd) ([]byte, error) {
 func base(c Cmd) string { return filepath.Base(c.Argv[0]) }
 
 func (h *fakeHost) lookup(name string) (int, int, error) {
+	if name == h.layout.OldUser && h.oldUser {
+		return os.Getuid() + 1, os.Getgid() + 1, nil
+	}
 	if name != h.layout.User || !h.user {
 		return 0, 0, errors.New("unknown user")
 	}
@@ -208,13 +224,46 @@ func TestInstallLinux(t *testing.T) {
 	if fi.Mode().Perm() != 0o700 {
 		t.Fatalf("state dir mode %o", fi.Mode().Perm())
 	}
-	if !strings.Contains(readFile(t, o.Root, Linux.Service), "ProtectSystem=strict") {
+	unit := readFile(t, o.Root, Linux.Service)
+	if unit != SystemdUnit(Linux) || !strings.Contains(unit, "User=root\n") {
+		t.Fatal("unit not written")
+	}
+	// The full sandbox is the default, in a drop-in; the transient units get theirs.
+	for _, d := range Linux.dropIns(true) {
+		if readFile(t, o.Root, d.path) != d.data {
+			t.Fatalf("drop-in %s not written", d.path)
+		}
+		if got := perm(t, o.Root, d.path); got != 0o644 {
+			t.Fatalf("%s is %o", d.path, got)
+		}
+	}
+	if sb := readFile(t, o.Root, Linux.Service+".d/"+DropInName); !strings.Contains(sb, "TemporaryFileSystem=/:ro\n") ||
+		!strings.Contains(sb, "CapabilityBoundingSet=CAP_CHOWN\n") {
 		t.Fatal("full sandbox not used")
 	}
-	if readFile(t, o.Root, Linux.Sysusers) != "# fleetd daemon user\nu fleetd - \"fleetd daemon\" /var/lib/fleetd\n" {
-		t.Fatal("sysusers entry")
+	// No user is made on Linux: the daemon is root.
+	if _, err := os.Lstat(filepath.Join(o.Root, Linux.Sysusers)); err == nil {
+		t.Fatal("sysusers entry written")
 	}
-	want := []string{sysusers + " " + Linux.Sysusers, "(as fleetd) " + Linux.Binary + " enroll", systemctl + " daemon-reload", systemctl + " enable", systemctl + " restart", systemctl + " show"}
+	// The skeleton bound at /sys is made beside the binary, with a directory for each part of
+	// sysfs bound onto it, and nothing else.
+	for _, d := range append([]string{""}, sysSkeletonDirs...) {
+		if got := perm(t, o.Root, filepath.Join(Linux.SysSkeleton(), d)); got != 0o755 {
+			t.Fatalf("skeleton %q is %o", d, got)
+		}
+	}
+	for _, p := range sysPoints() {
+		if fi, err := os.Stat(filepath.Join(o.Root, Linux.SysSkeleton(), strings.TrimPrefix(p, "/sys/"))); err != nil || !fi.IsDir() {
+			t.Fatalf("no skeleton directory for %s", p)
+		}
+	}
+	// The recipe roots are made, root's and 0755, so the unit can grant them.
+	for _, d := range Linux.RecipeDirs {
+		if got := perm(t, o.Root, d); got != 0o755 {
+			t.Fatalf("%s is %o", d, got)
+		}
+	}
+	want := []string{Linux.Binary + " enroll", systemctl + " daemon-reload", systemctl + " enable", systemctl + " reset-failed", systemctl + " restart", systemctl + " show"}
 	cmds := h.commands()
 	if len(cmds) != len(want) {
 		t.Fatalf("ran %q", cmds)
@@ -233,17 +282,13 @@ func TestInstallLinux(t *testing.T) {
 	if !strings.Contains(out.String(), "machine key SHA256:testfingerprint") {
 		t.Fatalf("fingerprint not shown:\n%s", out)
 	}
-	// The minimal settings and the sandbox report are in the unit.
-	if !strings.Contains(readFile(t, o.Root, Linux.Service), "Environment=FLEETD_SANDBOX=full\n") {
-		t.Fatal("sandbox not reported")
-	}
 
-	// Install on an enrolled (or removed) machine is refused before anything is touched, with or
-	// without a code, and with a code for another server.
+	// Install with a code on an enrolled machine is refused before anything is touched, with
+	// the server's code or another's.
 	polBefore := readFile(t, o.Root, Linux.PolicyFile)
 	other := testCode(t)
 	other.URL = "https://other.example.com"
-	for _, c := range []string{"", testCode(t).String(), other.String()} {
+	for _, c := range []string{testCode(t).String(), other.String()} {
 		h.ran = nil
 		o.Code = c
 		err := Install(context.Background(), o)
@@ -256,52 +301,50 @@ func TestInstallLinux(t *testing.T) {
 	}
 }
 
-func TestInstallLinuxSandboxFallback(t *testing.T) {
+// TestInstallLinuxNoFallback: a daemon the full sandbox keeps from starting is an install error
+// that names --sandbox minimal; install never turns to the minimal sandbox by itself.
+func TestInstallLinuxNoFallback(t *testing.T) {
+	dropIn := Linux.Service + ".d/" + DropInName
+	for _, st := range []string{"ExecMainStatus=226\nActiveState=activating\n", "ExecMainStatus=226\nActiveState=failed\n", "ExecMainStatus=3\nActiveState=failed\n"} {
+		h, o, _ := setup(t, Linux)
+		h.status = []string{st, "ExecMainStatus=0\nActiveState=active\n"}
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), "did not start") || !strings.Contains(err.Error(), "--sandbox minimal") {
+			t.Fatalf("%q: %v", st, err)
+		}
+		if h.ranPrefix(systemctl+" restart") != 1 || readFile(t, o.Root, dropIn) != sandboxConf(Linux, true) {
+			t.Fatalf("%q: fell back: %q", st, h.commands())
+		}
+	}
+
+	// A restart that fails is an error whatever the status says after.
+	h, o, _ := setup(t, Linux)
+	h.fail = map[string]error{systemctl + " restart": errors.New("exit status 1")}
+	h.status = []string{"ExecMainStatus=1\nActiveState=failed\n"}
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "exit status 1") {
+		t.Fatalf("failed start: %v", err)
+	}
+
+	// --sandbox minimal is written only when asked for, and said to be less.
 	h, o, out := setup(t, Linux)
-	h.status = []string{"ExecMainStatus=226\nActiveState=activating\n", "ExecMainStatus=0\nActiveState=active\n"}
+	o.Sandbox = "minimal"
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	unit := readFile(t, o.Root, Linux.Service)
-	if strings.Contains(unit, "ProtectSystem") || !strings.Contains(unit, "FLEETD_SANDBOX=minimal") {
-		t.Fatal("full sandbox kept after status 226")
-	}
-	if h.ranPrefix(systemctl+" restart") != 2 || !strings.Contains(out.String(), "minimal sandbox") {
-		t.Fatalf("no fallback restart: %q", h.commands())
+	if readFile(t, o.Root, dropIn) != sandboxConf(Linux, false) || !strings.Contains(out.String(), "refuses every recipe") {
+		t.Fatalf("minimal not written: %s", out)
 	}
 
-	// The minimal sandbox that still fails is an error too.
-	h, o, _ = setup(t, Linux)
-	h.status = []string{"ExecMainStatus=226\nActiveState=failed\n"}
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
-		t.Fatalf("failed fallback: %v", err)
-	}
-
-	// --sandbox full never falls back, and a failed start is an error.
-	h, o, _ = setup(t, Linux)
-	o.Sandbox = "full"
-	h.fail = map[string]error{systemctl + " restart": errors.New("exit status 1")}
-	h.status = []string{"ExecMainStatus=1\nActiveState=failed\n"}
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
-		t.Fatalf("failed start: %v", err)
-	}
-	if h.ranPrefix(systemctl+" restart") != 1 {
-		t.Fatalf("full sandbox fell back: %q", h.commands())
-	}
-
-	// A start that dies without the 226 status (a crash, a bad policy) is not a success, whatever
-	// the restart command said.
-	h, o, _ = setup(t, Linux)
-	h.status = []string{"ExecMainStatus=3\nActiveState=failed\n"}
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
-		t.Fatalf("crashed start: %v", err)
-	}
-	if h.ranPrefix(systemctl+" restart") != 1 {
-		t.Fatalf("fell back without status 226: %q", h.commands())
-	}
-	o.Sandbox = "bogus"
-	if err := Install(context.Background(), o); err == nil {
-		t.Fatal("bad sandbox accepted")
+	// Any other word is refused before anything is touched.
+	for _, bad := range []string{"bogus", "auto", "Full"} {
+		h, o, _ = setup(t, Linux)
+		o.Sandbox = bad
+		if err := Install(context.Background(), o); err == nil || len(h.ran) != 0 {
+			t.Fatalf("%q accepted: %v %q", bad, err, h.commands())
+		}
+		if _, err := os.Lstat(filepath.Join(o.Root, Linux.PolicyFile)); err == nil {
+			t.Fatalf("%q: policy written", bad)
+		}
 	}
 }
 
@@ -315,47 +358,22 @@ func TestInstallEnrollFailsThenRetry(t *testing.T) {
 	if h.ranPrefix(systemctl) != 0 {
 		t.Fatal("service started without an enrollment")
 	}
-	// The retry finishes the job without making the user twice.
+	// A pending key the failed enroll left is kept by the retry, so the server sees one machine.
+	pending := filepath.Join(o.Root, Linux.StateDir, state.PendingFile)
+	os.WriteFile(pending, []byte("pending\n"), 0o600)
 	h.fail = nil
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if h.ranPrefix(sysusers) != 1 || !h.enrolled || h.ranPrefix(systemctl+" enable") != 1 {
+	if !h.enrolled || h.ranPrefix(systemctl+" enable") != 1 {
 		t.Fatalf("retry: %q", h.commands())
 	}
-}
-
-func TestInstallLinuxDistributions(t *testing.T) {
-	for name, tc := range map[string]struct {
-		tools    []string
-		wantUser string // prefix of the command that makes the user
-		wantCtl  string
-	}{
-		// Arch, Debian 12 and Ubuntu 24.04 have a merged /usr and systemd-sysusers.
-		"merged usr": {defaultLinuxTools, sysusers, systemctl},
-		// An older layout: systemctl in /bin, no systemd-sysusers, shadow's useradd.
-		"split usr with useradd": {[]string{"/bin/systemctl", useradd, "/usr/sbin/nologin"}, useradd + " --system", "/bin/systemctl"},
-		// Only Debian's adduser.
-		"adduser only": {[]string{systemctl, "/usr/sbin/adduser"}, "/usr/sbin/adduser --system --group", systemctl},
-	} {
-		h, o, _ := setupWith(t, Linux, tc.tools, true)
-		if err := Install(context.Background(), o); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		cmds := h.commands()
-		if !strings.HasPrefix(cmds[0], tc.wantUser) {
-			t.Errorf("%s: user made with %q", name, cmds[0])
-		}
-		if h.ranPrefix(tc.wantCtl+" enable") != 1 {
-			t.Errorf("%s: %q", name, cmds)
-		}
-		if name == "adduser only" && !strings.Contains(cmds[0], "--shell /bin/false") {
-			t.Errorf("%s: shell fallback: %q", name, cmds[0])
-		}
+	if b, _ := os.ReadFile(pending); string(b) != "pending\n" {
+		t.Fatal("pending key lost by the retry")
 	}
 }
 
-func TestInstallLinuxNeedsSystemdAndAUserTool(t *testing.T) {
+func TestInstallLinuxNeedsSystemd(t *testing.T) {
 	// No systemd running (a container booted with another init, say): stop before writing anything.
 	h, o, _ := setupWith(t, Linux, defaultLinuxTools, false)
 	err := Install(context.Background(), o)
@@ -368,10 +386,13 @@ func TestInstallLinuxNeedsSystemdAndAUserTool(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(o.Root, Linux.PolicyFile)); err == nil {
 		t.Fatal("policy written without systemd")
 	}
-	// systemd but no way to make a user.
-	_, o, _ = setupWith(t, Linux, []string{systemctl}, true)
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "to create the user") {
-		t.Fatalf("no user tool: %v", err)
+	// An older layout, systemctl in /bin and no user tools at all, is enough: no user is made.
+	h, o, _ = setupWith(t, Linux, []string{"/bin/systemctl"}, true)
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if h.ranPrefix("/bin/systemctl enable") != 1 {
+		t.Fatalf("%q", h.commands())
 	}
 }
 
@@ -500,52 +521,39 @@ func TestLogFileRefusesAHardLink(t *testing.T) {
 }
 
 func TestExistingUserChecked(t *testing.T) {
-	for _, l := range []Layout{Linux, Darwin} {
-		for name, tc := range map[string]struct {
-			shell, groups string
-			uid           int
-			want          string // "" means accepted
-		}{
-			"plain":        {want: ""},
-			"login shell":  {shell: "/bin/bash", want: "login shell"},
-			"uid 0":        {uid: -1, want: "uid or gid 0"},
-			"extra groups": {groups: map[string]string{"linux": "sudo:x:27:" + l.User + "\n", "darwin": "admin\t\tGroupMembership = (\n    root\n    _fleetd\n)\n"}[l.OS], want: "member of"},
-		} {
-			h, o, _ := setup(t, l)
-			h.shell, h.groups = tc.shell, tc.groups
-			h.addUser()
-			if tc.uid == -1 {
-				o.Lookup = func(string) (int, int, error) { return 0, 0, nil }
-			}
-			err := Install(context.Background(), o)
-			switch {
-			case tc.want == "" && err != nil:
-				t.Errorf("%s %s: %v", l.OS, name, err)
-			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
-				t.Errorf("%s %s: %v", l.OS, name, err)
-			case tc.want != "" && h.enrolled:
-				t.Errorf("%s %s: enrolled as a refused user", l.OS, name)
-			}
+	l := Darwin
+	for name, tc := range map[string]struct {
+		shell, groups string
+		uid           int
+		want          string // "" means accepted
+	}{
+		"plain":        {want: ""},
+		"login shell":  {shell: "/bin/bash", want: "login shell"},
+		"uid 0":        {uid: -1, want: "uid or gid 0"},
+		"extra groups": {groups: "admin\t\tGroupMembership = (\n    root\n    _fleetd\n)\n", want: "member of"},
+	} {
+		h, o, _ := setup(t, l)
+		h.shell, h.groups = tc.shell, tc.groups
+		h.addUser()
+		if tc.uid == -1 {
+			o.Lookup = func(string) (int, int, error) { return 0, 0, nil }
 		}
-	}
-	// On Linux a primary group that is not the user's own counts as another group.
-	h, o, _ := setup(t, Linux)
-	h.addUser()
-	os.WriteFile(filepath.Join(o.Root, "/etc/group"), []byte("wheel:x:"+strconv.Itoa(os.Getgid())+":\n"), 0o644)
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "primary group") {
-		t.Fatalf("primary group: %v", err)
-	}
-	// A user missing from /etc/passwd (a directory user, say) is refused.
-	h, o, _ = setup(t, Linux)
-	h.user = true
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "could not be checked") {
-		t.Fatalf("user not in /etc/passwd: %v", err)
+		err := Install(context.Background(), o)
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: %v", name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: %v", name, err)
+		case tc.want != "" && h.enrolled:
+			t.Errorf("%s: enrolled as a refused user", name)
+		}
 	}
 }
 
 func TestUninstall(t *testing.T) {
 	for _, l := range []Layout{Linux, Darwin} {
-		h, o, _ := setup(t, l)
+		h, o, out := setup(t, l)
+		h.oldUser = true
 		if err := Install(context.Background(), o); err != nil {
 			t.Fatal(err)
 		}
@@ -553,7 +561,13 @@ func TestUninstall(t *testing.T) {
 		if err := Uninstall(context.Background(), o); err != nil {
 			t.Fatalf("%s: %v", l.OS, err)
 		}
-		for _, p := range []string{l.Service, l.Binary, filepath.Dir(l.Binary), l.StateDir, l.PolicyDir, l.LogDir, l.NewsysConf, l.Sysusers} {
+		left := append([]string{l.Service, l.Binary, filepath.Dir(l.Binary), l.StateDir, l.PolicyDir, l.LogDir, l.NewsysConf, l.Sysusers}, l.RecipeDirs...)
+		if l.OS == "linux" {
+			for _, d := range l.dropIns(true) {
+				left = append(left, d.path, filepath.Dir(d.path))
+			}
+		}
+		for _, p := range left {
 			if p == "" {
 				continue
 			}
@@ -564,25 +578,45 @@ func TestUninstall(t *testing.T) {
 		if h.user {
 			t.Errorf("%s: user left behind", l.OS)
 		}
+		if l.OS == "linux" {
+			// The daemon user of older installs is never removed, only named.
+			if h.ranPrefix("/usr/sbin/userdel") != 0 || !strings.Contains(out.String(), "userdel fleetd") {
+				t.Errorf("old user: %q\n%s", h.commands(), out)
+			}
+		}
 		// A second uninstall, with nothing left and the stop commands failing, still succeeds.
 		h.fail = map[string]error{systemctl: errors.New("not loaded"), launchctl: errors.New("not loaded")}
 		if err := Uninstall(context.Background(), o); err != nil {
 			t.Fatalf("%s: second uninstall: %v", l.OS, err)
 		}
-
-		// A user that was there before install is left in place by uninstall.
-		h, o, out := setup(t, l)
-		h.addUser()
-		if err := Install(context.Background(), o); err != nil {
-			t.Fatal(err)
-		}
-		if err := Uninstall(context.Background(), o); err != nil {
-			t.Fatal(err)
-		}
-		if !h.user || !strings.Contains(out.String(), "install did not create it") {
-			t.Errorf("%s: a user install did not make was removed: %q", l.OS, h.commands())
-		}
 	}
+
+	// A macOS user that was there before install is left in place by uninstall.
+	h, o, out := setup(t, Darwin)
+	h.addUser()
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := Uninstall(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if !h.user || !strings.Contains(out.String(), "install did not create it") {
+		t.Errorf("a user install did not make was removed: %q", h.commands())
+	}
+
+	// A recipe root that holds something (a recipe's files) is left in place.
+	h, o, _ = setup(t, Linux)
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(o.Root, "/opt/fleet/app.conf"), []byte("x"), 0o644)
+	if err := Uninstall(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(o.Root, "/opt/fleet/app.conf")); err != nil {
+		t.Fatal("a recipe's file was removed")
+	}
+	_ = h
 }
 
 func TestDryRunTouchesNothing(t *testing.T) {
@@ -613,35 +647,101 @@ func TestDryRunTouchesNothing(t *testing.T) {
 }
 
 func TestSystemdUnit(t *testing.T) {
-	full, min := SystemdUnit(Linux, true), SystemdUnit(Linux, false)
-	for _, want := range []string{"User=fleetd", "ExecStart=/usr/lib/fleetd/fleetd run", "Restart=on-failure",
-		"RestartPreventExitStatus=3", "StateDirectory=fleetd", "NoNewPrivileges=yes", "CapabilityBoundingSet=\n", "WantedBy=multi-user.target"} {
-		if !strings.Contains(full, want) || !strings.Contains(min, want) {
+	u := SystemdUnit(Linux)
+	for _, want := range []string{"User=root\n", "Group=root\n", "ExecStart=/usr/lib/fleetd/fleetd run\n", "Restart=on-failure\n",
+		"RestartPreventExitStatus=3\n", "WantedBy=multi-user.target\n"} {
+		if !strings.Contains(u, want) {
 			t.Errorf("unit lacks %q", want)
 		}
 	}
-	if !strings.Contains(full, "ProtectSystem=strict") || strings.Contains(min, "ProtectSystem") {
-		t.Fatal("sandbox levels wrong")
+	// The sandbox is all in the drop-in.
+	for _, bad := range []string{"Protect", "Capability", "SystemCall", "Paths=", "TemporaryFileSystem", "Environment", "StateDirectory", "DynamicUser"} {
+		if strings.Contains(u, bad) {
+			t.Errorf("unit has %q", bad)
+		}
 	}
-	// The minimal sandbox keeps what needs no namespaces.
-	for _, want := range []string{"SystemCallFilter=@system-service\n", "SystemCallFilter=~@privileged @resources\n", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n",
-		"MemoryDenyWriteExecute=yes\n", "RestrictNamespaces=yes\n", "SystemCallArchitectures=native\n"} {
-		if !strings.Contains(min, want) || !strings.Contains(full, want) {
+
+	full, min := sandboxConf(Linux, true), sandboxConf(Linux, false)
+	// Each list setting is reset first, so nothing a unit or another drop-in says is added to.
+	for _, reset := range []string{"CapabilityBoundingSet=\n", "SystemCallFilter=\n", "RestrictAddressFamilies=\n", "DeviceAllow=\n",
+		"ReadWritePaths=\n", "ReadOnlyPaths=\n", "InaccessiblePaths=\n", "TemporaryFileSystem=\n", "BindPaths=\n", "BindReadOnlyPaths=\n"} {
+		for name, c := range map[string]string{"full": full, "minimal": min} {
+			if !strings.Contains(c, reset) {
+				t.Errorf("%s does not reset %q", name, reset)
+			}
+		}
+	}
+	for _, want := range []string{"UMask=0077\n", "NoNewPrivileges=yes\n", "AmbientCapabilities=\n", "RestrictSUIDSGID=yes\n",
+		"SystemCallFilter=@system-service\nSystemCallFilter=~@privileged @resources\n", "SystemCallErrorNumber=EPERM\n",
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n", "MemoryDenyWriteExecute=yes\n", "SystemCallArchitectures=native\n"} {
+		if !strings.Contains(full, want) || !strings.Contains(min, want) {
 			t.Errorf("a sandbox lacks %q", want)
 		}
 	}
-	// Namespace-based settings are in the full one only.
-	for _, want := range []string{"ProtectProc=invisible\n", "InaccessiblePaths=-/home\n", "InaccessiblePaths=-/root\n", "PrivateTmp=yes\n"} {
-		if !strings.Contains(full, want) || strings.Contains(min, want) {
-			t.Errorf("%q misplaced", want)
+	// The full sandbox keeps CAP_CHOWN alone, and @chown after the deny list; the minimal none.
+	if !strings.Contains(full, "CapabilityBoundingSet=CAP_CHOWN\n") || !strings.Contains(full, "~@privileged @resources\n") ||
+		strings.Index(full, "SystemCallFilter=@chown\n") < strings.Index(full, "~@privileged") {
+		t.Error("full capabilities wrong")
+	}
+	if strings.Contains(min, "CAP_") || strings.Contains(min, "@chown") || strings.Contains(min, "TemporaryFileSystem=/") {
+		t.Error("minimal has more than it should")
+	}
+	for _, bad := range []string{"CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_SYS_ADMIN", "CAP_SETUID", "/run/dbus", "docker", "containerd", "/home", "/root", "/var\n", "/var "} {
+		if strings.Contains(full, bad) {
+			t.Errorf("full sandbox has %q", bad)
 		}
 	}
-	if !strings.Contains(full, "Environment=FLEETD_SANDBOX=full\n") || !strings.Contains(min, "Environment=FLEETD_SANDBOX=minimal\n") {
-		t.Fatal("sandbox not named in the unit")
+	// An empty read-only root with only the allowlist bound into it.
+	for _, want := range []string{"TemporaryFileSystem=/:ro\n", "BindReadOnlyPaths=/usr -/bin", "BindReadOnlyPaths=/etc/fleetd -/etc/os-release",
+		"BindPaths=/var/lib/fleetd /etc/fleet /opt/fleet\n", "BindPaths=/run/systemd/private\n", "TemporaryFileSystem=/tmp /run/systemd/system:ro /usr/local:ro\n",
+		"RuntimeDirectory=fleetd\n", "RuntimeDirectoryMode=0700\n", "PrivateDevices=yes\n", "BindPaths=-/dev/nvidiactl", "DeviceAllow=char-nvidia-frontend rw\n",
+		"RestrictNamespaces=yes\n", "Environment=SYSTEMD_IN_CHROOT=0\n", "ProtectProc=ptraceable\n", "ReadOnlyPaths=/proc\n",
+		"InaccessiblePaths=-/proc/kallsyms -/proc/kcore\n", "BindReadOnlyPaths=-/usr/lib/fleetd/sys:/sys\n",
+		"BindReadOnlyPaths=-/sys/devices -/sys/class -/sys/bus -/sys/module -/sys/hypervisor -/sys/firmware/devicetree -/sys/firmware/dmi -/sys/kernel/mm\n",
+		"MemoryPressureWatch=off\n", "ProtectKernelModules=yes\n", "ProtectKernelLogs=yes\n"} {
+		if !strings.Contains(full, want) {
+			t.Errorf("full sandbox lacks %q", want)
+		}
 	}
-	if strings.Contains(full, "PrivateDevices") {
-		t.Fatal("devices hidden: nvidia-smi would fail")
+	// Neither the host's /proc nor all of /sys is bound, and neither the sysfs tunables nor the
+	// cgroup tree is in it (ProtectKernelTunables and ProtectControlGroups would need it). No PID
+	// namespace either: systemctl refuses the private socket from inside one.
+	for _, bad := range []string{"BindReadOnlyPaths=/proc", " /proc ", "/sys ", "/sys/fs", "/sys/kernel/debug", "/sys/firmware/efi",
+		"ProtectKernelTunables=yes", "ProtectControlGroups=yes", "ProcSubset", "PrivatePIDs"} {
+		if strings.Contains(directives(full), bad) {
+			t.Errorf("full sandbox has %q", bad)
+		}
 	}
+	// /etc as a whole is never bound, and no secret of it is.
+	for _, bad := range []string{" /etc ", " /etc\n", "/etc/shadow", "/etc/ssh", "/etc/sudoers", "/etc/systemd"} {
+		if strings.Contains(full, bad) {
+			t.Errorf("full sandbox binds %q", bad)
+		}
+	}
+
+	// The drop-ins sort after a container's and the transient units get one each.
+	ds := Linux.dropIns(true)
+	if len(ds) != 3 || ds[0].path != "/etc/systemd/system/fleetd.service.d/"+DropInName ||
+		ds[1].path != "/etc/systemd/system/fleetd-account-.service.d/"+DropInName ||
+		ds[2].path != "/etc/systemd/system/fleetd-snapshot.service.d/"+DropInName || DropInName <= "zzz-lxc-service.conf" {
+		t.Fatalf("%+v", ds)
+	}
+	for _, d := range ds[1:] {
+		if !strings.Contains(d.data, "NoNewPrivileges=yes\n") || !strings.Contains(d.data, "ProtectSystem=strict\n") {
+			t.Errorf("%s: %s", d.path, d.data)
+		}
+	}
+}
+
+// directives is a drop-in without its comments.
+func directives(conf string) string {
+	var b strings.Builder
+	for _, line := range strings.SplitAfter(conf, "\n") {
+		if !strings.HasPrefix(line, "#") {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
 }
 
 func TestLaunchdPlist(t *testing.T) {
@@ -715,7 +815,7 @@ func TestInstallMakesParentsTraversable(t *testing.T) {
 			t.Fatalf("%s: %v", l.OS, err)
 		}
 		// Every directory install made on the way to each of its paths is 0755, whatever the umask.
-		for _, p := range []string{l.Binary, l.PolicyFile, l.StateDir, l.Service, l.LogDir, l.NewsysConf, l.Sysusers} {
+		for _, p := range []string{l.Binary, l.PolicyFile, l.StateDir, l.Service, l.LogDir, l.NewsysConf} {
 			if p == "" {
 				continue
 			}

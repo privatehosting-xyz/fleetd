@@ -35,11 +35,12 @@ func TestExecRefusesAUserItWasNotGiven(t *testing.T) {
 }
 
 // Install on a fake root with the real runner for the enrollment step, the one command that runs
-// as the daemon user, on both layouts. As a normal user the kernel then refuses to change
+// as the macOS daemon user. (On Linux the daemon is root and nothing runs as another user: see
+// TestInstallLinuxRunsNothingAsAnotherUser.) As a normal user the kernel then refuses to change
 // credentials, which shows the runner got the looked-up ids and tried to use them; as root the
 // command runs as that user.
 func TestInstallEnrollsThroughTheRealRunner(t *testing.T) {
-	for _, l := range []Layout{Linux, Darwin} {
+	for _, l := range []Layout{Darwin} {
 		t.Run(l.OS, func(t *testing.T) {
 			h, o, _ := setup(t, l)
 			real := Exec()
@@ -76,5 +77,17 @@ func TestInstallEnrollsThroughTheRealRunner(t *testing.T) {
 				t.Fatalf("as root: %v %q, want %q", realErr, got, want)
 			}
 		})
+	}
+}
+
+func TestInstallLinuxRunsNothingAsAnotherUser(t *testing.T) {
+	h, o, _ := setup(t, Linux)
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range h.ran {
+		if c.AsUser != "" || c.cred != nil {
+			t.Fatalf("%s ran as another user", c)
+		}
 	}
 }

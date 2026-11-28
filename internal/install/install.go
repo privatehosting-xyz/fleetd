@@ -20,6 +20,7 @@ import (
 
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
+	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
@@ -27,7 +28,8 @@ import (
 // parent) so later helpers can sit beside the daemon and go with it on uninstall.
 type Layout struct {
 	OS         string
-	User       string // daemon user and group
+	User       string // daemon user and group: root on Linux
+	OldUser    string // linux: the daemon user of older installs, whose state an upgrade moves to root
 	Binary     string
 	PolicyDir  string
 	PolicyFile string
@@ -36,17 +38,22 @@ type Layout struct {
 	Service    string // unit file or plist
 	Label      string // systemd unit name or launchd label
 	NewsysConf string // macOS log rotation
-	Sysusers   string // linux: systemd-sysusers entry for the daemon user
+	Sysusers   string // linux: the systemd-sysusers entry older installs wrote for OldUser
+	// RecipeDirs are made, empty and root's, for recipes to write into (linux). The full sandbox
+	// can only let the daemon write to a directory that is there when it starts.
+	RecipeDirs []string
 }
 
-// Linux is the layout on Linux.
+// Linux is the layout on Linux. The daemon runs as root so recipes can change the machine; the
+// systemd unit cuts down what that root may do (see SystemdUnit).
 var Linux = Layout{
-	OS: "linux", User: "fleetd",
+	OS: "linux", User: "root", OldUser: "fleetd",
 	Binary:    "/usr/lib/fleetd/fleetd",
 	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json",
 	StateDir: "/var/lib/fleetd",
 	Service:  "/etc/systemd/system/fleetd.service", Label: "fleetd.service",
-	Sysusers: "/etc/sysusers.d/fleetd.conf",
+	Sysusers:   "/etc/sysusers.d/fleetd.conf",
+	RecipeDirs: []string{"/etc/fleet", "/opt/fleet"},
 }
 
 // Darwin is the layout on macOS.
@@ -118,7 +125,9 @@ type Options struct {
 	Code     string    // the enrollment code, as given
 	Mounts   []string
 	Services []string
-	Sandbox  string // linux: auto, full or minimal
+	// Sandbox is the daemon's sandbox on Linux: "full" (the default) or "minimal". Only the
+	// full one lets the daemon apply recipes (see sandboxConf).
+	Sandbox string
 
 	// made are the directories this run made on the way to install's own (see parents).
 	made []string
@@ -178,6 +187,7 @@ func (o *Options) run(ctx context.Context, c Cmd) ([]byte, error) {
 func (o *Options) chown(path, owner string) error {
 	if owner == "root" {
 		if o.Root != "" {
+			chowned(path)
 			return nil // a test tree: files stay with the user running the tests
 		}
 		return os.Lchown(path, 0, 0)
@@ -189,10 +199,15 @@ func (o *Options) chown(path, owner string) error {
 	return os.Lchown(path, uid, gid)
 }
 
+// chowned is told of each file given to root in a test tree, where no chown is done; tests that
+// fake owners use it.
+var chowned = func(path string) {}
+
 // fchown is chown through an open file.
 func (o *Options) fchown(f *os.File, owner string) error {
 	if owner == "root" {
 		if o.Root != "" {
+			chowned(f.Name())
 			return nil
 		}
 		return f.Chown(0, 0)
@@ -302,7 +317,8 @@ func PolicyJSON(code proto.Code, mounts, services []string) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// Install installs, enrolls and starts fleetd.
+// Install installs, enrolls and starts fleetd. On Linux, run over an enrollment with no code, it
+// upgrades instead (see upgrade).
 func Install(ctx context.Context, o Options) error {
 	l := o.Layout
 	if o.Run == nil && !o.DryRun {
@@ -312,13 +328,33 @@ func Install(ctx context.Context, o Options) error {
 		o.Sleep = time.Sleep
 	}
 	if l.OS == "linux" {
+		// A wrong --sandbox is refused before anything is touched.
+		if _, err := o.fullSandbox(); err != nil {
+			return err
+		}
 		if err := o.checkSystemd(); err != nil {
 			return err
 		}
-	}
-	// An enrolled machine, or one Fleet removed, is never enrolled over: the old machine key and
-	// the policy that names its server stay as they are until uninstall takes them away.
-	if err := o.checkNotEnrolled(); err != nil {
+		enr, err := o.existingEnrollment()
+		if err != nil {
+			return err
+		}
+		if enr != nil {
+			// An enrolled machine, or one Fleet removed, is never enrolled over: the old machine key
+			// and the policy that names its server stay until uninstall takes them away.
+			switch {
+			case enr.Removed:
+				return errors.New("install: this machine was removed from Fleet; run fleetd uninstall first, then install with a new code")
+			case strings.TrimSpace(o.Code) != "":
+				return errors.New("install: this machine is already enrolled; to upgrade fleetd, run install again with no code; to enroll it again, run fleetd uninstall first")
+			}
+			src, err := o.readSource()
+			if err != nil {
+				return err
+			}
+			return o.upgrade(ctx, enr, src)
+		}
+	} else if err := o.checkNotEnrolled(); err != nil {
 		return err
 	}
 	code, err := proto.ParseCode(o.Code)
@@ -329,26 +365,21 @@ func Install(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	if o.Source == nil {
-		return errors.New("install: no fleetd binary to install")
-	}
-	if sk, ok := o.Source.(io.Seeker); ok {
-		// An install run again in the same process reads the same file from the start.
-		if _, err := sk.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("install: reading the fleetd binary: %w", err)
-		}
-	}
-	src, err := io.ReadAll(io.LimitReader(o.Source, maxBinary+1))
+	src, err := o.readSource()
 	if err != nil {
-		return fmt.Errorf("install: reading the fleetd binary: %w", err)
-	}
-	if len(src) == 0 || len(src) > maxBinary {
-		return errors.New("install: the fleetd binary is empty or too large")
+		return err
 	}
 
 	o.say("installing fleetd")
 	if err := o.checkAllParents(); err != nil {
 		return err
+	}
+	if l.OS == "linux" {
+		// A state directory that cannot be moved to root stops the install before anything is
+		// written.
+		if _, err := o.planMigrate(); err != nil {
+			return err
+		}
 	}
 	if err := o.mkdir(l.PolicyDir, 0o755, "root"); err != nil {
 		return err
@@ -360,19 +391,27 @@ func Install(ctx context.Context, o Options) error {
 	if err := o.write(l.PolicyFile, pol, 0o644, "root"); err != nil {
 		return err
 	}
-	if err := o.mkdir(filepath.Dir(l.Binary), 0o755, "root"); err != nil {
+	if err := o.writeBinary(src); err != nil {
 		return err
 	}
-	if err := o.write(l.Binary, src, 0o755, "root"); err != nil {
-		return err
-	}
-	if err := o.ensureUser(ctx); err != nil {
-		return err
-	}
-	if err := o.mkdir(l.StateDir, 0o700, l.User); err != nil {
-		return err
-	}
-	if l.LogDir != "" {
+	switch l.OS {
+	case "linux":
+		if err := o.makeRecipeDirs(); err != nil {
+			return err
+		}
+		// A state directory an earlier run left (an install that stopped before enrollment
+		// finished, perhaps by an older fleetd as its own user) is moved to root, so a pending key
+		// in it is used again; otherwise it is made.
+		if err := o.migrateState(); err != nil {
+			return err
+		}
+	case "darwin":
+		if err := o.ensureUser(ctx); err != nil {
+			return err
+		}
+		if err := o.mkdir(l.StateDir, 0o700, l.User); err != nil {
+			return err
+		}
 		// The directory stays root's, so the daemon user cannot put links in it for newsyslog, which
 		// runs as root, to follow; only the log file itself is the daemon's.
 		if err := o.mkdir(l.LogDir, 0o755, "root"); err != nil {
@@ -381,14 +420,19 @@ func Install(ctx context.Context, o Options) error {
 		if err := o.logFile(filepath.Join(l.LogDir, "fleetd.log"), l.User); err != nil {
 			return err
 		}
+		if err := o.checkDaemonReach(); err != nil {
+			return err
+		}
 	}
-	if err := o.checkDaemonReach(); err != nil {
-		return err
+	// Enrollment runs as the daemon user, so the machine key is made by and for that user only: on
+	// macOS its own user, on Linux root (AsUser "" runs it as install itself runs).
+	as := l.User
+	if as == "root" {
+		as = ""
 	}
-	// Enrollment runs as the daemon user, so the machine key is made by and for that user only.
 	out, err := o.run(ctx, Cmd{
 		Argv:   []string{l.Binary, "enroll", "--policy", l.PolicyFile, "--state", l.StateDir},
-		AsUser: l.User,
+		AsUser: as,
 		Stdin:  code.String() + "\n",
 	})
 	if err != nil {
@@ -407,6 +451,127 @@ func Install(ctx context.Context, o Options) error {
 		return o.startLaunchd(ctx)
 	}
 	return nil
+}
+
+// readSource reads the binary to install.
+func (o *Options) readSource() ([]byte, error) {
+	if o.Source == nil {
+		return nil, errors.New("install: no fleetd binary to install")
+	}
+	if sk, ok := o.Source.(io.Seeker); ok {
+		// An install run again in the same process reads the same file from the start.
+		if _, err := sk.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("install: reading the fleetd binary: %w", err)
+		}
+	}
+	src, err := io.ReadAll(io.LimitReader(o.Source, maxBinary+1))
+	if err != nil {
+		return nil, fmt.Errorf("install: reading the fleetd binary: %w", err)
+	}
+	if len(src) == 0 || len(src) > maxBinary {
+		return nil, errors.New("install: the fleetd binary is empty or too large")
+	}
+	return src, nil
+}
+
+func (o *Options) writeBinary(src []byte) error {
+	if err := o.mkdir(filepath.Dir(o.Layout.Binary), 0o755, "root"); err != nil {
+		return err
+	}
+	if err := o.write(o.Layout.Binary, src, 0o755, "root"); err != nil {
+		return err
+	}
+	if o.Layout.OS != "linux" {
+		return nil
+	}
+	// The skeleton the full sandbox binds at /sys (see sandboxConf). Uninstall removes it with
+	// the binary's directory.
+	sk := o.Layout.SysSkeleton()
+	if err := o.mkdir(sk, 0o755, "root"); err != nil {
+		return err
+	}
+	for _, d := range sysSkeletonDirs {
+		if err := o.mkdir(filepath.Join(sk, d), 0o755, "root"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// makeRecipeDirs makes the directories recipes write into, 0755 root, recording each one it
+// makes so uninstall removes it again if it is empty by then.
+func (o *Options) makeRecipeDirs() error {
+	for _, d := range o.Layout.RecipeDirs {
+		_, err := os.Lstat(o.path(d))
+		made := errors.Is(err, fs.ErrNotExist)
+		if made && !o.DryRun {
+			if err := o.recordDir(d); err != nil {
+				return err
+			}
+		}
+		if err := o.mkdir(d, 0o755, "root"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// upgrade replaces the binary and the unit of an enrolled Linux machine and moves its state to
+// root, keeping the machine key, the enrollment and the policy: the machine stays the same one in
+// Fleet. It also finishes an install that stopped after enrollment. A run that stops part way
+// leaves the daemon stopped (an older unit with the new binary refuses to run as its own user, and
+// the new unit refuses state that is not yet root's) until install is run again.
+func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte) error {
+	l := o.Layout
+	if len(o.Mounts) > 0 || len(o.Services) > 0 {
+		return errors.New("install: --mount and --service cannot be changed by an upgrade, which keeps the policy; run fleetd uninstall, then install with a new code, to change them")
+	}
+	pol, err := policy.Load(o.path(l.PolicyFile), policy.Options{SkipOwnerCheck: o.Root != ""})
+	if err != nil {
+		return fmt.Errorf("install: upgrading needs the policy of the enrollment: %w; run fleetd uninstall, then install with a new code", err)
+	}
+	if proto.Fingerprint(enr.IdentityKey()) != pol.Fleet.Identity || enr.URL != pol.Fleet.URL {
+		return fmt.Errorf("install: the enrollment in %s does not match the server in %s; run fleetd uninstall, then install with a new code", l.StateDir, l.PolicyFile)
+	}
+	o.say("upgrading fleetd (enrolled as %s; the machine key, enrollment and policy are kept)", enr.Name)
+	if err := o.checkAllParents(); err != nil {
+		return err
+	}
+	// Everything that would stop the move of the state directory is found before the daemon is
+	// stopped or anything is changed.
+	if _, err := o.planMigrate(); err != nil {
+		return err
+	}
+	// A stop that fails (no such unit yet, or systemctl itself failing) is safe to carry on from.
+	// A daemon left running is the older one, as the old user: once migrateState locks the state
+	// directory (root's, mode 0700) it can neither read nor write anything there, and the binary
+	// replaced under it is a new file, so the running one is untouched. startSystemd's restart then
+	// replaces it, or fails and install reports that the daemon did not start.
+	o.run(ctx, Cmd{Argv: []string{o.tool("systemctl"), "stop", l.Label}, MayFail: true})
+	if err := o.writeBinary(src); err != nil {
+		return err
+	}
+	if err := o.makeRecipeDirs(); err != nil {
+		return err
+	}
+	if err := o.migrateState(); err != nil {
+		return err
+	}
+	if !o.DryRun {
+		// Read again as the daemon will: root's, and still the same machine and server.
+		b, err := o.readStateFile(state.StateFile, -1)
+		if err != nil {
+			return fmt.Errorf("install: reading the moved enrollment: %w", err)
+		}
+		now, err := state.ParseEnrollment(b)
+		if err != nil {
+			return fmt.Errorf("install: reading the moved enrollment: %w", err)
+		}
+		if now.Removed || now.Machine != enr.Machine || proto.Fingerprint(now.IdentityKey()) != pol.Fleet.Identity || now.URL != pol.Fleet.URL {
+			return errors.New("install: the enrollment changed while install moved it; run install again")
+		}
+	}
+	return o.startSystemd(ctx)
 }
 
 // maxBinary caps the size of the binary install copies.
@@ -465,8 +630,10 @@ func (o *Options) logFile(p, owner string) error {
 	return o.fchown(f, owner)
 }
 
-// Uninstall stops and removes fleetd and everything it wrote, and the daemon user when install
-// made it. The machine stays listed in Fleet until it is removed there.
+// Uninstall stops and removes fleetd and everything it wrote, and on macOS the daemon user when
+// install made it. On Linux the account older installs ran the daemon as is left in place, as is
+// whatever recipes made (files under the recipe directories, which then stay, fleet-* units and
+// accounts). The machine stays listed in Fleet until it is removed there.
 func Uninstall(ctx context.Context, o Options) error {
 	l := o.Layout
 	if o.Run == nil && !o.DryRun {
@@ -474,17 +641,17 @@ func Uninstall(ctx context.Context, o Options) error {
 	}
 	o.say("removing fleetd")
 	// Read before the policy directory, which holds the marker, goes.
-	created := o.userCreated()
+	created := l.OS == "darwin" && o.userCreated()
 	made := o.madeDirs()
 	var errs []error
 	switch l.OS {
 	case "linux":
 		if sc := o.tool("systemctl"); sc != "" {
 			o.run(ctx, Cmd{Argv: []string{sc, "disable", "--now", l.Label}, MayFail: true})
-			errs = append(errs, o.remove(l.Service))
+			errs = append(errs, o.removeUnits()...)
 			o.run(ctx, Cmd{Argv: []string{sc, "daemon-reload"}, MayFail: true})
 		} else {
-			errs = append(errs, o.remove(l.Service))
+			errs = append(errs, o.removeUnits()...)
 		}
 		errs = append(errs, o.remove(filepath.Dir(l.Binary)), o.remove(l.Sysusers))
 	case "darwin":
@@ -494,9 +661,14 @@ func Uninstall(ctx context.Context, o Options) error {
 	errs = append(errs, o.remove(l.StateDir), o.remove(l.PolicyDir))
 	// Then the directories install made above those, only if nothing else is in them now.
 	errs = append(errs, o.removeMadeDirs(made))
-	if created {
+	switch {
+	case created:
 		errs = append(errs, o.removeUser(ctx))
-	} else if o.DryRun || o.userExists() {
+	case l.OS == "linux":
+		if _, _, err := o.lookup(l.OldUser); o.DryRun || err == nil {
+			o.say("  keep  user %s, if there: older installs ran the daemon as it; remove it with userdel %s once nothing else uses it", l.OldUser, l.OldUser)
+		}
+	case o.DryRun || o.userExists():
 		o.say("  keep  user %s: install did not create it", l.User)
 	}
 	return errors.Join(errs...)
@@ -534,37 +706,16 @@ func (o *Options) ensureUser(ctx context.Context) error {
 	if err := o.write(o.userMarker(), []byte(o.Layout.User+"\n"), 0o644, "root"); err != nil {
 		return err
 	}
-	switch o.Layout.OS {
-	case "linux":
-		return o.createLinuxUser(ctx)
-	case "darwin":
-		return o.createMacUser(ctx)
-	}
-	return nil
+	return o.createMacUser(ctx)
 }
 
 func (o *Options) removeUser(ctx context.Context) error {
 	if !o.DryRun && !o.userExists() {
 		return nil
 	}
-	switch o.Layout.OS {
-	case "linux":
-		del := o.tool("userdel")
-		if del == "" {
-			del = o.tool("deluser")
-		}
-		if del == "" {
-			o.say("  note  no userdel or deluser here; the user %s is left in place", o.Layout.User)
-			return nil
-		}
-		_, err := o.run(ctx, Cmd{Argv: []string{del, o.Layout.User}})
-		return err
-	case "darwin":
-		_, err := o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Users/" + o.Layout.User}})
-		o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Groups/" + o.Layout.User}, MayFail: true})
-		return err
-	}
-	return nil
+	_, err := o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Users/" + o.Layout.User}})
+	o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Groups/" + o.Layout.User}, MayFail: true})
+	return err
 }
 
 // macOS program paths, which are the same on every release.
@@ -606,41 +757,6 @@ func (o *Options) checkSystemd() error {
 	return errors.New("install: systemd is not running on this machine; fleetd needs systemd on Linux")
 }
 
-// SysusersConf is the systemd-sysusers entry for the daemon user: a system user and group of the
-// same name, no login shell and no home directory of its own.
-func SysusersConf(l Layout) string {
-	return fmt.Sprintf("# fleetd daemon user\nu %s - \"fleetd daemon\" %s\n", l.User, l.StateDir)
-}
-
-// createLinuxUser makes the daemon user with whatever this distribution has: systemd-sysusers
-// first, as it is part of systemd and behaves the same everywhere, then useradd, then adduser.
-func (o *Options) createLinuxUser(ctx context.Context) error {
-	l := o.Layout
-	if p := o.tool("systemd-sysusers"); p != "" {
-		if err := o.write(l.Sysusers, []byte(SysusersConf(l)), 0o644, "root"); err != nil {
-			return err
-		}
-		_, err := o.run(ctx, Cmd{Argv: []string{p, l.Sysusers}})
-		return err
-	}
-	shell := o.tool("nologin")
-	if shell == "" {
-		shell = "/bin/false"
-	}
-	if p := o.tool("useradd"); p != "" {
-		_, err := o.run(ctx, Cmd{Argv: []string{p, "--system", "--user-group", "--no-create-home",
-			"--home-dir", l.StateDir, "--shell", shell, l.User}})
-		return err
-	}
-	if p := o.tool("adduser"); p != "" {
-		// Debian's adduser; BusyBox adduser takes other options and is not supported.
-		_, err := o.run(ctx, Cmd{Argv: []string{p, "--system", "--group", "--no-create-home",
-			"--home", l.StateDir, "--shell", shell, l.User}})
-		return err
-	}
-	return errors.New("install: found none of systemd-sysusers, useradd or adduser to create the user " + l.User)
-}
-
 // Exit statuses of "fleetd run".
 const (
 	// ExitConfig means bad policy or state: restarting will not help. systemd is told not to
@@ -651,15 +767,15 @@ const (
 
 func (o *Options) startSystemd(ctx context.Context) error {
 	l := o.Layout
-	mode := o.Sandbox
-	if mode == "" {
-		mode = "auto"
+	full, err := o.fullSandbox()
+	if err != nil {
+		return err
 	}
-	if mode != "auto" && mode != "full" && mode != "minimal" {
-		return errors.New("install: --sandbox must be auto, full or minimal")
+	if !full {
+		o.say("  note  the minimal sandbox does not keep the daemon from reading client data; fleetd refuses every recipe under it")
 	}
 	systemctl := o.tool("systemctl")
-	if err := o.writeUnit(ctx, mode != "minimal"); err != nil {
+	if err := o.writeUnit(ctx, full); err != nil {
 		return err
 	}
 	if _, err := o.run(ctx, Cmd{Argv: []string{systemctl, "enable", l.Label}}); err != nil {
@@ -669,38 +785,71 @@ func (o *Options) startSystemd(ctx context.Context) error {
 	if o.DryRun {
 		return nil
 	}
-	// Some containers cannot set up the namespaces the full sandbox asks for; systemd then fails
-	// the start with status 226 (NAMESPACE). Fall back to the minimal sandbox in that case only.
-	if mode == "auto" && st["ExecMainStatus"] == "226" {
-		o.say("  note  the full sandbox is not available here (status 226); using the minimal sandbox")
-		if err := o.writeUnit(ctx, false); err != nil {
-			return err
-		}
-		st, startErr = o.restart(ctx)
-	}
 	if st["ActiveState"] != "active" {
 		why := "state " + strconv.Quote(st["ActiveState"])
+		if s := st["ExecMainStatus"]; s != "" && s != "0" {
+			why += ", exit status " + s
+		}
 		if startErr != nil {
 			why += ", " + startErr.Error()
 		}
-		return fmt.Errorf("install: fleetd is enrolled but did not start (%s); see systemctl status %s and journalctl -u %s, fix the cause and run systemctl restart %s",
-			why, l.Label, l.Label, l.Label)
+		hint := ""
+		if full {
+			// No silent fallback: the minimal sandbox is only ever asked for.
+			hint = "; if systemd here cannot set up the full sandbox (exit status 226), install again with --sandbox minimal, which does not keep the daemon from reading client data and under which fleetd refuses every recipe"
+		}
+		return fmt.Errorf("install: fleetd is enrolled but did not start (%s); see systemctl status %s and journalctl -u %s, fix the cause and run systemctl restart %s%s",
+			why, l.Label, l.Label, l.Label, hint)
 	}
 	return nil
 }
 
+// fullSandbox reports whether --sandbox asks for the full sandbox, the default.
+func (o *Options) fullSandbox() (bool, error) {
+	switch o.Sandbox {
+	case "", proto.SandboxFull:
+		return true, nil
+	case proto.SandboxMinimal:
+		return false, nil
+	}
+	return false, errors.New("install: --sandbox must be full or minimal")
+}
+
+// writeUnit writes the drop-ins, then the unit, then has systemd read them. The drop-ins go first:
+// a unit is never there with an older drop-in, and the daemon checks its sandbox in /proc anyway.
 func (o *Options) writeUnit(ctx context.Context, full bool) error {
-	if err := o.write(o.Layout.Service, []byte(SystemdUnit(o.Layout, full)), 0o644, "root"); err != nil {
+	for _, d := range o.Layout.dropIns(full) {
+		if err := o.mkdir(filepath.Dir(d.path), 0o755, "root"); err != nil {
+			return err
+		}
+		if err := o.write(d.path, []byte(d.data), 0o644, "root"); err != nil {
+			return err
+		}
+	}
+	if err := o.write(o.Layout.Service, []byte(SystemdUnit(o.Layout)), 0o644, "root"); err != nil {
 		return err
 	}
 	_, err := o.run(ctx, Cmd{Argv: []string{o.tool("systemctl"), "daemon-reload"}})
 	return err
 }
 
+// removeUnits removes the unit, then the drop-ins and their directories once empty. A drop-in
+// left by a run that stopped part way is harmless without the unit.
+func (o *Options) removeUnits() []error {
+	errs := []error{o.remove(o.Layout.Service)}
+	for _, d := range o.Layout.dropIns(true) {
+		errs = append(errs, o.remove(d.path), o.removeMadeDirs([]string{filepath.Dir(d.path)}))
+	}
+	return errs
+}
+
 // restart restarts the service, waits a moment and returns its state as systemctl shows it. A
 // failed restart is not returned as such: the state says whether the daemon runs.
 func (o *Options) restart(ctx context.Context) (map[string]string, error) {
 	systemctl := o.tool("systemctl")
+	// An install run again soon after one that was stopped part way, or after a failed start,
+	// would otherwise meet systemd's start limit and not start the daemon at all.
+	o.run(ctx, Cmd{Argv: []string{systemctl, "reset-failed", o.Layout.Label}, MayFail: true})
 	_, err := o.run(ctx, Cmd{Argv: []string{systemctl, "restart", o.Layout.Label}})
 	if o.DryRun {
 		return nil, nil
@@ -754,78 +903,6 @@ func (o *Options) startLaunchd(ctx context.Context) error {
 			why, l.Label, l.LogDir, l.Label)
 	}
 	return nil
-}
-
-// inaccessible are the paths the full sandbox hides from the daemon. ProtectHome covers them
-// too; they are listed so the unit says so plainly. The mounts fleetd reports on are not listed:
-// systemd hides a path by mounting an empty node over it, and statfs would then measure that node
-// instead of the mount.
-var inaccessible = []string{"/home", "/root"}
-
-// SystemdUnit returns the unit file. full turns on the namespace-based sandbox. The unit tells
-// the daemon which one it runs under, and the daemon reports that to Fleet.
-func SystemdUnit(l Layout, full bool) string {
-	sandbox := proto.SandboxMinimal
-	if full {
-		sandbox = proto.SandboxFull
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, `[Unit]
-Description=fleetd, the Fleet daemon
-Documentation=https://github.com/privatehosting-xyz/fleetd
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=simple
-User=%[1]s
-Group=%[1]s
-ExecStart=%[2]s run
-Restart=on-failure
-RestartSec=5s
-RestartPreventExitStatus=%[3]d
-Environment=FLEETD_SANDBOX=%[5]s
-StateDirectory=%[4]s
-StateDirectoryMode=0700
-UMask=0077
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
-RestrictSUIDSGID=yes
-LockPersonality=yes
-RestrictRealtime=yes
-`, l.User, l.Binary, ExitConfig, filepath.Base(l.StateDir), sandbox)
-	// These work by seccomp alone and need no namespaces, so the minimal sandbox keeps them.
-	b.WriteString(`RestrictNamespaces=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryDenyWriteExecute=yes
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
-`)
-	if full {
-		// Devices are left visible: nvidia-smi needs /dev/nvidia*.
-		b.WriteString(`ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-ProtectProc=invisible
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-ProtectHostname=yes
-`)
-		for _, p := range inaccessible {
-			// "-" ignores a path that is not there.
-			fmt.Fprintf(&b, "InaccessiblePaths=-%s\n", p)
-		}
-	}
-	b.WriteString(`
-[Install]
-WantedBy=multi-user.target
-`)
-	return b.String()
 }
 
 // LaunchdPlist returns the launchd property list.

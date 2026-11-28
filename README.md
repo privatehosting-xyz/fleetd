@@ -28,34 +28,167 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   under `/etc/fleet/<recipe>/` or `/opt/fleet/<recipe>/`, make a `fleet-<recipe>` account, write,
   enable and restart a hardened `fleet-<recipe>` unit). The owner's SSH keys are built into the
   binary; this repository holds none, so its builds refuse every recipe. Fleet chooses which
-  signed recipe to apply and supplies only the typed values it declares. Applying needs Linux and
-  a daemon running as root. This release does not run as root (see Privilege), so it does not
-  offer `recipe.apply` and refuses it as `unsupported` without touching any state; running the
-  daemon as root is a later change. See [docs/recipes.md](docs/recipes.md).
+  signed recipe to apply and supplies only the typed values it declares. Applying needs Linux,
+  where the daemon runs as root (see Privilege); on macOS the daemon does not offer
+  `recipe.apply` and refuses it as `unsupported`. See [docs/recipes.md](docs/recipes.md).
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
-  and whether a container is unprivileged), which systemd sandbox the daemon runs under, and the
-  daemon's own build (the commit it was built from).
+  and whether a container is unprivileged), whether the daemon runs as root (`privileged`), which
+  systemd sandbox it runs under (`sandbox`: `full` or `minimal`, reported only once the daemon has
+  checked in `/proc/self` that the restrictions are in force, so a daemon started by hand or by an
+  edited unit reports none), and the daemon's own build (the commit it was built from).
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.
-- **Privilege.** The daemon runs as its own unprivileged user (`fleetd` on Linux, `_fleetd` on
-  macOS), and refuses to run as root, so it cannot apply recipes, which need root and write
-  outside the sandbox; that comes with a later change. An existing user of that name is used only if it is not uid
-  or gid 0, has no login shell and is in no other group. Under systemd it runs sandboxed. With
-  `--sandbox auto` (the default), if systemd cannot set up the namespaces the full sandbox needs,
-  as in some containers, the installer falls back to a minimal one that keeps the system call,
-  address family and memory restrictions, and the daemon reports which one it has.
-- **What the sandbox does not do.** This release only reads: it cannot apply recipes. The daemon is an unprivileged user
-  in no group, and file permissions alone keep it out of the data on the mounts it reports on
-  (it can read what any user could); it needs only to `statfs` them, and the sandbox does not
-  hide them, because hiding a path mounts
-  an empty node over it and the numbers would then be for that node. Beyond the read-only system
-  (`ProtectSystem=strict`), the sandbox hides only home directories: `ProtectHome=yes` and
-  `InaccessiblePaths=` make `/home`, `/root` and `/run/user` inaccessible, and nothing else.
-  The minimal sandbox hides none of them. `ProtectProc=invisible`, which hides other users'
-  processes, needs systemd 247 or later; older systemd ignores it, and the daemon then sees the
-  process list as any unprivileged user does.
+- **Privilege.** On Linux the daemon is one process running as root under systemd, so it can
+  apply recipes; `fleetd run` refuses to start on Linux as any other user. On macOS nothing
+  changes: the daemon runs as its own user `_fleetd`, refuses to run as root, and applies no
+  recipes. An existing `_fleetd` is used only if it is not uid or gid 0, has no login shell and
+  is in no other group. Root does not mean more trust: a build with no owner key built in (every
+  build of this repository) refuses every recipe, so a Fleet server, even a compromised one, can
+  still only enroll the machine, read its facts and ping it.
+
+### The Linux sandbox
+
+The unit itself holds no sandbox. `fleetd install` writes it as a drop-in,
+`/etc/systemd/system/fleetd.service.d/zzzz-fleetd-sandbox.conf`, named to sort after a
+container's own drop-ins (LXC's turns `NoNewPrivileges=` off for every service). Every list
+setting is reset first, so the drop-in alone says what the sandbox is.
+
+The full sandbox is an allowlist. The daemon's file system starts as an empty read-only tmpfs
+(`TemporaryFileSystem=/:ro`) and holds only what is bound into it:
+
+- Read-only: `/usr` (with `/usr/local` hidden again), `/bin`, `/sbin`, `/lib*`; a procfs of its
+  own (below); at `/sys` an empty skeleton of directories, `/usr/lib/fleetd/sys`, with only the
+  sysfs trees the facts read bound onto it (`devices`, `class`, `bus`, `module`, `hypervisor`,
+  `firmware/devicetree`, `firmware/dmi`, `kernel/mm`), no cgroup, `efivarfs`, `bpffs` or other;
+  from `/etc` only `os-release`, `resolv.conf`, `hosts`, `nsswitch.conf`, `host.conf`, `gai.conf`,
+  `localtime`, `ld.so.cache` and the TLS roots (`/etc/ssl/certs`, `/etc/ssl/cert.pem`,
+  `/etc/ssl/ca-bundle.pem`, `/etc/pki/tls/certs`, `/etc/pki/ca-trust/extracted`,
+  `/etc/ca-certificates`); the policy `/etc/fleetd`; from `/run` only `/run/systemd/container`
+  and the resolver's directory.
+- Read-write: the state directory `/var/lib/fleetd`, `/etc/fleet` and `/opt/fleet`, the runtime
+  directory `/run/fleetd` (root's, 0700, where the snapshot helper writes) and a private `/tmp`.
+- Sockets: `/run/systemd/private` only, systemd's own socket, which `systemctl` and
+  `systemd-run` use as root. Not the D-Bus system bus, not `/run/user`, not a container runtime's
+  socket (`docker.sock`, `containerd`, `podman`, `incus`, `lxd`), not `/run/systemd/journal`.
+- Devices: `PrivateDevices=yes`, plus the NVIDIA nodes `nvidia-smi` opens for the GPU facts, so
+  root cannot read a disk device.
+- No mount given with `--mount` is bound: the snapshot helper (below) measures them, so a
+  reported mount under a hidden tree exposes nothing of it, not even itself, to the daemon.
+
+Everything else (`/home`, `/root`, `/srv`, `/mnt`, `/media`, `/var` but the state directory,
+`/opt` but `/opt/fleet`, all of `/etc` but the files above, `/etc/systemd/system` among it) is
+not in the daemon's view at all. A directory made later, or a file system mounted later, outside
+the bound trees is not there either.
+
+The rest of the drop-in:
+
+- `CapabilityBoundingSet=CAP_CHOWN` and an empty `AmbientCapabilities=`. `CAP_CHOWN` gives the
+  files and directories a recipe writes to the account the recipe names. The daemon makes each
+  one and sets its mode first, while it is still root's, so it needs neither `CAP_FOWNER` nor
+  `CAP_DAC_OVERRIDE`: file permissions apply to it as to any process, though everything it sees
+  is root's or its own.
+- `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `UMask=0077`, `LockPersonality=yes`,
+  `RestrictRealtime=yes`, `RestrictNamespaces=yes`, `MemoryDenyWriteExecute=yes`.
+- `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` and `SystemCallArchitectures=native`.
+- `SystemCallFilter=@system-service`, then `~@privileged @resources`, then `@chown` back, with
+  `SystemCallErrorNumber=EPERM`.
+- `ProtectProc=ptraceable` and `ReadOnlyPaths=/proc`, with `/proc/kallsyms` and `/proc/kcore`
+  inaccessible: the daemon has a procfs of its own, mounted `hidepid=ptraceable` and read-only
+  (see [Other processes](#other-processes)). `ProcSubset=pid` is not set: the facts read
+  `/proc/cpuinfo`, `/proc/meminfo` and `/proc/uptime`.
+- `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectClock=yes`,
+  `ProtectHostname=yes`. `ProtectKernelTunables` and `ProtectControlGroups` are not set: `/proc`
+  is read-only as a whole and `/sys` holds no tunable or cgroup tree.
+
+The daemon believes none of this from the unit. For every report and every apply it reads
+`/proc/self/status` and `/proc/self/mountinfo` and calls the sandbox full only when no_new_privs
+is set, a seccomp filter is in force, the bounding set is `CAP_CHOWN` alone, `/` is a read-only
+tmpfs, `/usr` and the policy are read-only, `/proc` is a procfs mounted `hidepid=ptraceable` and
+read-only, `/sys` is the read-only skeleton and not sysfs, and every mount point is one of the
+allowlist above, with none read-write at or under a read-only tree (`/proc` and `/sys` included,
+so a later `binfmt_misc`, `efivarfs`, `bpffs` or `configfs` mount there counts) or in `/etc`
+outside `/etc/fleet`, and `/proc` lists no process but the daemon and those it started (see
+[Other processes](#other-processes)). Only then does it offer and accept `recipe.apply`; the facts
+report `sandbox: full`. Otherwise the facts have no `sandbox` key and their `errors` carry one
+word for the first check that failed: `sandbox_filter` (no_new_privs, seccomp or `/proc/self/status`
+unreadable), `sandbox_capabilities`, `sandbox_mounts`, `sandbox_proc`, `sandbox_sys` or
+`sandbox_processes`. The same checks run under the apply lock before each step.
+
+Two transient units the daemon starts with `systemd-run` have their own sandbox, set as unit
+properties and again as drop-ins: `fleetd-account-<name>.service` runs `useradd` with a fixed
+command line, may write `/etc` only and keeps `CAP_CHOWN` and `CAP_BLOCK_SUSPEND` (see
+[docs/recipes.md](docs/recipes.md)); `fleetd-snapshot.service` runs `fleetd snapshot`, which
+keeps only `CAP_BLOCK_SUSPEND`, makes itself non-dumpable, may write `/run/fleetd` only and copies
+out what the daemon cannot see:
+`/etc/passwd` and `/etc/group` without password fields, the `fleet-*` names in
+`/etc/systemd/system` and the size of the reported mounts.
+
+`fleetd install` writes the full sandbox. If systemd on a machine cannot set it up (the start
+fails with exit status 226), install fails and says so; it does not fall back.
+`--sandbox minimal` must be asked for: it keeps no capability, the filter and no_new_privs, but
+has no namespace of its own, so the daemon can read everything root can, including client data.
+**It does not meet the rule that the daemon cannot read client data.** Under it the daemon reports
+`sandbox: minimal`, does not offer `recipe.apply` and refuses every recipe.
+
+Tested in an Ubuntu 24.04 VM (systemd 255) and an unprivileged Arch LXC container (systemd 262)
+with nesting off and on: the full sandbox starts and verifies in each.
+
+### Other processes
+
+Every process runs as root, so the rule that keeps the daemon out of other processes is the
+kernel's ptrace access check, which `hidepid=ptraceable` applies to `/proc` itself: a process
+whose capabilities are not a subset of the daemon's, or that is not dumpable, is not listed, and
+its `/proc/<pid>` (`root`, `cwd`, `fd`, `environ`, `cmdline`) cannot be opened. Missing
+capabilities in the daemon do not do this on their own: a same-uid process with fewer
+capabilities passes the check.
+
+- Processes outside the sandbox (systemd, services, logins) keep capabilities the daemon has not,
+  so it does not see them.
+- The two transient units are root and see more than the daemon (useradd writes `/etc`, the
+  helper reads all of it), so each holds `CAP_BLOCK_SUSPEND`, which the daemon's bounding set
+  lacks and none of the units' directives take away (`ProtectClock` takes `CAP_SYS_TIME` and
+  `CAP_WAKE_ALARM`, `PrivateDevices` `CAP_MKNOD` and `CAP_SYS_RAWIO`). The helper also makes
+  itself non-dumpable before it reads anything. The helper refuses to run without the marker
+  in its bounding set.
+- A non-root user for the helper (`DynamicUser=`) is not used: the daemon, without
+  `CAP_DAC_OVERRIDE`, could not read what it writes, and it could not read root's files.
+- A process in an unprivileged container on the machine (a user namespace root owns) passes the
+  check: the daemon would see it in `/proc` and could reach its files through
+  `/proc/<pid>/root`. So the daemon calls the sandbox full only while `/proc` lists no process
+  but itself and those it started (and theirs); any other process listed, or `/proc` that cannot
+  be read, makes it not full with `sandbox_processes`, and recipes are refused until it is gone.
+  A plain VM, or a container with nothing nested in it, stays full; a host running unprivileged
+  containers, or a container running a nested one, is not full while they run.
+- `PrivatePIDs=yes` would hide such processes, but it is not set: in a PID namespace of its own
+  the daemon sees no pid for systemd, and `systemctl` and `systemd-run` (systemd 262 tested)
+  then refuse the private socket, so no unit could be managed.
+
+### What the sandbox does not guarantee
+
+- The sandbox limits what the daemon itself reads and writes. It does not limit what the daemon
+  can ask systemd to do: through `/run/systemd/private` it can link, enable and start `fleet-*`
+  units, and start the two transient units, and those run outside its sandbox. Code execution in
+  the daemon together with a valid owner-signed recipe is therefore root on the machine. The
+  control is the owner signature: the daemon applies only recipes the built-in owner key signs,
+  runs only actions the pinned server identity signs, and a build with no owner key refuses every
+  recipe. An attacker running code in the daemon without such a recipe can still talk to systemd
+  as root; the sandbox does not stop that.
+- A file bound on its own (`resolv.conf`, `hosts`, `localtime`) is the file as it was at start;
+  one replaced later by rename is seen at the next start.
+- A file system mounted later inside a bound tree shows up in the daemon's view. Under the state,
+  `/etc/fleet` or `/opt/fleet` that is allowed; anywhere else in the allowlist, or read-write under
+  a read-only tree, the daemon stops calling the sandbox full and refuses recipes until it is
+  gone. A file system mounted later outside the bound trees is not seen.
+- The process check runs at each report, under the apply lock and before each step, not in
+  between: a container process that starts after a check is in the daemon's reach until the next
+  check calls the sandbox not full.
+- With SELinux enforcing, `NoNewPrivileges=yes` stops domain transitions, so `useradd` runs in
+  the daemon's domain; a policy that needs the transition makes account steps fail.
+- `useradd` on a system set to create mail spools tries `/var/spool/mail`, which it may not
+  write; it warns and goes on.
+- `AF_NETLINK` is not allowed, so `useradd` cannot send audit records; it goes on without them.
 
 ## Install
 
@@ -66,14 +199,44 @@ Get the binary for your system from a release (see [Releases](#releases), or bui
 sudo ./fleetd install < code.txt
 ```
 
-`fleetd install` copies itself to a fixed path, creates the daemon user with whatever tool the
-system has (`systemd-sysusers`, `useradd` or `adduser` on Linux, `dscl` on macOS), writes the
-policy, enrolls as the daemon user with the code read from stdin (typed at a terminal, it is
-not shown), prints the machine key
-fingerprint to compare in Fleet, and starts the service (a systemd unit, or the launchd daemon
-`xyz.privatehosting.fleetd`). It succeeds only once the service is running. If it stops before
-enrollment finishes, running it again carries on. It refuses a machine that is already enrolled,
-or that Fleet removed: run `fleetd uninstall` first, then install with a new code.
+`fleetd install` copies itself to a fixed path, writes the policy, enrolls with the code read
+from stdin (typed at a terminal, it is not shown), prints the machine key fingerprint to compare
+in Fleet, and starts the service (a systemd unit, or the launchd daemon
+`xyz.privatehosting.fleetd`). On Linux it makes the recipe roots `/etc/fleet` and `/opt/fleet`
+(root's, 755) and enrolls as root; on macOS it creates the daemon user `_fleetd` with `dscl` and
+enrolls as that user. It succeeds only once the service is running. If it stops before
+enrollment finishes, running it again carries on. It refuses a code on a machine that is already
+enrolled, or that Fleet removed: run `fleetd uninstall` first, then install with a new code.
+
+### Upgrade on Linux
+
+Run install again with no code to upgrade an enrolled Linux machine:
+
+```sh
+sudo ./fleetd install < /dev/null
+```
+
+It keeps the machine key, the enrollment and the policy (and so the mounts and services it
+reports on; `--mount` and `--service` are refused), stops the daemon, replaces the binary,
+writes the new unit and starts it. Older releases ran the Linux daemon as the user `fleetd` and
+left `/var/lib/fleetd` to it; the upgrade moves that directory to root in place, so the machine
+stays the same one in Fleet:
+
+- Nothing is followed: the directory must be a real directory, and every entry a regular file
+  with a name the daemon writes (`machine.key`, `pending.key`, `state.json`, or a temporary file
+  of an interrupted write). Each must be owned by root or by `fleetd`; `recipes.json` and
+  `recipes.lock` must already be root's. Anything else stops the upgrade before the daemon is
+  stopped or anything is changed, naming the entry.
+- The directory is then given to root and closed (700), so `fleetd` can change nothing in it,
+  and checked again. Each file not yet root's is copied to a new root-owned 0600 file that is
+  renamed over it, so a descriptor or hard link the old user kept reaches only the old copy.
+- Each step is safe to repeat. An upgrade killed part way leaves the enrollment whole and the
+  daemon stopped (the new root daemon refuses files root does not own), until install is run
+  again, which finishes the move.
+- The user `fleetd` and `/etc/sysusers.d/fleetd.conf` are left in place; `uninstall` removes the
+  sysusers file and names the user, which it never deletes. Remove it with `userdel fleetd` once
+  nothing else uses it. If that account may have been used by someone else, do not upgrade:
+  uninstall, then install with a new code, which makes a new machine key.
 
 Any directory missing on the way to those paths (such as `/usr/local/libexec` on a new Mac) is
 made root-owned and mode 755 whatever the umask, and listed in `/etc/fleetd/created-dirs`. A
@@ -82,9 +245,9 @@ root, can be written by another user, or cannot be passed through by the daemon 
 exception is a directory an earlier fleetd install left at 700 with nothing under it, all the way
 down, but fleetd's own entries, which is opened to 755. Links are followed one name at a
 time, as the kernel does, at most 32 deep: every link met, however deep, must be root's, and every
-directory a name is read from on the way must be root's, not writable by others, and passable. Just before
-enrolling, install checks that the daemon user can reach and run the binary and use its state
-directory, and names the directory that stops it if not. Only mode bits are read: extended ACLs
+directory a name is read from on the way must be root's, not writable by others, and passable. On
+macOS, just before enrolling, install checks that the daemon user can reach and run the binary and
+use its state directory, and names the directory that stops it if not. Only mode bits are read: extended ACLs
 on macOS parent directories are not inspected, and the reach check does not count supplementary
 groups (the daemon runs without them, so a directory passable only through one fails at
 enrollment).
@@ -94,7 +257,7 @@ the same way on every supported system without assuming a package manager, and t
 unit and policy come from the same code that the tests check.
 
 ```
-fleetd install [--mount PATH]... [--service NAME]... [--sandbox auto|full|minimal] [--dry-run] < code
+fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
 fleetd uninstall [--dry-run]
 fleetd fingerprint        # this machine's name and key fingerprint, to compare in Fleet
 fleetd version
@@ -102,7 +265,8 @@ fleetd version
 
 `--dry-run` prints every file and command without changing anything, and never prints the code.
 `uninstall` stops the service and removes the binary, service file, policy, state and logs, the
-directories listed in `created-dirs` that are empty by then, and the user if install created it. The machine stays listed in Fleet until it is removed there.
+directories listed in `created-dirs` that are empty by then (the recipe roots only if no recipe
+left files there), and on macOS the user if install created it. The machine stays listed in Fleet until it is removed there.
 
 | | Linux | macOS |
 |---|---|---|
@@ -123,7 +287,7 @@ darwin/amd64. Linux needs systemd. If it is absent, the installer stops and says
 | Ubuntu 22.04, 24.04 | amd64, arm64 | expected; installer tested against a fake root |
 | Debian 12, 13 | amd64, arm64 | expected; installer tested against a fake root |
 | Arch Linux | amd64 | expected; installer tested against a fake root |
-| Other systemd Linux | amd64, arm64 | expected if `systemd-sysusers`, `useradd` or `adduser` exists |
+| Other systemd Linux | amd64, arm64 | expected; recipes that make accounts need `useradd` |
 | Linux without systemd | any | not supported |
 
 A system moves to "tested" after a real install on it. None has one yet.
