@@ -61,6 +61,8 @@ invalid UTF-8 and trailing data are refused.
   "format": 1,
   "name": "web",
   "class": "worker",
+  "os": "linux",
+  "arch": ["amd64", "arm64"],
   "version": 3,
   "values": [
     {"name": "listen", "type": "ipv4-in-cidr", "cidr": "192.0.2.0/24"},
@@ -90,6 +92,8 @@ invalid UTF-8 and trailing data are refused.
 | `format` | `1`. Any other format is refused. |
 | `name` | `[a-z][a-z0-9]{0,15}`: no hyphen, so the accounts and units named after it say which recipe they belong to |
 | `class` | a machine class, as at enrollment |
+| `os` | required: the one operating system the recipe is for, as Go names it (`GOOS`, such as `linux` or `darwin`). A name Go does not use, such as `macos`, makes the recipe invalid. |
+| `arch` | optional: the architectures the recipe is for, as Go names them (`GOARCH`, such as `amd64` or `arm64`), each once. Omitted, the recipe is for any architecture; an empty list is invalid. |
 | `version` | an integer from 1 to 2^31 - 1 |
 | `values` | at most 16 declarations; names `[a-z][a-z0-9_]{0,31}`, each once |
 | `steps` | 1 to 64 steps; ids `[a-z][a-z0-9-]{0,31}`, each once |
@@ -172,15 +176,19 @@ and each refusal is the error code `refused` with the fixed word shown.
 6. The signature checks against an owner key (`bad_signature`).
 7. The signed bytes are a valid recipe for this daemon (`bad_recipe`).
 8. The recipe's class is the machine's class (`wrong_class`).
-9. The command's seq is above every seq accepted before (`replayed`), and at most 2^20 above the
-   last one (`bad_args`). The seq is then stored, so a command is used at most once even if a
-   later check refuses it. Steps 5 to 8 spend no seq: only a recipe the owner signed for this
-   class can move it, so a server without one cannot lock applies out by sending a huge seq, and
-   the step limit means one that holds a signed recipe would need about 2^43 accepted applies to
-   reach the top. A daemon stopped before the seq is stored has changed nothing.
-10. The version is not below the highest version of this recipe tried before (`rollback`). The
+9. The recipe's `os` is the one the daemon was built for, and its `arch`, when given, lists the
+   architecture the daemon was built for (`wrong_platform`). These are compared with the
+   daemon's own build, never with the facts it reports, and they are part of the signed bytes.
+10. The command's seq is above every seq accepted before (`replayed`), and at most 2^20 above the
+    last one (`bad_args`). The seq is then stored, so a command is used at most once even if a
+    later check refuses it. Steps 5 to 9 spend no seq: only a recipe the owner signed for this
+    class and platform can move it, so a server without one cannot lock applies out by sending a
+    huge seq, and the step limit means one that holds a signed recipe would need about 2^43
+    accepted applies to reach the top. A daemon stopped before the seq is stored has changed
+    nothing.
+11. The version is not below the highest version of this recipe tried before (`rollback`). The
     same version may be applied again.
-11. Every value matches its declaration and renders into its slots (`bad_values`).
+12. Every value matches its declaration and renders into its slots (`bad_values`).
 
 Before the agent hands a command to the recipe engine it has already checked that Fleet signed it,
 for this machine and session, and that it has not expired (`expired`). An expired command does not
@@ -304,7 +312,7 @@ A `recipe.apply` command is signed by the server like every command and carries 
 is the only action that may: a read-only command has `seq` 0, and a command with any other action
 and a seq is refused. Fleet keeps one increasing counter per machine; the daemon accepts a seq
 only if it is above every seq it accepted before, on any session, and at most 2^20 above the last
-one, and stores it only once the recipe's signature and class have checked (see Rules).
+one, and stores it only once the recipe's signature, class and platform have checked (see Rules).
 
 Args (`proto.RecipeApplyArgs`):
 

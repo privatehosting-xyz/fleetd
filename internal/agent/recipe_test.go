@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -85,7 +86,7 @@ func (r *recipeRig) args(t *testing.T, port string) json.RawMessage {
 	content := "port={{port}}\n"
 	h := sha256.Sum256([]byte(content))
 	rec, _ := json.Marshal(recipe.Recipe{
-		Format: 1, Name: "app", Class: "worker", Version: 1,
+		Format: 1, Name: "app", Class: "worker", OS: runtime.GOOS, Version: 1,
 		Values: []recipe.ValueDecl{{Name: "port", Type: recipe.TypePort}},
 		Steps: []recipe.Step{
 			{ID: "account", Action: recipe.ActAccountEnsure, Account: &recipe.AccountSpec{Name: "fleet-app", Home: "/var/lib/fleet/app"}},

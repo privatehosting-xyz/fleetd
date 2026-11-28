@@ -133,7 +133,7 @@ func TestEnrollRunAndRemove(t *testing.T) {
 	}
 	r, err := s.Do(sctx, s.NewCommand(proto.ActionFacts, 1, nil))
 	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") || !strings.Contains(string(r.Result.Data), `"sandbox":"minimal"`) ||
-		!strings.Contains(string(r.Result.Data), `"privileged":true`) {
+		!strings.Contains(string(r.Result.Data), `"privileged":true`) || !strings.Contains(string(r.Result.Data), `"class":"worker"`) {
 		t.Fatalf("facts: %v %+v", err, r)
 	}
 	// Not full: the facts say why in a fixed word, and report no sandbox.

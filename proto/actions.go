@@ -37,8 +37,12 @@ type Facts struct {
 	// the installer fell back because the host could not set up namespaces. The daemon reports it
 	// only after checking, from /proc, that the restrictions are in force; empty otherwise and on
 	// macOS.
-	Sandbox string   `json:"sandbox,omitempty"`
-	Errors  []string `json:"errors,omitempty"`
+	Sandbox string `json:"sandbox,omitempty"`
+	// Class is the machine class this daemon stored when it enrolled. It is for display only:
+	// Fleet keeps its own record of the class and may show where the two differ, but never takes
+	// the class from here. Empty in the facts sent with an enrollment, before Fleet has given one.
+	Class  string   `json:"class,omitempty"`
+	Errors []string `json:"errors,omitempty"`
 }
 
 // Sandbox levels.
@@ -108,6 +112,11 @@ type GPU struct {
 	Name     string `json:"name"`
 	MemoryMB int64  `json:"memory_mb,omitempty"`
 	UsedMB   int64  `json:"used_mb,omitempty"`
+	// UsableMB is how much memory the GPU may use for its work, which is what placement goes by.
+	// For a GPU with its own memory it equals MemoryMB. On a Mac with Apple silicon, whose GPU
+	// shares the machine's memory, it is the limit set in the iogpu.wired_limit_mb sysctl; it is
+	// left out when that is not set, since the default macOS then applies cannot be read.
+	UsableMB int64  `json:"usable_mb,omitempty"`
 	Driver   string `json:"driver,omitempty"`
 }
 

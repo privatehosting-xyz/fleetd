@@ -325,6 +325,9 @@ func (e *env) run(ctx context.Context, args []string) int {
 			sb, why = e.withThreads(ctx, sb, why)
 			f.Privileged = root
 			f.Sandbox = sb
+			// The class Fleet gave at enrollment, as stored here; Fleet shows it next to its own
+			// record and never acts on it.
+			f.Class = enr.Class
 			if why != "" {
 				// Why the full sandbox is not in force, as a fixed word: sandbox_processes and so on.
 				f.Errors = append(f.Errors, "sandbox_"+why)

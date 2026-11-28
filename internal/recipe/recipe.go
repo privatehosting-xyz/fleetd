@@ -59,9 +59,15 @@ const (
 
 // Recipe is a parsed, checked recipe file.
 type Recipe struct {
-	Format  int         `json:"format"`
-	Name    string      `json:"name"`
-	Class   string      `json:"class"`
+	Format int    `json:"format"`
+	Name   string `json:"name"`
+	Class  string `json:"class"`
+	// OS is the one operating system the recipe is for, as Go names it (GOOS, such as "linux").
+	// Arch, when set, lists the processor architectures it is for (GOARCH, such as "amd64");
+	// omitted, it is for any. The daemon compares both with what it was built for, never with
+	// what it reports about the machine.
+	OS      string      `json:"os"`
+	Arch    []string    `json:"arch,omitempty"`
 	Version int         `json:"version"`
 	Values  []ValueDecl `json:"values"`
 	Steps   []Step      `json:"steps"`
@@ -130,6 +136,40 @@ var (
 	labelRe     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
+// The operating systems and architectures Go names (go tool dist list). A recipe naming anything
+// else is malformed rather than merely for another machine, so a typo such as "macos" is caught
+// when the recipe is checked, not first on a machine.
+var (
+	knownOS = setOf("aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios", "js", "linux",
+		"netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows")
+	knownArch = setOf("386", "amd64", "arm", "arm64", "loong64", "mips", "mips64", "mips64le", "mipsle",
+		"ppc64", "ppc64le", "riscv64", "s390x", "wasm")
+)
+
+func setOf(s ...string) map[string]bool {
+	m := make(map[string]bool, len(s))
+	for _, v := range s {
+		m[v] = true
+	}
+	return m
+}
+
+// ForPlatform reports whether the recipe is for a daemon built for goos and goarch.
+func (r *Recipe) ForPlatform(goos, goarch string) bool {
+	if r.OS != goos {
+		return false
+	}
+	if len(r.Arch) == 0 {
+		return true
+	}
+	for _, a := range r.Arch {
+		if a == goarch {
+			return true
+		}
+	}
+	return false
+}
+
 // Roots that file.put and unit.put may write under. Fixed is how many leading path components
 // must already exist; the rest may be made.
 const (
@@ -168,12 +208,23 @@ func (r *Recipe) check() error {
 		return errors.New("recipe: bad name")
 	case !proto.ValidClass(r.Class):
 		return errors.New("recipe: bad class")
+	case !knownOS[r.OS]:
+		return errors.New("recipe: missing or unknown os")
+	case r.Arch != nil && (len(r.Arch) == 0 || len(r.Arch) > len(knownArch)):
+		return errors.New("recipe: arch must be omitted or list at least one architecture")
 	case r.Version < 1 || r.Version > maxVersion:
 		return errors.New("recipe: bad version")
 	case len(r.Values) > MaxValues:
 		return errors.New("recipe: too many values")
 	case len(r.Steps) == 0 || len(r.Steps) > MaxSteps:
 		return errors.New("recipe: no steps or too many")
+	}
+	seenArch := map[string]bool{}
+	for _, a := range r.Arch {
+		if !knownArch[a] || seenArch[a] {
+			return fmt.Errorf("recipe: unknown or repeated arch %q", a)
+		}
+		seenArch[a] = true
 	}
 	decl := map[string]ValueDecl{}
 	for _, v := range r.Values {

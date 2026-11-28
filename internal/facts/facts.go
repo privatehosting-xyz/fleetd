@@ -371,6 +371,9 @@ func ParseNvidiaSMI(data []byte) []proto.GPU {
 		g := proto.GPU{Name: clean(parts[0], 128), Driver: clean(parts[3], 64)}
 		g.MemoryMB, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 		g.UsedMB, _ = strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+		if g.MemoryMB > 0 {
+			g.UsableMB = g.MemoryMB // its own video memory, all of it usable
+		}
 		if g.Name != "" {
 			out = append(out, g)
 		}
@@ -474,6 +477,17 @@ func ParseSystemProfilerDisplays(data []byte) []proto.GPU {
 		}
 	}
 	return out
+}
+
+// AppleUsableMB is the GPU-usable memory of a Mac with Apple silicon, from the
+// iogpu.wired_limit_mb sysctl (limitMB) and the machine's memory (totalBytes). A limit of 0 means
+// macOS applies its own default, which no sysctl shows, so 0 is returned and the field left out
+// rather than guessed. A limit above the machine's memory is reported as the memory.
+func AppleUsableMB(limitMB uint32, totalBytes int64) int64 {
+	if limitMB == 0 || totalBytes <= 0 {
+		return 0
+	}
+	return min(int64(limitMB), totalBytes>>20)
 }
 
 // ParseLaunchctlPrint reads the state of a job from launchctl print system/<label>: the one

@@ -2,6 +2,7 @@ package facts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -60,6 +61,62 @@ func TestParseNvidiaSMI(t *testing.T) {
 	g := ParseNvidiaSMI([]byte("NVIDIA GeForce RTX 4090, 24564, 1024, 550.54.14\nNVIDIA RTX A4000, 16376, 0, 550.54.14\nbad line\n"))
 	if len(g) != 2 || g[0].Name != "NVIDIA GeForce RTX 4090" || g[0].MemoryMB != 24564 || g[1].Driver != "550.54.14" {
 		t.Fatalf("%+v", g)
+	}
+}
+
+// A GPU with its own memory may use all of it; one whose size could not be read reports no usable
+// memory rather than a guess.
+func TestNvidiaUsable(t *testing.T) {
+	g := ParseNvidiaSMI([]byte("NVIDIA RTX A4000, 16376, 100, 550.54.14\nNVIDIA Unknown, [N/A], 0, 550.54.14\n"))
+	if len(g) != 2 || g[0].UsableMB != 16376 || g[1].MemoryMB != 0 || g[1].UsableMB != 0 {
+		t.Fatalf("%+v", g)
+	}
+}
+
+func TestAppleUsableMB(t *testing.T) {
+	const gib = int64(1) << 30
+	for _, c := range []struct {
+		limit uint32
+		total int64
+		want  int64
+	}{
+		{0, 16 * gib, 0},         // not set: macOS's own default, which no sysctl shows
+		{12288, 16 * gib, 12288}, // set by the owner
+		{65536, 16 * gib, 16384}, // above the machine's memory
+		{12288, 0, 0},            // memory unknown
+		{12288, -1, 0},           // never negative
+		{1, 16 * gib, 1},         // smallest
+		{1 << 31, 512 * gib, 524288},
+	} {
+		if got := AppleUsableMB(c.limit, c.total); got != c.want {
+			t.Errorf("AppleUsableMB(%d, %d) = %d, want %d", c.limit, c.total, got, c.want)
+		}
+	}
+}
+
+// The class and usable memory are optional: facts without them encode exactly as before, and a
+// reader that knows neither field (an older Fleet) still decodes the facts that carry them.
+func TestNewFactsFieldsOptional(t *testing.T) {
+	b, err := json.Marshal(proto.Facts{GPUs: []proto.GPU{{Name: "g", MemoryMB: 8}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"class"`) || strings.Contains(string(b), `"usable_mb"`) {
+		t.Fatalf("empty fields written: %s", b)
+	}
+	b, _ = json.Marshal(proto.Facts{Class: "inference", GPUs: []proto.GPU{{Name: "g", MemoryMB: 8, UsableMB: 8}}})
+	var old struct {
+		Hostname string `json:"hostname"`
+		GPUs     []struct {
+			Name     string `json:"name"`
+			MemoryMB int64  `json:"memory_mb"`
+		} `json:"gpus"`
+	}
+	if err := json.Unmarshal(b, &old); err != nil || len(old.GPUs) != 1 || old.GPUs[0].MemoryMB != 8 {
+		t.Fatalf("old reader: %v %+v", err, old)
+	}
+	if _, err := proto.Canonical(proto.Facts{Class: "inference"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
