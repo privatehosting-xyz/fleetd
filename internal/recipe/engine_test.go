@@ -1,6 +1,7 @@
 package recipe
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -635,12 +636,19 @@ func TestParseRefuses(t *testing.T) {
 		"exec arg backslash":    mod(func(r *Recipe) { r.Steps[4].Unit.Exec[1] = `a\` }),
 		"env backslash":         mod(func(r *Recipe) { r.Steps[4].Unit.Environment[0].Value = `a\` }),
 		"json slot bare":        mod(func(r *Recipe) { setContent(r, 3, `{"port":{{port}}}`) }),
-		"version too large":     mod(func(r *Recipe) { r.Version = 1 << 31 }),
 	}
 	for name, rec := range cases {
 		if _, err := Parse(encode(t, rec)); err == nil {
 			t.Errorf("%s: parsed", name)
 		}
+	}
+	// One past the largest version, written as text so the test also builds where int is 32 bits.
+	big := bytes.Replace(encode(t, webRecipe(1)), []byte(`"version":1,`), []byte(`"version":2147483648,`), 1)
+	if !bytes.Contains(big, []byte(`"version":2147483648,`)) {
+		t.Fatal("version not replaced")
+	}
+	if _, err := Parse(big); err == nil {
+		t.Error("version too large: parsed")
 	}
 	for name, s := range map[string]string{
 		"unknown field":   `{"format":1,"name":"a","class":"gpu","version":1,"values":[],"steps":[],"x":1}`,

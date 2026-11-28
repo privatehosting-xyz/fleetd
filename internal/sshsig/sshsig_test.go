@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha512"
 	"os"
 	"os/exec"
@@ -37,6 +38,22 @@ func TestVerify(t *testing.T) {
 	got, err := sshsig.Verify(sig, msg, ns, []ed25519.PublicKey{other, pub})
 	if err != nil || !bytes.Equal(got, pub) {
 		t.Fatalf("verify: %v", err)
+	}
+}
+
+// TestVerifySHA256 checks a signature whose message hash is sha256 rather than sha512.
+func TestVerifySHA256(t *testing.T) {
+	pub, priv := newKey(t)
+	msg := []byte(`{"name":"x"}`)
+	h := sha256.Sum256(msg)
+	raw := ed25519.Sign(priv, sshsig.SignedData(ns, "sha256", h[:]))
+	sig := sshsigtest.Armor(sshsigtest.Blob(pub, ns, "", "sha256", "ssh-ed25519", raw))
+	got, err := sshsig.Verify(sig, msg, ns, []ed25519.PublicKey{pub})
+	if err != nil || !bytes.Equal(got, pub) {
+		t.Fatalf("verify sha256: %v", err)
+	}
+	if _, err := sshsig.Verify(sig, []byte(`{"name":"y"}`), ns, []ed25519.PublicKey{pub}); err == nil {
+		t.Fatal("sha256 signature verified a different message")
 	}
 }
 
