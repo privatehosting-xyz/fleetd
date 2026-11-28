@@ -1,6 +1,7 @@
 package facts
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"time"
-	"unicode/utf8"
 
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -39,9 +39,11 @@ func (c *Collector) modelServer(ctx context.Context) *proto.ModelServer {
 	client := &http.Client{
 		Timeout: ModelServerTimeout,
 		Transport: &http.Transport{
-			Proxy:             nil, // never from the environment
-			DialContext:       (&net.Dialer{Timeout: ModelServerTimeout}).DialContext,
-			DisableKeepAlives: true,
+			Proxy:                  nil, // never from the environment
+			DialContext:            (&net.Dialer{Timeout: ModelServerTimeout}).DialContext,
+			DisableKeepAlives:      true,
+			DisableCompression:     true,
+			MaxResponseHeaderBytes: 4 << 10,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -71,55 +73,83 @@ func (c *Collector) modelServer(ctx context.Context) *proto.ModelServer {
 	var ver struct {
 		Version string `json:"version"`
 	}
-	if json.Unmarshal(body, &ver) != nil || ver.Version == "" || !validText(ver.Version) || len(ver.Version) > proto.MaxModelVersion {
+	if json.Unmarshal(body, &ver) != nil || ver.Version == "" || !safeText(ver.Version, proto.MaxModelVersion) {
 		return fail(errBadAnswer)
 	}
 	body, err = modelGet(ctx, client, c.modelBase+"/api/tags")
 	if err != nil {
 		return fail(err)
 	}
-	var tags struct {
-		Models []struct {
-			Name    string `json:"name"`
-			Digest  string `json:"digest"`
-			Size    int64  `json:"size"`
-			Details struct {
-				Family            string `json:"family"`
-				ParameterSize     string `json:"parameter_size"`
-				QuantizationLevel string `json:"quantization_level"`
-			} `json:"details"`
-		} `json:"models"`
+	models, truncated, err := parseTags(body)
+	if err != nil {
+		return fail(err)
 	}
-	if json.Unmarshal(body, &tags) != nil {
-		return fail(errBadAnswer)
-	}
-	ms.Up, ms.Version = true, ver.Version
-	for _, m := range tags.Models {
-		strs := []struct {
-			s   string
-			max int
-		}{{m.Name, proto.MaxModelNameBytes}, {m.Digest, proto.MaxModelTextBytes}, {m.Details.ParameterSize, proto.MaxModelTextBytes},
-			{m.Details.QuantizationLevel, proto.MaxModelTextBytes}, {m.Details.Family, proto.MaxModelTextBytes}}
-		tooLong := false
-		for _, x := range strs {
-			if !validText(x.s) || m.Size < 0 {
-				return fail(errBadAnswer)
-			}
-			if len(x.s) > x.max {
-				tooLong = true
-			}
-		}
-		if m.Name == "" {
-			return fail(errBadAnswer)
-		}
-		if tooLong || len(ms.Models) >= proto.MaxModels {
-			ms.Truncated = true
-			continue
-		}
-		ms.Models = append(ms.Models, proto.Model{Name: m.Name, Digest: m.Digest, Size: m.Size,
-			ParameterSize: m.Details.ParameterSize, Quantization: m.Details.QuantizationLevel, Family: m.Details.Family})
+	ms.Up, ms.Version, ms.Models, ms.Truncated = true, ver.Version, models, truncated
+	// Backstop: whatever the answer held, this part never makes the facts or an enrollment too
+	// large. It is judged by its encoded size.
+	if enc, err := json.Marshal(ms); err != nil || len(enc) > proto.MaxModelServerBytes {
+		return fail(errOversize)
 	}
 	return ms
+}
+
+type tagModel struct {
+	Name    string `json:"name"`
+	Digest  string `json:"digest"`
+	Size    int64  `json:"size"`
+	Details struct {
+		Family            string `json:"family"`
+		ParameterSize     string `json:"parameter_size"`
+		QuantizationLevel string `json:"quantization_level"`
+	} `json:"details"`
+}
+
+// parseTags reads the "models" array of an /api/tags answer one entry at a time and stops after
+// MaxModels+1 entries. A model with a string outside the safe set or over its limit is dropped
+// and truncated is set.
+func parseTags(body []byte) (models []proto.Model, truncated bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, e := dec.Token(); e != nil || t != json.Delim('{') {
+		return nil, false, errBadAnswer
+	}
+	for dec.More() {
+		kt, e := dec.Token()
+		key, ok := kt.(string)
+		if e != nil || !ok {
+			return nil, false, errBadAnswer
+		}
+		if key != "models" {
+			var skip json.RawMessage
+			if dec.Decode(&skip) != nil {
+				return nil, false, errBadAnswer
+			}
+			continue
+		}
+		if t, e := dec.Token(); e != nil || t != json.Delim('[') {
+			return nil, false, errBadAnswer
+		}
+		for n := 0; dec.More(); n++ {
+			if n > proto.MaxModels {
+				// Entries beyond the limit are not read at all.
+				return models, true, nil
+			}
+			var m tagModel
+			if dec.Decode(&m) != nil || m.Name == "" || m.Size < 0 {
+				return nil, false, errBadAnswer
+			}
+			d := m.Details
+			if !safeText(m.Name, proto.MaxModelNameBytes) || !safeText(m.Digest, proto.MaxModelTextBytes) ||
+				!safeText(d.ParameterSize, proto.MaxModelTextBytes) || !safeText(d.QuantizationLevel, proto.MaxModelTextBytes) ||
+				!safeText(d.Family, proto.MaxModelTextBytes) || len(models) >= proto.MaxModels {
+				truncated = true
+				continue
+			}
+			models = append(models, proto.Model{Name: m.Name, Digest: m.Digest, Size: m.Size,
+				ParameterSize: d.ParameterSize, Quantization: d.QuantizationLevel, Family: d.Family})
+		}
+		return models, truncated, nil
+	}
+	return nil, false, errBadAnswer
 }
 
 func isTimeout(err error) bool {
@@ -127,7 +157,7 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-// modelGet does one GET with no headers of ours and reads at most MaxModelBody bytes of a 200.
+// modelGet does one GET with no headers of ours beyond the Go defaults (Host, User-Agent) and reads at most MaxModelBody bytes of a 200.
 func modelGet(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -151,13 +181,19 @@ func modelGet(ctx context.Context, client *http.Client, url string) ([]byte, err
 	return b, nil
 }
 
-// validText is true for valid UTF-8 without control characters.
-func validText(s string) bool {
-	if !utf8.ValidString(s) {
+// safeText is true for a string of at most max bytes made only of letters, digits and . _ - : / +
+// (what real model names, digests and versions use). None of these is escaped by encoding/json,
+// so the encoded size of a string equals its length.
+func safeText(s string, max int) bool {
+	if len(s) > max {
 		return false
 	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '-' || c == ':' || c == '/' || c == '+':
+		default:
 			return false
 		}
 	}

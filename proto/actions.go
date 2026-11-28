@@ -138,6 +138,9 @@ const (
 	MaxModelNameBytes = 128
 	MaxModelTextBytes = 64 // digest, parameter size, quantization level, family
 	MaxModelVersion   = 64
+	// MaxModelServerBytes caps the encoded model_server part. A larger one is reported as down
+	// (oversize), so it can never make the facts or an enrollment too large.
+	MaxModelServerBytes = 40 << 10
 )
 
 // Reasons a model server is not reported as up. Fixed words, never error text.

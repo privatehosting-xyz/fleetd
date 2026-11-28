@@ -36,8 +36,11 @@ func ollama(t *testing.T, version, tags string) *httptest.Server {
 	return srv
 }
 
+const testDigest = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+
 func modelJSON(name string) string {
-	return fmt.Sprintf(`{"name":%q,"digest":"sha256:abc","size":4661224676,"details":{"family":"llama","parameter_size":"8.0B","quantization_level":"Q4_K_M"}}`, name)
+	n, _ := json.Marshal(name)
+	return fmt.Sprintf(`{"name":%s,"digest":"%s","size":4661224676,"details":{"family":"llama","parameter_size":"8.0B","quantization_level":"Q4_K_M"}}`, n, testDigest)
 }
 
 func fakeCollector(base string) *Collector {
@@ -57,7 +60,7 @@ func TestModelServerUp(t *testing.T) {
 	if !ms.Up || ms.Version != "0.5.1" || len(ms.Models) != 1 || ms.Truncated || ms.CheckedMS < before {
 		t.Fatalf("%+v", ms)
 	}
-	if m := ms.Models[0]; m != (proto.Model{Name: "llama3:8b", Digest: "sha256:abc", Size: 4661224676, ParameterSize: "8.0B", Quantization: "Q4_K_M", Family: "llama"}) {
+	if m := ms.Models[0]; m != (proto.Model{Name: "llama3:8b", Digest: testDigest, Size: 4661224676, ParameterSize: "8.0B", Quantization: "Q4_K_M", Family: "llama"}) {
 		t.Fatalf("%+v", m)
 	}
 }
@@ -106,7 +109,6 @@ func TestModelServerBadAnswers(t *testing.T) {
 		{"bad json", `{"version":"1"}`, `{"models":[`, proto.ModelServerBad},
 		{"bad version json", `nope`, `{}`, proto.ModelServerBad},
 		{"empty version", `{"version":""}`, `{}`, proto.ModelServerBad},
-		{"control in name", `{"version":"1"}`, `{"models":[` + modelJSON("a\u001b[31m") + `]}`, proto.ModelServerBad},
 		{"control in version", `{"version":"1\u0007"}`, `{}`, proto.ModelServerBad},
 		{"wrong type", `{"version":"1"}`, `{"models":[{"name":"x","size":"big"}]}`, proto.ModelServerBad},
 		{"negative size", `{"version":"1"}`, `{"models":[{"name":"x","size":-1}]}`, proto.ModelServerBad},
@@ -125,6 +127,143 @@ func TestModelServerBadAnswers(t *testing.T) {
 	}
 }
 
+func TestModelServerOddStringsDropModel(t *testing.T) {
+	for _, bad := range []string{"a\u001b[31m", "a<b", "a>b", "a&b", "a\u2028b", "a b", "é", "a\"b", "a\\b"} {
+		ms := msCollector(ollama(t, `{"version":"1"}`, `{"models":[`+modelJSON(bad)+`,`+modelJSON("ok")+`]}`).URL).modelServer(context.Background())
+		if !ms.Up || len(ms.Models) != 1 || ms.Models[0].Name != "ok" || !ms.Truncated {
+			t.Errorf("%q: %+v", bad, ms)
+		}
+	}
+	for _, bad := range []string{"1<", "1 2", "é"} {
+		ms := msCollector(ollama(t, `{"version":"`+bad+`"}`, `{}`).URL).modelServer(context.Background())
+		if ms.Up || ms.Reason != proto.ModelServerBad {
+			t.Errorf("version %q: %+v", bad, ms)
+		}
+	}
+}
+
+func TestModelServerDripAndSecondRequestStall(t *testing.T) {
+	// A 200 whose body drips past the limit.
+	done := make(chan struct{})
+	defer close(done)
+	drip := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		fl := w.(http.Flusher)
+		for i := 0; i < 40; i++ {
+			fmt.Fprint(w, " ")
+			fl.Flush()
+			select {
+			case <-done:
+				return
+			case <-r.Context().Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}))
+	defer drip.Close()
+	start := time.Now()
+	ms := msCollector(drip.URL).modelServer(context.Background())
+	if ms.Up || time.Since(start) > ModelServerTimeout+time.Second {
+		t.Fatalf("%+v after %v", ms, time.Since(start))
+	}
+	// The second request stalls; the whole check still ends in time.
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/version" {
+			fmt.Fprint(w, `{"version":"1"}`)
+			return
+		}
+		select {
+		case <-done:
+		case <-r.Context().Done():
+		}
+	}))
+	defer stall.Close()
+	start = time.Now()
+	ms = msCollector(stall.URL).modelServer(context.Background())
+	if ms.Up || ms.Reason != proto.ModelServerTimeout || time.Since(start) > ModelServerTimeout+time.Second {
+		t.Fatalf("%+v after %v", ms, time.Since(start))
+	}
+}
+
+func TestModelServerIgnoresProxyEnvironment(t *testing.T) {
+	hit := make(chan string, 4)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit <- r.URL.String() }))
+	defer proxy.Close()
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"} {
+		t.Setenv(k, proxy.URL)
+	}
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	// Not loopback by name, so a proxy-aware client would use the proxy for it.
+	srv := ollama(t, `{"version":"1"}`, `{"models":[]}`)
+	ms := msCollector(strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)).modelServer(context.Background())
+	select {
+	case u := <-hit:
+		t.Fatalf("proxy used for %s", u)
+	default:
+	}
+	if !ms.Up {
+		t.Fatalf("%+v", ms)
+	}
+}
+
+func TestModelServerStopsReadingAfterTooMany(t *testing.T) {
+	var parts []string
+	for i := 0; i < proto.MaxModels+1; i++ {
+		parts = append(parts, modelJSON(fmt.Sprintf("m%d", i)))
+	}
+	// Garbage after the limit is never read.
+	tags := `{"models":[` + strings.Join(parts, ",") + `,{"name":<<<`
+	ms := msCollector(ollama(t, `{"version":"1"}`, tags).URL).modelServer(context.Background())
+	if !ms.Up || len(ms.Models) != proto.MaxModels || !ms.Truncated {
+		t.Fatalf("%v %d %v", ms.Up, len(ms.Models), ms.Truncated)
+	}
+}
+
+func TestModelServerWorstCaseEncodedSize(t *testing.T) {
+	// The worst characters the safe set allows, at their limits, 64 models: the encoded part is
+	// the same size as the raw one, since none of them is escaped.
+	text := strings.Repeat("/", proto.MaxModelTextBytes)
+	name := strings.Repeat("/", proto.MaxModelNameBytes)
+	var parts []string
+	for i := 0; i < proto.MaxModels+5; i++ {
+		parts = append(parts, fmt.Sprintf(`{"name":%q,"digest":%q,"size":9223372036854775807,"details":{"family":%q,"parameter_size":%q,"quantization_level":%q}}`, name, text, text, text, text))
+	}
+	ver := strings.Repeat("/", proto.MaxModelVersion)
+	srv := ollama(t, `{"version":"`+ver+`"}`, `{"models":[`+strings.Join(parts, ",")+`]}`)
+	f := fakeCollector(srv.URL).Collect(context.Background(), Request{})
+	ms := f.ModelServer
+	if !ms.Up || len(ms.Models) != proto.MaxModels {
+		t.Fatalf("%+v", ms)
+	}
+	b, err := json.Marshal(ms)
+	if err != nil || len(b) > proto.MaxModelServerBytes {
+		t.Fatalf("model server part takes %d bytes: %v", len(b), err)
+	}
+	if all, _ := JSON(f); len(all) > proto.MaxMessageBytes-4096 {
+		t.Fatalf("facts take %d bytes", len(all))
+	}
+}
+
+func TestModelServerHostileAnswerNeverBreaksFacts(t *testing.T) {
+	// 64 models of characters json would escape to six bytes each: dropped, not sent.
+	hostile := strings.Repeat("<", proto.MaxModelTextBytes)
+	var parts []string
+	for i := 0; i < 200; i++ {
+		parts = append(parts, fmt.Sprintf(`{"name":%q,"digest":%q,"size":1,"details":{"family":%q,"parameter_size":%q,"quantization_level":%q}}`, strings.Repeat("<", 128), hostile, hostile, hostile, hostile))
+	}
+	srv := ollama(t, `{"version":"1"}`, `{"models":[`+strings.Join(parts, ",")+`]}`)
+	f := fakeCollector(srv.URL).Collect(context.Background(), Request{})
+	all, err := JSON(f)
+	if err != nil || len(all) > proto.MaxEnrollBytes-2048 || len(all) > proto.MaxMessageBytes-1024 {
+		t.Fatalf("facts take %d bytes: %v", len(all), err)
+	}
+	if f.ModelServer == nil || len(f.ModelServer.Models) != 0 || !f.ModelServer.Truncated {
+		t.Fatalf("%+v", f.ModelServer)
+	}
+}
+
 func TestModelServerTooManyAndLongStrings(t *testing.T) {
 	var parts []string
 	for i := 0; i < proto.MaxModels+20; i++ {
@@ -139,17 +278,6 @@ func TestModelServerTooManyAndLongStrings(t *testing.T) {
 	ms = msCollector(ollama(t, `{"version":"1"}`, `{"models":[`+long+`,`+modelJSON("ok")+`]}`).URL).modelServer(context.Background())
 	if !ms.Up || len(ms.Models) != 1 || ms.Models[0].Name != "ok" || !ms.Truncated {
 		t.Fatalf("%+v", ms)
-	}
-	// Worst case still fits the message with room to spare for everything else.
-	w := strings.Repeat("é", proto.MaxModelTextBytes/2)
-	m := proto.Model{Name: strings.Repeat("é", proto.MaxModelNameBytes/2), Digest: w, Size: 1 << 62, ParameterSize: w, Quantization: w, Family: w}
-	all := proto.ModelServer{Kind: "ollama", Version: strings.Repeat("v", proto.MaxModelVersion)}
-	for i := 0; i < proto.MaxModels; i++ {
-		all.Models = append(all.Models, m)
-	}
-	b, _ := json.Marshal(all)
-	if len(b) > 32<<10 {
-		t.Fatalf("model server facts take %d bytes", len(b))
 	}
 }
 
