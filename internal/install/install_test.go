@@ -6,11 +6,14 @@ import (
 	"crypto/ed25519"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -685,5 +688,565 @@ func TestLayoutFor(t *testing.T) {
 		if l.PolicyFile != filepath.Join(l.PolicyDir, "policy.json") || !filepath.IsAbs(l.Binary) || filepath.Base(filepath.Dir(l.Binary)) != "fleetd" {
 			t.Fatalf("%+v", l)
 		}
+	}
+}
+
+// withUmask runs the test under umask m, as install.sh (umask 077) runs fleetd install.
+func withUmask(t *testing.T, m int) {
+	t.Helper()
+	old := syscall.Umask(m)
+	t.Cleanup(func() { syscall.Umask(old) })
+}
+
+func perm(t *testing.T, root, p string) os.FileMode {
+	t.Helper()
+	fi, err := os.Stat(filepath.Join(root, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}
+
+func TestInstallMakesParentsTraversable(t *testing.T) {
+	for _, l := range []Layout{Linux, Darwin} {
+		h, o, out := setup(t, l)
+		withUmask(t, 0o077)
+		if err := Install(context.Background(), o); err != nil {
+			t.Fatalf("%s: %v", l.OS, err)
+		}
+		// Every directory install made on the way to each of its paths is 0755, whatever the umask.
+		for _, p := range []string{l.Binary, l.PolicyFile, l.StateDir, l.Service, l.LogDir, l.NewsysConf, l.Sysusers} {
+			if p == "" {
+				continue
+			}
+			for d := filepath.Dir(p); d != "/"; d = filepath.Dir(d) {
+				if got := perm(t, o.Root, d); got != 0o755 {
+					t.Errorf("%s: %s is %o, want 755", l.OS, d, got)
+				}
+			}
+		}
+		if !strings.Contains(out.String(), "dir   "+filepath.Dir(filepath.Dir(l.Binary))+" 755 root") {
+			t.Errorf("%s: made parent not in the log:\n%s", l.OS, out)
+		}
+		_ = h
+	}
+}
+
+// TestParentsRefused: a directory that is already there on install's path and is writable by
+// others, or that the daemon user cannot pass through, stops the install before anything is
+// written or run, is named in the error, and is left as it was.
+func TestParentsRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode  os.FileMode
+		extra string // another entry in the directory
+		want  string
+	}{
+		"world writable":        {0o777, "", "can be written by users other than root"},
+		"sticky world writable": {0o777 | os.ModeSticky, "", "can be written by users other than root"},
+		"not searchable":        {0o750, "", "cannot pass through it"},
+		"700 holding more":      {0o700, "other", "cannot pass through it"},
+		"700 empty":             {0o700, "", "cannot pass through it"},
+	} {
+		h, o, _ := setup(t, Darwin)
+		d := filepath.Join(o.Root, "/usr/local/libexec")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if tc.extra != "" {
+			os.Mkdir(filepath.Join(d, tc.extra), 0o755)
+		}
+		if err := os.Chmod(d, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), "/usr/local/libexec") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		fi, _ := os.Stat(d)
+		if fi.Mode()&(os.ModePerm|os.ModeSticky) != tc.mode {
+			t.Errorf("%s: mode changed to %v", name, fi.Mode())
+		}
+		if _, err := os.Lstat(filepath.Join(o.Root, Darwin.PolicyDir)); err == nil || len(h.ran) != 0 {
+			t.Errorf("%s: install went ahead: %q", name, h.commands())
+		}
+	}
+
+	// Group writable is refused for a group other than root's (here: the tests' own group).
+	if groups, _ := os.Getgroups(); len(groups) > 0 {
+		for _, g := range groups {
+			if g == os.Getgid() || g == 0 {
+				continue
+			}
+			_, o, _ := setup(t, Darwin)
+			d := filepath.Join(o.Root, "/usr/local")
+			os.MkdirAll(d, 0o755)
+			if err := os.Chown(d, -1, g); err != nil {
+				continue
+			}
+			os.Chmod(d, 0o775)
+			if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "can be written by users other than root") {
+				t.Errorf("group %d writable: %v", g, err)
+			}
+			break
+		}
+	}
+
+	// A file where a directory belongs is refused.
+	_, o, _ := setup(t, Darwin)
+	os.MkdirAll(filepath.Join(o.Root, "/usr/local"), 0o755)
+	os.WriteFile(filepath.Join(o.Root, "/usr/local/libexec"), nil, 0o644)
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "/usr/local/libexec is not a directory") {
+		t.Fatalf("file as parent: %v", err)
+	}
+	// So is a link where install's own directory belongs.
+	_, o, _ = setup(t, Darwin)
+	os.MkdirAll(filepath.Join(o.Root, "/usr/local/libexec"), 0o755)
+	os.MkdirAll(filepath.Join(o.Root, "/elsewhere"), 0o755)
+	os.Symlink("/elsewhere", filepath.Join(o.Root, "/usr/local/libexec/fleetd"))
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+		t.Fatalf("link as own dir: %v", err)
+	}
+}
+
+// TestParentsThroughLinks: a parent that is a link, as /etc and /var are on macOS, is followed
+// and what it points to is checked like any directory.
+func TestParentsThroughLinks(t *testing.T) {
+	h, o, _ := setup(t, Darwin)
+	withUmask(t, 0o077)
+	for _, d := range []string{"private/etc", "private/var"} {
+		if err := os.MkdirAll(filepath.Join(o.Root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		os.Chmod(filepath.Join(o.Root, d), 0o755)
+		os.Chmod(filepath.Join(o.Root, "private"), 0o755)
+	}
+	os.Symlink("private/etc", filepath.Join(o.Root, "etc"))
+	os.Symlink("private/var", filepath.Join(o.Root, "var"))
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(o.Root, "etc")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("link replaced")
+	}
+	for _, d := range []string{"/private/etc/fleetd", "/private/var/db", "/private/var/log"} {
+		if got := perm(t, o.Root, d); got != 0o755 {
+			t.Errorf("%s is %o", d, got)
+		}
+	}
+	if !h.enrolled {
+		t.Fatal("not enrolled")
+	}
+
+	// A link to a directory others can write is refused like that directory.
+	_, o, _ = setup(t, Darwin)
+	os.MkdirAll(filepath.Join(o.Root, "private/etc"), 0o755)
+	os.Chmod(filepath.Join(o.Root, "private"), 0o755)
+	os.Chmod(filepath.Join(o.Root, "private/etc"), 0o777)
+	os.Symlink("private/etc", filepath.Join(o.Root, "etc"))
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "/etc (mode 777") {
+		t.Fatalf("link to 777: %v", err)
+	}
+
+	// A link to a good directory under one others can write is refused too: whoever can write
+	// /evil can swap /evil/local, and with it everything install puts under /usr/local.
+	h, o, _ = setup(t, Darwin)
+	for _, d := range []string{"/usr", "/evil", "/evil/local"} {
+		os.Mkdir(filepath.Join(o.Root, d), 0o755)
+		os.Chmod(filepath.Join(o.Root, d), 0o755)
+	}
+	os.Chmod(filepath.Join(o.Root, "/evil"), 0o777)
+	os.Symlink("../evil/local", filepath.Join(o.Root, "/usr/local"))
+	err := Install(context.Background(), o)
+	if err == nil || !strings.Contains(err.Error(), "/evil (mode 777") || !strings.Contains(err.Error(), "following the link /usr/local") {
+		t.Fatalf("link under 777: %v", err)
+	}
+	if len(h.ran) != 0 {
+		t.Fatalf("install went ahead: %q", h.commands())
+	}
+	// And so is one that the daemon user could not pass through on the way, or that leads out of
+	// the install tree.
+	os.Chmod(filepath.Join(o.Root, "/evil"), 0o750)
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "/evil is mode 750") {
+		t.Fatalf("link under 750: %v", err)
+	}
+	os.Remove(filepath.Join(o.Root, "/usr/local"))
+	os.Symlink("../../outside", filepath.Join(o.Root, "/usr/local"))
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "leads out of the install tree") {
+		t.Fatalf("link out: %v", err)
+	}
+
+	// Links met while following a link count too, at every hop: the directories they are read
+	// from, the directories they lead through, and the links themselves.
+	for name, tc := range map[string]struct {
+		build func(root string)
+		want  string
+	}{
+		// /usr/local -> ../mid/hop, /mid 0777, hop -> /real/local
+		"a link read from a writable directory": {func(root string) {
+			mk(root, "/mid", 0o777)
+			mk(root, "/real", 0o755)
+			mk(root, "/real/local", 0o755)
+			os.Symlink("/real/local", filepath.Join(root, "/mid/hop"))
+			os.Symlink("../mid/hop", filepath.Join(root, "/usr/local"))
+		}, "/mid (mode 777"},
+		// /usr/local -> /a/b/local, /a 0777, /a/b -> /real
+		"a writable directory a link leads through": {func(root string) {
+			mk(root, "/a", 0o777)
+			mk(root, "/real", 0o755)
+			mk(root, "/real/local", 0o755)
+			os.Symlink("/real", filepath.Join(root, "/a/b"))
+			os.Symlink("/a/b/local", filepath.Join(root, "/usr/local"))
+		}, "/a (mode 777"},
+		"a loop": {func(root string) {
+			os.Symlink("loop2", filepath.Join(root, "/usr/loop1"))
+			os.Symlink("loop1", filepath.Join(root, "/usr/loop2"))
+			os.Symlink("loop1", filepath.Join(root, "/usr/local"))
+		}, "too many links"},
+		"too many hops": {func(root string) {
+			mk(root, "/real", 0o755)
+			mk(root, "/real/local", 0o755)
+			prev := "/real/local"
+			for i := range maxHops + 1 {
+				l := fmt.Sprintf("/usr/l%d", i)
+				os.Symlink(prev, filepath.Join(root, l))
+				prev = l
+			}
+			os.Symlink(prev, filepath.Join(root, "/usr/local"))
+		}, "too many links"},
+	} {
+		h, o, _ := setup(t, Darwin)
+		mk(o.Root, "/usr", 0o755)
+		tc.build(o.Root)
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if len(h.ran) != 0 {
+			t.Errorf("%s: install went ahead: %q", name, h.commands())
+		}
+	}
+
+	// The same shape with nothing writable installs. (Relative links only: the real mkdir would take
+	// an absolute one from the real /, not from the test tree.)
+	h, o, _ = setup(t, Darwin)
+	withUmask(t, 0o022)
+	for _, d := range []string{"/usr", "/mid", "/real", "/real/local"} {
+		mk(o.Root, d, 0o755)
+	}
+	os.Symlink("../real/local", filepath.Join(o.Root, "/mid/hop"))
+	os.Symlink("../mid/hop", filepath.Join(o.Root, "/usr/local"))
+	if err := Install(context.Background(), o); err != nil || !h.enrolled {
+		t.Fatalf("two good hops: %v", err)
+	}
+	if got := perm(t, o.Root, "/real/local/libexec"); got != 0o755 {
+		t.Fatalf("made through links: %o", got)
+	}
+}
+
+// mk makes the directory d in the tree root with exactly mode m.
+func mk(root, d string, m os.FileMode) {
+	os.Mkdir(filepath.Join(root, d), 0o755)
+	os.Chmod(filepath.Join(root, d), m)
+}
+
+// TestAdoptionLooksAllTheWayDown: a 0700 directory is opened only if everything under it, down to
+// install's own paths, is fleetd's.
+func TestAdoptionLooksAllTheWayDown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		build func(root string)
+		ok    bool
+	}{
+		"only fleetd's": {func(root string) {}, true},
+		"something else further down": {func(root string) {
+			os.Mkdir(filepath.Join(root, "/usr/local/bin"), 0o755)
+		}, false},
+		"something else next to fleetd's directory": {func(root string) {
+			os.WriteFile(filepath.Join(root, "/usr/local/libexec/other"), nil, 0o644)
+		}, false},
+		"a link on the way": {func(root string) {
+			os.Rename(filepath.Join(root, "/usr/local"), filepath.Join(root, "/real-local"))
+			os.Symlink("../real-local", filepath.Join(root, "/usr/local"))
+		}, false},
+		"anything inside fleetd's own directory": {func(root string) {
+			os.WriteFile(filepath.Join(root, "/usr/local/libexec/fleetd/fleetd.old"), nil, 0o644)
+		}, true},
+	} {
+		h, o, _ := setup(t, Darwin)
+		for _, d := range []string{"/usr", "/usr/local", "/usr/local/libexec", "/usr/local/libexec/fleetd"} {
+			os.Mkdir(filepath.Join(o.Root, d), 0o755)
+			os.Chmod(filepath.Join(o.Root, d), 0o755)
+		}
+		tc.build(o.Root)
+		os.Chmod(filepath.Join(o.Root, "/usr"), 0o700)
+		err := Install(context.Background(), o)
+		if tc.ok {
+			if err != nil || perm(t, o.Root, "/usr") != 0o755 {
+				t.Errorf("%s: not opened: %v", name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "/usr is mode 700") || len(h.ran) != 0 {
+			t.Errorf("%s: opened: %v", name, err)
+		}
+		if perm(t, o.Root, "/usr") != 0o700 {
+			t.Errorf("%s: mode changed", name)
+		}
+	}
+}
+
+// TestRerunAfterUnreachableBinary is the failure an earlier install left behind on a Mac without
+// /usr/local/libexec: it made that directory 0700 under install.sh's umask, so enrollment as the
+// daemon user failed with "permission denied". Running install again opens that directory, records
+// it, and finishes with the user and files it finds.
+func TestRerunAfterUnreachableBinary(t *testing.T) {
+	h, o, out := setup(t, Darwin)
+	withUmask(t, 0o077)
+	h.fail = map[string]error{Darwin.Binary + " enroll": errors.New("fork/exec: permission denied")}
+	if err := Install(context.Background(), o); err == nil {
+		t.Fatal("enroll failure not reported")
+	}
+	// What the earlier install left: the directories it made 0700 and not on any list. /etc is
+	// one of them here, above the list itself.
+	for _, d := range []string{"/usr", "/usr/local", "/usr/local/libexec", "/etc"} {
+		os.Chmod(filepath.Join(o.Root, d), 0o700)
+	}
+	os.Remove(filepath.Join(o.Root, Darwin.PolicyDir, "created-dirs"))
+	users := h.ranPrefix(dscl + " . -create /Users/")
+
+	h.fail = nil
+	out.Reset()
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	made := readFile(t, o.Root, Darwin.PolicyDir+"/created-dirs")
+	for _, d := range []string{"/usr", "/usr/local", "/usr/local/libexec", "/etc"} {
+		if got := perm(t, o.Root, d); got != 0o755 {
+			t.Errorf("%s left %o", d, got)
+		}
+		if !strings.Contains(out.String(), "dir   "+d+" 755 root (was 700") {
+			t.Errorf("opening %s not in the log:\n%s", d, out)
+		}
+		if !strings.Contains(made, d+"\n") {
+			t.Errorf("opened %s not recorded:\n%s", d, made)
+		}
+	}
+	if h.ranPrefix(dscl+" . -create /Users/") != users || !h.enrolled {
+		t.Fatalf("rerun: %q", h.commands())
+	}
+	// The check comes right before enrollment.
+	s := out.String()
+	if c, e := strings.Index(s, "check "+Darwin.User+" can run"), strings.Index(s, "enroll"); c < 0 || e < c {
+		t.Errorf("reach check not before enroll:\n%s", s)
+	}
+}
+
+// TestUninstallRemovesOnlyMadeParents: uninstall takes away the directories install made above its
+// own, keeps those that were there before, and keeps a made one that is no longer empty.
+func TestUninstallRemovesOnlyMadeParents(t *testing.T) {
+	_, o, out := setup(t, Darwin)
+	os.MkdirAll(filepath.Join(o.Root, "/usr/local/bin"), 0o755)
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	made := readFile(t, o.Root, Darwin.PolicyDir+"/created-dirs")
+	for _, d := range []string{"/usr/local/libexec", "/etc", "/var/db", "/var/log", "/Library/LaunchDaemons", "/etc/newsyslog.d"} {
+		if !strings.Contains(made, d+"\n") {
+			t.Errorf("%s not recorded:\n%s", d, made)
+		}
+	}
+	if strings.Contains(made, "/usr/local\n") || strings.Contains(made, "/usr\n") {
+		t.Errorf("a directory that was there is recorded:\n%s", made)
+	}
+	// Something else now lives in a directory install made, and the list holds entries that are
+	// not install's to take.
+	os.WriteFile(filepath.Join(o.Root, "/var/log/other.log"), nil, 0o644)
+	os.MkdirAll(filepath.Join(o.Root, "/home/x"), 0o755)
+	f, _ := os.OpenFile(filepath.Join(o.Root, Darwin.PolicyDir, "created-dirs"), os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString("/home/x\n/\nrelative\n/usr/local/../../home/x\n/usr/local/bin\n")
+	f.Close()
+
+	if err := Uninstall(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"/usr/local/libexec", "/var/db", "/Library", "/etc"} {
+		if _, err := os.Lstat(filepath.Join(o.Root, d)); err == nil {
+			t.Errorf("%s left behind", d)
+		}
+	}
+	for _, d := range []string{"/usr/local/bin", "/var/log/other.log", "/home/x"} {
+		if _, err := os.Lstat(filepath.Join(o.Root, d)); err != nil {
+			t.Errorf("%s removed", d)
+		}
+	}
+	if !strings.Contains(out.String(), "keep  /var/log: not empty") {
+		t.Errorf("kept directory not in the log:\n%s", out)
+	}
+}
+
+// TestUninstallLeavesAnEmptyTree: on a host where install made every directory, uninstall leaves
+// nothing behind.
+func TestUninstallLeavesAnEmptyTree(t *testing.T) {
+	_, o, _ := setup(t, Darwin)
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := Uninstall(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(o.Root); len(entries) != 0 {
+		t.Fatalf("left behind: %v", entries)
+	}
+}
+
+func TestReach(t *testing.T) {
+	root := t.TempDir()
+	o := Options{Layout: Darwin, Root: root, Out: &bytes.Buffer{}}
+	for _, d := range []string{"/usr", "/usr/local", "/usr/local/libexec", "/usr/local/libexec/fleetd"} {
+		os.Mkdir(filepath.Join(root, d), 0o755)
+		os.Chmod(filepath.Join(root, d), 0o755)
+	}
+	bin := filepath.Join(root, Darwin.Binary)
+	os.WriteFile(bin, []byte("x"), 0o755)
+	os.Chmod(bin, 0o755)
+	// Another user, in another group: only the "other" bits count for it.
+	uid, gid := os.Getuid()+1, os.Getgid()+1
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err != nil {
+		t.Fatal(err)
+	}
+
+	os.Chmod(filepath.Join(root, "/usr/local/libexec"), 0o700)
+	err := o.reach(Darwin.Binary, uid, gid, 0o1, "run")
+	if err == nil || !strings.Contains(err.Error(), "/usr/local/libexec (mode 700") || strings.Contains(err.Error(), root) {
+		t.Fatalf("0700 parent: %v", err)
+	}
+	// The owner of the directory can pass through it.
+	if err := o.reach(Darwin.Binary, os.Getuid(), gid, 0o1, "run"); err != nil {
+		t.Fatalf("owner: %v", err)
+	}
+	os.Chmod(filepath.Join(root, "/usr/local/libexec"), 0o755)
+
+	os.Chmod(bin, 0o744)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "cannot run") {
+		t.Fatalf("not executable: %v", err)
+	}
+	os.Chmod(bin, 0o755)
+
+	// A link out of the tree is refused, and a missing path is an error.
+	os.Remove(bin)
+	os.Symlink("../../../../../bin/sh", bin)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "leads out of the install tree") {
+		t.Fatalf("link out: %v", err)
+	}
+	// An absolute link is taken from the top of the tree, never from the real /.
+	os.Remove(bin)
+	os.Symlink("/bin/sh", bin)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("absolute link: %v", err)
+	}
+	// The daemon user must pass through the directories a link leads it through, too.
+	os.Remove(bin)
+	os.MkdirAll(filepath.Join(root, "/hidden/dir"), 0o755)
+	os.Chmod(filepath.Join(root, "/hidden"), 0o700)
+	os.WriteFile(filepath.Join(root, "/hidden/dir/fleetd"), []byte("x"), 0o755)
+	os.Symlink("../../../../hidden/dir/fleetd", bin)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "/hidden (mode 700") {
+		t.Fatalf("link through 700: %v", err)
+	}
+	os.Chmod(filepath.Join(root, "/hidden"), 0o755)
+	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err != nil {
+		t.Fatalf("link through 755: %v", err)
+	}
+	if err := o.reach("/nothing/here", uid, gid, 0o1, "run"); err == nil {
+		t.Fatal("missing path passed")
+	}
+
+	// checkDaemonReach names the state directory the daemon user cannot use.
+	os.Remove(bin)
+	os.WriteFile(bin, []byte("x"), 0o755)
+	os.Chmod(bin, 0o755)
+	for _, d := range []string{"/var", "/var/db", "/var/db/fleetd", "/var/log", "/var/log/fleetd"} {
+		os.Mkdir(filepath.Join(root, d), 0o755)
+		os.Chmod(filepath.Join(root, d), 0o755)
+	}
+	os.Chmod(filepath.Join(root, "/var/db/fleetd"), 0o700) // ours, not the other user's
+	o.Lookup = func(string) (int, int, error) { return uid, gid, nil }
+	if err := o.checkDaemonReach(); err == nil || !strings.Contains(err.Error(), "cannot use /var/db/fleetd") {
+		t.Fatalf("state: %v", err)
+	}
+}
+
+func TestAllows(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(f, nil, 0o600)
+	uid, gid := os.Getuid(), os.Getgid()
+	for _, tc := range []struct {
+		mode     os.FileMode
+		uid, gid int
+		want     bool
+	}{
+		{0o700, uid, gid, true},
+		{0o070, uid, gid, false},         // the owner class is used, though the group would allow
+		{0o070, uid + 1, gid, true},      // the group class
+		{0o007, uid + 1, gid, false},     // the group class is used, though others would allow
+		{0o001, uid + 1, gid + 1, true},  // the other class
+		{0o770, uid + 1, gid + 1, false}, // nothing for others
+	} {
+		os.Chmod(f, tc.mode)
+		fi, _ := os.Stat(f)
+		if got := allows(fi, tc.uid, tc.gid, 0o1); got != tc.want {
+			t.Errorf("mode %o as %d:%d: %v, want %v", tc.mode, tc.uid, tc.gid, got, tc.want)
+		}
+	}
+}
+
+// TestLinksOwnedByOthers: every link on the way, not only the first, must be root's, because its
+// owner can point it anywhere.
+func TestLinksOwnedByOthers(t *testing.T) {
+	real := owner
+	t.Cleanup(func() { owner = real })
+	owner = func(fi fs.FileInfo) (int, int) {
+		u, g := real(fi)
+		if fi.Mode()&fs.ModeSymlink != 0 && strings.HasPrefix(fi.Name(), "theirs") {
+			return u + 1, g
+		}
+		return u, g
+	}
+	for name, build := range map[string]func(root string){
+		"the first link": func(root string) {
+			os.Symlink("../real/local", filepath.Join(root, "/usr/theirs"))
+			os.Symlink("theirs", filepath.Join(root, "/usr/local"))
+		},
+		"a link deeper in": func(root string) {
+			os.Symlink("../real/local", filepath.Join(root, "/mid/theirs"))
+			os.Symlink("../mid/theirs", filepath.Join(root, "/usr/local"))
+		},
+	} {
+		h, o, _ := setup(t, Darwin)
+		for _, d := range []string{"/usr", "/mid", "/real", "/real/local"} {
+			mk(o.Root, d, 0o755)
+		}
+		build(o.Root)
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), "theirs is a link owned by uid") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if len(h.ran) != 0 {
+			t.Errorf("%s: install went ahead: %q", name, h.commands())
+		}
+		if err := o.reach(Darwin.Binary, os.Getuid(), os.Getgid(), 0o1, "run"); err == nil || !strings.Contains(err.Error(), "theirs is a link owned by uid") {
+			t.Errorf("%s: reach: %v", name, err)
+		}
+	}
+}
+
+// TestResolveThroughAFile: a link to a file cannot be passed through, and the error names the file.
+func TestResolveThroughAFile(t *testing.T) {
+	_, o, _ := setup(t, Darwin)
+	mk(o.Root, "/usr", 0o755)
+	os.WriteFile(filepath.Join(o.Root, "/usr/file"), nil, 0o644)
+	os.Symlink("file", filepath.Join(o.Root, "/usr/local"))
+	_, _, err := o.resolve("/usr/local/libexec", o.passable)
+	if err == nil || !strings.Contains(err.Error(), "/usr/file is not a directory") {
+		t.Fatalf("through a file: %v", err)
 	}
 }
