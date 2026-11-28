@@ -1,0 +1,42 @@
+name: release
+
+# Every push to master publishes one release, build-<first 12 digits of the commit>, once the
+# tests pass and the Linux and macOS runners have built byte-identical files. The release is
+# created as a draft, given all its files and then published, after which it is never changed: the
+# repository is meant to run with immutable releases on. Running this again for a commit that
+# already has a published release does nothing.
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-ubuntu-latest
+          path: ${{ runner.temp }}/out
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          OUT: ${{ runner.temp }}/out
+        run: scripts/release-publish.sh "$REPO" "$SHA" "$OUT"

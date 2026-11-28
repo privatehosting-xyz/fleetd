@@ -1,0 +1,71 @@
+name: test
+
+# Runs on pull requests, and from the release workflow for every push to master. It only reads:
+# no job here can write to the repository.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd internal proto)"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck -s sh scripts/*.sh
+      - name: install.sh tests
+        run: scripts/install_test.sh
+      - name: release build tests
+        run: scripts/release-build_test.sh
+      - name: release publish tests
+        run: scripts/release-publish_test.sh
+      - name: release build
+        run: |
+          scripts/release-build.sh
+          go env GOVERSION > goversion.txt
+          cat dist/sha256sum.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.os }}
+          path: |
+            dist/
+            goversion.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  # The two runners must have built byte-identical files.
+  compare:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-ubuntu-latest
+          path: ubuntu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-macos-latest
+          path: macos
+      - name: identical builds
+        run: |
+          cat ubuntu/dist/sha256sum.txt
+          diff ubuntu/dist/sha256sum.txt macos/dist/sha256sum.txt
+          diff -r ubuntu macos
+          (cd ubuntu/dist && sha256sum -c sha256sum.txt)

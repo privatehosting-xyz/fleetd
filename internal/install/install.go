@@ -78,7 +78,13 @@ type Cmd struct {
 	Stdin  string
 	// MayFail marks a command whose failure is expected when there is nothing to undo.
 	MayFail bool
+
+	// cred is AsUser's uid and gid, filled in by Options.run from Options.Lookup just before the
+	// command runs, so the Runner never looks a user up itself.
+	cred *credential
 }
+
+type credential struct{ uid, gid int }
 
 func (c Cmd) String() string {
 	s := strings.Join(c.Argv, " ")
@@ -148,6 +154,13 @@ func (o *Options) run(ctx context.Context, c Cmd) ([]byte, error) {
 	o.say("  run   %s", c)
 	if o.DryRun {
 		return nil, nil
+	}
+	if c.AsUser != "" {
+		uid, gid, err := o.lookup(c.AsUser)
+		if err != nil {
+			return nil, fmt.Errorf("install: user %s: %w", c.AsUser, err)
+		}
+		c.cred = &credential{uid: uid, gid: gid}
 	}
 	out, err := o.Run(ctx, c)
 	if err != nil && !c.MayFail {

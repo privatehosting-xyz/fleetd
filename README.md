@@ -22,12 +22,12 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   on a signed "removed" from the server.
 - **Commands.** Every command is signed by the server identity, bound to this machine, this
   session and an expiry, and names an action and its version. Unknown fields, unknown actions and
-  oversized messages are refused. This release has two read-only actions: `daemon.ping@1` and
+  oversized messages are refused. There are two read-only actions so far: `daemon.ping@1` and
   `facts.report@1`.
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
   and whether a container is unprivileged), which systemd sandbox the daemon runs under, and the
-  daemon's own version.
+  daemon's own build (the commit it was built from).
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.
@@ -50,8 +50,8 @@ server and answers a fixed set of versioned actions. It never listens on a port.
 
 ## Install
 
-Get the binary for your system (see `scripts/build.sh`), make an enrollment code in Fleet, and
-run as root:
+Get the binary for your system from a release (see [Releases](#releases), or build it with
+`scripts/release-build.sh`), make an enrollment code in Fleet, and run as root:
 
 ```sh
 sudo ./fleetd install < code.txt
@@ -109,11 +109,154 @@ A system moves to "tested" after a real install on it. None has one yet.
 
 ```sh
 go vet ./...
-go test -race ./...     # includes a cross-build of every target; -short skips it
-scripts/build.sh v0.1.0 # writes dist/fleetd-<os>-<arch> and SHA256SUMS
+go test -race ./...               # includes a cross-build of every target; -short skips it
+shellcheck -s sh scripts/*.sh
+scripts/install_test.sh           # install.sh against a file:// stand-in for the releases page
+scripts/release-publish_test.sh   # the release workflow's publish step against a fake gh
+scripts/release-build_test.sh     # two clones build identical files; commit first, it clones HEAD
 ```
 
 The tests use in-process fake servers only, and they fail if anything tries to reach the network.
 
 Modules are vendored in `vendor/`, so a build needs no network. After a change to `go.mod`, run
 `go mod vendor` and commit the result.
+
+## Releases
+
+fleetd has no version numbers. A build is named by the commit it was built from: the full commit
+hash, or its first 12 digits for short. `fleetd version` prints both, with the Go version and the
+platform:
+
+```
+fleetd build 0123456789ab commit 0123456789abcdef0123456789abcdef01234567 go1.27.4 linux/amd64
+```
+
+### How a release is made
+
+Every push to `master` makes one release, `build-<first 12 digits of the commit>`. The `release`
+workflow runs the tests on Linux and macOS, builds the release files on both with
+`scripts/release-build.sh`, and goes on only if the two builds are byte-identical. Then
+`scripts/release-publish.sh` creates the release as a draft, attaches every file, and publishes
+it, which creates the tag at that commit. A published release is never changed or replaced:
+this repository is meant to run with GitHub's immutable releases on, which lock a release's files
+and tag once it is published. The script refuses to publish when the setting is off (when the
+workflow token cannot read the setting, the newest release's `immutable` flag stands in), and
+after publishing it checks that the release is immutable, that its tag points at the commit, and
+that its files and their digests are exactly the ones built. Any GitHub error other than a
+definite "not found" stops it. Running the workflow again for a commit that already has a
+published release only runs those checks and changes nothing; it fails if they fail. A draft
+left by a run that stopped part way is replaced, and a `build-` tag already pointing at another
+commit stops the run. GitHub's latest release is always the release of the tip of `master`: a
+release is published as latest only if its commit is the tip, and at the end each run hands
+latest to the tip's release if that is published, so an older run never leaves itself as latest.
+Before it does, the tip's release gets the same full check against its own `sha256sum.txt`; if it
+fails, latest is left as it is and the run fails.
+
+Each release has:
+
+| File | What it is |
+|---|---|
+| `fleetd-linux-amd64`, `fleetd-linux-arm64`, `fleetd-darwin-arm64`, `fleetd-darwin-amd64` | the binaries |
+| `install.sh` | the installer, the same file as `scripts/install.sh` at that commit |
+| `sha256sum.txt` | the SHA-256 of each file above, in `sha256sum` format |
+
+Only the publish job can write to the repository (`contents: write`), and only on a push to
+`master`; the tests, the builds and the `test` workflow on pull requests can only read. The
+workflows use no secrets, and the actions they use are pinned by commit.
+
+### Installing from a release
+
+`install.sh` takes the build and the expected SHA-256 of the binary, either one bare hash for this
+machine or one `OS-ARCH=HASH` per platform, so one line fits every machine. Anything after `--`
+goes to `fleetd install` unchanged:
+
+```sh
+sh install.sh BUILD HASH... [-- FLEETD-INSTALL-FLAGS...]
+```
+
+`BUILD` is a commit hash (12 to 40 lower-case hex digits) or `latest`. A commit downloads from
+that build's own release, `releases/download/build-<first 12 digits>/`, however many builds came
+after it; `latest` downloads from GitHub's latest release, `releases/latest/download/`. Either
+way the hashes are what is trusted, so `latest` only installs if the newest build is the one the
+hashes are for: when `master` has moved on, the hashes no longer match, and the installer stops
+with "SHA-256 mismatch ... nothing was installed". A line meant to keep working should name its
+build.
+
+It finds the platform with `uname`, refuses anything other than Linux or macOS on amd64 or arm64,
+and downloads `fleetd-OS-ARCH` over https (with `curl`, which keeps redirects to https too, or
+else `wget`, whose `--https-only` does not cover redirects; the hash check makes either safe)
+into a new directory only root can write to (under `/usr/lib` on Linux, `/private/tmp` on
+macOS, so it is not on a `noexec` `/tmp`). It checks the SHA-256 with `sha256sum` or
+`shasum -a 256`, and only then makes the file executable and runs `fleetd install` with it,
+passing its own standard input through. The enrollment code is read by `fleetd install` as usual
+(typed at a terminal, it is not shown); it is never an argument. The installer stops, having
+installed nothing, if a hash does not match, no hash is given for this machine, or `curl` and
+`wget`, or both hash tools, are missing. It needs root, as `fleetd install` does, unless
+`-- --dry-run` is given. Its directory is removed when it exits.
+
+A full line, with placeholders for the build and the hashes, looks like this. It downloads
+`install.sh` into a new private directory, checks it against its own pinned hash (with
+`sha256sum` if there is one, else `shasum -a 256`, so it runs on Linux and macOS alike), and only
+then runs it:
+
+```sh
+d=$(mktemp -d) &&
+  curl -fsSL --proto =https -o "$d/install.sh" https://github.com/privatehosting-xyz/fleetd/releases/download/build-0123456789ab/install.sh &&
+  { if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum "$d/install.sh"); else h=$(shasum -a 256 "$d/install.sh"); fi; [ "${h%% *}" = INSTALL_SH_SHA256 ]; } &&
+  sudo sh "$d/install.sh" 0123456789ab linux-amd64=HASH linux-arm64=HASH darwin-amd64=HASH darwin-arm64=HASH;
+  rm -rf "$d"
+```
+
+`INSTALL_SH_SHA256` is the hash of that build's `install.sh`, from its `sha256sum.txt`.
+`scripts/install_test.sh` checks that this line's hash check is the one it tests with each tool.
+
+### Where the trust comes from
+
+The releases page is a download location, not the thing that is trusted. The Fleet server, whose
+own releases its owner signs, carries the expected SHA-256 of `install.sh` and of every fleetd
+binary for the builds it supports, and shows the install line with those hashes in it. The line
+checks `install.sh` before running it, and `install.sh` checks the binary before running it, so a
+changed file on the releases page, or a changed download on the way, stops the install. Because
+the builds are reproducible (below), anyone can rebuild a commit and confirm that the hashes Fleet
+carries are those of this source.
+
+### Verifying a download
+
+```sh
+curl -fsSLO https://github.com/privatehosting-xyz/fleetd/releases/download/build-0123456789ab/fleetd-linux-amd64
+curl -fsSLO https://github.com/privatehosting-xyz/fleetd/releases/download/build-0123456789ab/sha256sum.txt
+sha256sum -c --ignore-missing sha256sum.txt      # macOS: shasum -a 256 -c --ignore-missing sha256sum.txt
+```
+
+`sha256sum.txt` comes from the same page as the binary, so it only shows the download is intact.
+To know the file is the one built from the source, compare it with the hash Fleet shows or with
+your own build of the commit.
+
+### Reproducing a build
+
+`scripts/release-build.sh` builds the checked-out commit into `dist/fleetd-OS-ARCH`,
+`dist/install.sh` and `dist/sha256sum.txt`. The same commit gives byte-identical files on any
+machine with the Go version in `.go-version`:
+
+- the script refuses any other Go version, and sets `GOTOOLCHAIN=local` so Go cannot switch;
+- it sets `GOENV=off`, so settings saved with `go env -w` are ignored, and `GOWORK=off`;
+- cgo is off, `-trimpath` drops build paths, `-buildvcs=false` and `-buildid=` leave out VCS
+  information and build IDs, and the settings that change the output (`GOFLAGS`, `GOAMD64`,
+  `GOARM64`, `GOEXPERIMENT`, `GOFIPS140`) are fixed whatever the environment says;
+- modules come from `vendor/`, and the only value stamped in is the commit hash;
+- it refuses a tree with any change or untracked file (`git status --porcelain` must be empty),
+  so the commit it stamps is what was built.
+
+`scripts/release-build_test.sh` checks this: it builds the current commit in two clones at
+different paths with separate build caches, one with a hostile `go env` file and environment, and
+compares the files.
+
+To check a release:
+
+```sh
+git clone https://github.com/privatehosting-xyz/fleetd && cd fleetd
+git checkout 0123456789abcdef0123456789abcdef01234567
+scripts/release-build.sh
+curl -fsSL https://github.com/privatehosting-xyz/fleetd/releases/download/build-0123456789ab/sha256sum.txt |
+  diff - dist/sha256sum.txt && echo identical
+```
