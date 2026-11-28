@@ -55,6 +55,9 @@ type Collector struct {
 	// Disks measures the mounts, in their order; nil means MeasureDisk each here. The root
 	// daemon's sandbox hides most mounts from it, so it measures them in a helper instead.
 	Disks func(ctx context.Context, mounts []string) []proto.Disk
+	// modelBase is the base URL of the model server check. Only New sets it, to the fixed
+	// loopback address; tests in this package point it at an httptest server. Empty skips it.
+	modelBase string
 }
 
 // MeasureDisk sizes the file system mounted at mount, as seen from this process.
@@ -107,7 +110,7 @@ func (c *capped) Write(p []byte) (int, error) {
 
 // New returns a Collector for this machine.
 func New() *Collector {
-	return &Collector{Run: Exec, ReadFile: readFileCapped, Now: time.Now, Exists: exists}
+	return &Collector{Run: Exec, ReadFile: readFileCapped, Now: time.Now, Exists: exists, modelBase: modelServerBase}
 }
 
 func exists(path string) bool {
@@ -187,6 +190,9 @@ func (c *Collector) Collect(ctx context.Context, req Request) proto.Facts {
 			fail(ErrServices)
 		}
 		f.Services = append(f.Services, svcs...)
+	}
+	if c.modelBase != "" {
+		f.ModelServer = c.modelServer(ctx)
 	}
 	sort.Strings(errs)
 	f.Errors = errs

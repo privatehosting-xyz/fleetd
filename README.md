@@ -45,6 +45,21 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   cannot be read. The facts also carry the `class` the daemon stored at enrollment, for display:
   Fleet keeps its own record and never takes the class from the facts. Every newer field is
   optional, so an older Fleet ignores it.
+- **Model server.** The facts carry `model_server`, whether a local Ollama server answers and
+  what it holds. The daemon makes two read-only GETs, `/api/version` and `/api/tags`, to
+  `127.0.0.1:11434`: the address, port, paths and headers are constants, nothing from Fleet, the
+  policy or the environment (no proxy) can change them, and redirects are not followed. The
+  loopback connection is inside the sandbox (`AF_INET` is allowed, no address filter is set).
+  The whole check has a 2 s limit and each answer is read up to 256 KiB. It never fails the
+  report: on a refused connection, a timeout, a status other than 200, an oversize answer or one
+  that does not parse, `up` is false and `reason` is one fixed word (`unreachable`, `timeout`,
+  `bad_status`, `oversize`, `bad_answer`), never error text or response bytes. When up, the facts
+  carry `kind` (`ollama`), `version` and `models`, each with `name`, `digest`, `size` (bytes),
+  `parameter_size`, `quantization` and `family`, plus `checked_ms` (Unix milliseconds). At most
+  64 models are reported, a name is at most 128 bytes and any other string at most 64 (version
+  64); a model over a limit is dropped and `truncated` is set, so the facts stay well inside the
+  64 KiB message limit (the model server part takes at most about 32 KiB). A control character
+  or invalid UTF-8 in any string makes the whole answer `bad_answer`.
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.
