@@ -29,20 +29,21 @@ type RecipeApplyArgs struct {
 
 // Refusal messages of a recipe.apply result with code ErrCodeRefused. Each is a fixed word.
 const (
-	RecipeUnsupported = "unsupported"   // this platform does not apply recipes
-	RecipeNoOwnerKey  = "no_owner_key"  // the build has no owner key, so it applies nothing
-	RecipeBadArgs     = "bad_args"      // the args are malformed or too large
-	RecipeBadSig      = "bad_signature" // the signature does not check against an owner key
-	RecipeBadRecipe   = "bad_recipe"    // the signed recipe is not a valid recipe
-	RecipeWrongClass  = "wrong_class"   // the recipe is for another machine class
-	RecipeRollback    = "rollback"      // the version is lower than the last one applied
-	RecipeBadValues   = "bad_values"    // a value is missing, extra or outside its grammar
-	RecipeReplayed    = "replayed"      // the command's seq is not above the last one accepted
-	RecipeStateError  = "state_error"   // the daemon could not read or write its recipe state
-	RecipeNeedsSeq    = "seq_required"  // the command was sent with seq 0
-	RecipeBusy        = "apply_running" // another apply is running (code ErrCodeBusy)
-	RecipeStepFailed  = "step_failed"   // a step failed (code ErrCodeFailed); the steps say which
-	RecipeInterrupted = "interrupted"   // the session ended between steps (code ErrCodeFailed)
+	RecipeUnsupported   = "unsupported"    // this platform does not apply recipes
+	RecipeNoOwnerKey    = "no_owner_key"   // the build has no owner key, so it applies nothing
+	RecipeBadArgs       = "bad_args"       // the args are malformed or too large
+	RecipeBadSig        = "bad_signature"  // the signature does not check against an owner key
+	RecipeBadRecipe     = "bad_recipe"     // the signed recipe is not a valid recipe
+	RecipeWrongClass    = "wrong_class"    // the recipe is for another machine class
+	RecipeWrongPlatform = "wrong_platform" // the recipe is for another os or architecture
+	RecipeRollback      = "rollback"       // the version is lower than the last one applied
+	RecipeBadValues     = "bad_values"     // a value is missing, extra or outside its grammar
+	RecipeReplayed      = "replayed"       // the command's seq is not above the last one accepted
+	RecipeStateError    = "state_error"    // the daemon could not read or write its recipe state
+	RecipeNeedsSeq      = "seq_required"   // the command was sent with seq 0
+	RecipeBusy          = "apply_running"  // another apply is running (code ErrCodeBusy)
+	RecipeStepFailed    = "step_failed"    // a step failed (code ErrCodeFailed); the steps say which
+	RecipeInterrupted   = "interrupted"    // the session ended between steps (code ErrCodeFailed)
 )
 
 // Step statuses.

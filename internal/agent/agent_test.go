@@ -677,6 +677,28 @@ func TestEnrollThenConnect(t *testing.T) {
 	}
 }
 
+// A machine's name need not start with its class: Fleet picks the class from a fixed list and
+// keeps the name the machine already had.
+func TestEnrollNameIndependentOfClass(t *testing.T) {
+	srv := fakefleet.New()
+	t.Cleanup(srv.Close)
+	cfg := enrollCfg(t, srv, srv.NewNamedCode("box3", "inference", "server", time.Hour))
+	e, err := Enroll(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Name != "box3" || e.Class != "inference" {
+		t.Fatalf("%+v", e)
+	}
+	_, loaded, err := cfg.Dir.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Name != "box3" || loaded.Class != "inference" {
+		t.Fatalf("stored %+v", loaded)
+	}
+}
+
 func isBadCode(err error) bool {
 	var re *RefusedError
 	return errors.As(err, &re) && re.Reason == proto.ReasonBadCode

@@ -15,7 +15,8 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   The server stores only the code id and the code key's public half, so what it stores cannot
   enroll a machine; it checks the signature against the URL the code was issued under. The machine's class and
   role are chosen in Fleet when the code is made. The daemon never claims either; the signed
-  answer tells it both.
+  answer tells it both, with the machine's name. Name and class are independent: a machine
+  named `box3` may be of class `inference`. The daemon checks only that each is well formed.
 - **Connection.** The daemon dials out over TLS and runs a handshake (hello, challenge, proof,
   welcome) in which both sides sign over fresh nonces, so replayed or forged handshakes fail. It
   sends heartbeats, reconnects with backoff when acks stop, and stops for good, with status 0,
@@ -37,7 +38,13 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   and whether a container is unprivileged), whether the daemon runs as root (`privileged`), which
   systemd sandbox it runs under (`sandbox`: `full` or `minimal`, reported only once the daemon has
   checked in `/proc/self` that the restrictions are in force, so a daemon started by hand or by an
-  edited unit reports none), and the daemon's own build (the commit it was built from).
+  edited unit reports none), the daemon's own build (the commit it was built from), and the GPUs.
+  Each GPU reports its memory and `usable_mb`, the memory it may use for work: all of its own
+  memory for a GPU that has some; on a Mac with Apple silicon, the limit set in the
+  `iogpu.wired_limit_mb` sysctl, left out when that is 0 since the default macOS applies then
+  cannot be read. The facts also carry the `class` the daemon stored at enrollment, for display:
+  Fleet keeps its own record and never takes the class from the facts. Every newer field is
+  optional, so an older Fleet ignores it.
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.

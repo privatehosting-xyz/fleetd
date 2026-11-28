@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -307,7 +308,7 @@ func webRecipe(version int) *Recipe {
 		steps[i].ID = fmt.Sprintf("s%d", i)
 	}
 	return &Recipe{
-		Format: 1, Name: "web", Class: "gpu", Version: version,
+		Format: 1, Name: "web", Class: "gpu", OS: runtime.GOOS, Version: version,
 		Values: []ValueDecl{
 			{Name: "addr", Type: TypeIPv4InCIDR, CIDR: "192.0.2.0/24"},
 			{Name: "port", Type: TypePort},
@@ -315,6 +316,71 @@ func webRecipe(version int) *Recipe {
 		},
 		Steps: steps,
 	}
+}
+
+// otherOS and otherArch name a platform this test binary was not built for.
+func otherOS() string {
+	if runtime.GOOS == "plan9" {
+		return "linux"
+	}
+	return "plan9"
+}
+
+func otherArch() string {
+	if runtime.GOARCH == "s390x" {
+		return "amd64"
+	}
+	return "s390x"
+}
+
+// A recipe for this os with no arch is for every architecture; one listing several applies on
+// any of them. Both are part of the signed bytes.
+func TestPlatform(t *testing.T) {
+	for name, arch := range map[string][]string{
+		"arch omitted":  nil,
+		"this arch":     {runtime.GOARCH},
+		"among several": {otherArch(), runtime.GOARCH},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			rec := webRecipe(1)
+			rec.Arch = arch
+			b := encode(t, rec)
+			if arch == nil && strings.Contains(string(b), `"arch"`) {
+				t.Fatalf("arch written: %s", b)
+			}
+			if _, rerr := r.engine(nil).Apply(context.Background(), Request{Seq: 1, Args: r.args(b, goodValues)}, nil); rerr != nil {
+				t.Fatalf("%+v", rerr)
+			}
+		})
+	}
+	rec := webRecipe(1)
+	for _, c := range []struct {
+		os, arch string
+		want     bool
+	}{
+		{runtime.GOOS, runtime.GOARCH, true},
+		{runtime.GOOS, otherArch(), true}, // no arch list: any
+		{otherOS(), runtime.GOARCH, false},
+	} {
+		if got := rec.ForPlatform(c.os, c.arch); got != c.want {
+			t.Errorf("ForPlatform(%s, %s) = %v", c.os, c.arch, got)
+		}
+	}
+	rec.Arch = []string{"arm64"}
+	if rec.ForPlatform(runtime.GOOS, "amd64") || !rec.ForPlatform(runtime.GOOS, "arm64") {
+		t.Error("arch list not honoured")
+	}
+	// The os is signed: changing it after signing breaks the signature.
+	r := newRig(t)
+	signed := encode(t, webRecipe(1))
+	sig := string(sshsigtest.Sign(r.key, Namespace, signed))
+	moved := strings.Replace(string(signed), `"os":"`+runtime.GOOS+`"`, `"os":"`+otherOS()+`"`, 1)
+	if moved == string(signed) {
+		t.Fatal("os not in the recipe bytes")
+	}
+	_, rerr := r.engine(nil).Apply(context.Background(), Request{Seq: 1, Args: r.argsSig([]byte(moved), sig, goodValues)}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeBadSig)
 }
 
 func encode(t *testing.T, r *Recipe) []byte {
@@ -487,6 +553,45 @@ func TestRefusals(t *testing.T) {
 			rec.Class = "mini"
 			return r.args(encode(r.t, rec), goodValues)
 		}, proto.RecipeWrongClass},
+		{"wrong os", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.OS = otherOS()
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeWrongPlatform},
+		{"wrong arch", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.Arch = []string{otherArch()}
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeWrongPlatform},
+		{"right arch, wrong os", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.OS, rec.Arch = otherOS(), []string{runtime.GOARCH}
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeWrongPlatform},
+		{"missing os", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.OS = ""
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeBadRecipe},
+		{"unknown os", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.OS = "macos"
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeBadRecipe},
+		{"empty arch list", func(r *rig) json.RawMessage {
+			rec := strings.Replace(string(encode(r.t, webRecipe(1))), `"format":1`, `"format":1,"arch":[]`, 1)
+			return r.args([]byte(rec), goodValues)
+		}, proto.RecipeBadRecipe},
+		{"unknown arch", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.Arch = []string{runtime.GOARCH, "x86_64"}
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeBadRecipe},
+		{"repeated arch", func(r *rig) json.RawMessage {
+			rec := webRecipe(1)
+			rec.Arch = []string{runtime.GOARCH, runtime.GOARCH}
+			return r.args(encode(r.t, rec), goodValues)
+		}, proto.RecipeBadRecipe},
 		{"unknown recipe field", func(r *rig) json.RawMessage {
 			rec := strings.Replace(string(encode(r.t, webRecipe(1))), `"format":1`, `"format":1,"run":"sh"`, 1)
 			return r.args([]byte(rec), goodValues)
@@ -655,6 +760,10 @@ func TestSeqSpentOnlyWhenSigned(t *testing.T) {
 	e := r.engine(nil)
 	other := webRecipe(1)
 	other.Class = "cpu"
+	wrongOS := webRecipe(1)
+	wrongOS.OS = otherOS()
+	wrongArch := webRecipe(1)
+	wrongArch.Arch = []string{otherArch()}
 	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
 	rec := encode(t, webRecipe(1))
 	for name, tc := range map[string]struct {
@@ -667,6 +776,8 @@ func TestSeqSpentOnlyWhenSigned(t *testing.T) {
 		"other bytes": {r.argsSig(rec, string(sshsigtest.Sign(r.key, Namespace, []byte("{}"))), goodValues), proto.RecipeBadSig},
 		"not recipe":  {r.args([]byte(`{"format":99}`), goodValues), proto.RecipeBadRecipe},
 		"other class": {r.args(encode(t, other), goodValues), proto.RecipeWrongClass},
+		"other os":    {r.args(encode(t, wrongOS), goodValues), proto.RecipeWrongPlatform},
+		"other arch":  {r.args(encode(t, wrongArch), goodValues), proto.RecipeWrongPlatform},
 	} {
 		_, rerr := e.Apply(context.Background(), Request{Seq: math.MaxInt64, Args: tc.args}, nil)
 		refusedWith(t, rerr, proto.ErrCodeRefused, tc.want)

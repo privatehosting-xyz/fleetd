@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sync"
 	"time"
 
@@ -187,7 +188,12 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	if r.Class != e.cfg.Class {
 		return nil, refuse(proto.RecipeWrongClass)
 	}
-	// Only a recipe the owner signed for this class spends a seq, so a server without one cannot
+	// The platform is the one this daemon was built for, never one the machine reports, so a
+	// recipe written for Linux is never run on another system whatever the facts say.
+	if !r.ForPlatform(runtime.GOOS, runtime.GOARCH) {
+		return nil, refuse(proto.RecipeWrongPlatform)
+	}
+	// Only a recipe the owner signed for this class and platform spends a seq, so a server without one cannot
 	// move the seq at all. The seq is then stored before anything else is looked at, so the
 	// command is used at most once even if it is refused below. A seq may rise by at most
 	// MaxSeqStep, so a server holding a signed recipe cannot push the seq to the top in one go and

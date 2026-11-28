@@ -378,9 +378,26 @@ func TestEnroll(t *testing.T) {
 	if err := VerifyEnrollRequest(h, ch, c.URL, codePub, r4); err == nil {
 		t.Error("duplicate key in facts accepted")
 	}
-	// The name must carry the class, and role and class must be well formed.
-	if _, err := SignEnrolled(ik, h, ch, r, "m1", "worker0", "desk", "server"); err == nil {
-		t.Error("name without class prefix signed")
+	// Name and class are independent: a name need not start with the class. Each must be well
+	// formed.
+	for _, name := range []string{"worker0", "box3", "node7"} {
+		e2, err := SignEnrolled(ik, h, ch, r, "m1", name, "inference", "server")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := VerifyEnrolled(ipub, h, ch, r, e2); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for _, name := range []string{"", "Box", "-x", "a b", strings.Repeat("a", 64)} {
+		if _, err := SignEnrolled(ik, h, ch, r, "m1", name, "desk", "server"); err == nil {
+			t.Errorf("name %q signed", name)
+		}
+	}
+	for _, class := range []string{"", "Desk", "a-b", strings.Repeat("a", 17)} {
+		if _, err := SignEnrolled(ik, h, ch, r, "m1", "desk0", class, "server"); err == nil {
+			t.Errorf("class %q signed", class)
+		}
 	}
 	for _, role := range []string{"", "GPU", "-x", "x-", "a b", strings.Repeat("a", 33)} {
 		if _, err := SignEnrolled(ik, h, ch, r, "m1", "desk0", "desk", role); err == nil {

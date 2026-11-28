@@ -77,6 +77,21 @@ func (c *Collector) collectOS(ctx context.Context, f *proto.Facts, fail func(str
 	} else if !errors.Is(err, ErrNotFound) {
 		fail(ErrGPU)
 	}
+	// Apple silicon has one GPU, sharing the machine's memory up to the wired limit. An Intel
+	// Mac's GPU has its own memory, reported by system_profiler as its VRAM.
+	if runtime.GOARCH == "arm64" && len(f.GPUs) > 0 {
+		if limit, err := unix.SysctlUint32("iogpu.wired_limit_mb"); err == nil {
+			if mb := AppleUsableMB(limit, f.Memory.Total); mb > 0 {
+				for i := range f.GPUs {
+					f.GPUs[i].UsableMB = mb
+				}
+			}
+		}
+	} else {
+		for i := range f.GPUs {
+			f.GPUs[i].UsableMB = f.GPUs[i].MemoryMB
+		}
+	}
 }
 
 func (c *Collector) disk(mount string) proto.Disk {

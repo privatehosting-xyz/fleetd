@@ -266,7 +266,7 @@ func VerifyEnrollRequest(h EnrollHello, ch EnrollChallenge, codeURL string, code
 }
 
 // Enrolled tells the daemon its machine id, name, class and role, all assigned by Fleet from the
-// code. Sig is the identity key's signature over them, the exchange and the machine key.
+// code. Name and class are independent: a machine named "box3" may be of class "inference". Sig is the identity key's signature over them, the exchange and the machine key.
 type Enrolled struct {
 	Machine string `json:"machine"`
 	Name    string `json:"name"`
@@ -304,8 +304,8 @@ func (e Enrolled) check() error {
 		return errors.New("enrolled: bad class")
 	case !ValidRole(e.Role):
 		return errors.New("enrolled: bad role")
-	case !ValidName(e.Name) || !strings.HasPrefix(e.Name, e.Class):
-		return errors.New("enrolled: name must start with the class")
+	case !ValidName(e.Name):
+		return errors.New("enrolled: bad name")
 	}
 	return nil
 }

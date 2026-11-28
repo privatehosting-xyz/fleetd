@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -74,6 +73,7 @@ type code struct {
 	pub     ed25519.PublicKey // the fake, like Fleet, keeps only the code id and this, never the secret
 	class   string
 	role    string
+	name    string // the name the machine is given; "" for <class><n>
 }
 
 // New starts a fake on loopback with TLS.
@@ -168,13 +168,23 @@ func (s *Server) NewCode(class, role string, ttl time.Duration) proto.Code {
 // NewCodeAt issues a code under url, as Fleet does when it is reached at more than one address.
 // Enrollment with the code checks against the URL it was issued under.
 func (s *Server) NewCodeAt(url, class, role string, ttl time.Duration) proto.Code {
+	return s.newCode(url, "", class, role, ttl)
+}
+
+// NewNamedCode issues a code whose machine is given name, which need not have anything to do with
+// its class, as in Fleet.
+func (s *Server) NewNamedCode(name, class, role string, ttl time.Duration) proto.Code {
+	return s.newCode(s.publicURL(), name, class, role, ttl)
+}
+
+func (s *Server) newCode(url, name, class, role string, ttl time.Duration) proto.Code {
 	secret := make([]byte, proto.SecretSize)
 	if _, err := rand.Read(secret); err != nil {
 		panic(err)
 	}
 	id, pub := proto.EnrollVerifier(secret)
 	s.mu.Lock()
-	s.codes[hex.EncodeToString(id)] = &code{expires: s.Now().Add(ttl), url: url, pub: pub, class: class, role: role}
+	s.codes[hex.EncodeToString(id)] = &code{expires: s.Now().Add(ttl), url: url, pub: pub, class: class, role: role, name: name}
 	s.mu.Unlock()
 	return proto.Code{URL: url, Fingerprint: proto.Fingerprint(s.IdentityPub()), Secret: secret}
 }
@@ -509,7 +519,10 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	default:
 		cd.used = true
 		cd.key = ed25519.PublicKey(req.MachineKey)
-		name := cd.class + strconv.Itoa(s.countClassLocked(cd.class))
+		name := cd.name
+		if name == "" {
+			name = cd.class + strconv.Itoa(s.countClassLocked(cd.class))
+		}
 		mach = s.addLocked(name, cd.class, cd.key)
 		mach.Role = cd.role
 		mach.Facts = req.Facts
@@ -535,7 +548,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) countClassLocked(class string) int {
 	n := 0
 	for _, m := range s.machines {
-		if strings.HasPrefix(m.Name, class) && m.Class == class {
+		if m.Class == class {
 			n++
 		}
 	}
