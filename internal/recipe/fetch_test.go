@@ -98,6 +98,30 @@ func (b *blobServer) serve(w http.ResponseWriter, req *http.Request) {
 	case p == "/short":
 		w.Write(blob[:len(blob)/2])
 		w.(http.Flusher).Flush()
+	case p == "/stall":
+		// Half the file, then nothing until the client gives up.
+		w.Header().Set("Content-Length", strconv.Itoa(len(blob)))
+		w.Write(blob[:len(blob)/2])
+		w.(http.Flusher).Flush()
+		select {
+		case <-req.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	case p == "/slow":
+		// The whole file in 20 pieces, 100ms apart: slow, but never stalled.
+		w.Header().Set("Content-Length", strconv.Itoa(len(blob)))
+		step := (len(blob) + 19) / 20
+		for i := 0; i < len(blob); i += step {
+			if _, err := w.Write(blob[i:min(i+step, len(blob))]); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-req.Context().Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
 	case p == "/endless":
 		// No length, and more than any recipe here asks for; the client must stop by itself.
 		chunk := bytes.Repeat([]byte("x"), 64<<10)

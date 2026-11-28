@@ -60,7 +60,8 @@ type Config struct {
 
 	// Recipes applies recipe.apply commands. Nil means the daemon does not know the action.
 	Recipes *recipe.Engine
-	// ApplyTimeout bounds one recipe.apply; default 15m. A step that has started is let finish.
+	// ApplyTimeout bounds one recipe.apply; default 15m. A step that has started is let finish,
+	// and each file.fetch step of the recipe adds its own bound (see recipe.Request).
 	ApplyTimeout time.Duration
 }
 
@@ -554,9 +555,9 @@ func (s *session) runCommand(ctx context.Context, cmd proto.Command) {
 	var data json.RawMessage
 	var rerr *proto.ResultError
 	if proto.ActionRef(cmd.Action, cmd.Version) == refRecipeApply && s.a.cfg.Recipes != nil {
-		actx, cancel := context.WithTimeout(ctx, s.a.cfg.ApplyTimeout)
-		data, rerr = s.applyRecipe(actx, cmd)
-		cancel()
+		// The engine bounds the apply itself: ApplyTimeout, plus what the recipe's file.fetch
+		// steps need for the sizes the owner signed.
+		data, rerr = s.applyRecipe(ctx, cmd)
 	} else {
 		actx, cancel := context.WithTimeout(ctx, s.a.cfg.ActionTimeout)
 		data, rerr = s.a.do(actx, cmd)
@@ -588,7 +589,7 @@ func (s *session) applyRecipe(ctx context.Context, cmd proto.Command) (json.RawM
 			s.a.cfg.Logger.Warn("sending recipe step", "id", cmd.ID, "err", err)
 		}
 	}
-	return s.a.cfg.Recipes.Apply(ctx, recipe.Request{Seq: cmd.Seq, Args: cmd.Args}, report)
+	return s.a.cfg.Recipes.Apply(ctx, recipe.Request{Seq: cmd.Seq, Args: cmd.Args, Timeout: s.a.cfg.ApplyTimeout}, report)
 }
 
 // resultRoom leaves space in a message for the envelope and signature around the data.

@@ -86,6 +86,10 @@ func (r *runState) unpack(ctx context.Context, f *FetchSpec, sum [32]byte) (bool
 	}
 	defer arch.Close()
 
+	// The new tree sits beside the old one until the swap, so its whole declared size must fit.
+	if err := checkFree(r.e.cfg.freeSpace, dir, u.MaxBytes); err != nil {
+		return false, err
+	}
 	t.at("unpack-start")
 	if err := unix.Mkdirat(dir, tmp, 0o700); err != nil {
 		return false, errIO

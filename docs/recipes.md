@@ -267,8 +267,11 @@ The download:
   temporary file is removed and the file already at the path is left as it was.
 - A file that matches is moded and owned (mode first, then owner), synced and renamed over the
   path, and the directory is synced.
-- The step runs under the step deadline (two minutes by default). A download cut off by it fails
-  with `timeout` and its temporary file is removed, so the next apply starts that file again.
+- The step has its own deadline instead of the two-minute one: two minutes plus `size` at
+  1 MiB/s, plus, with `unpack`, `size` and `max_bytes` together at 4 MiB/s, and never more than
+  24 hours. A download that receives nothing for 60 seconds fails with `timeout` at once. A
+  download cut off either way fails with `timeout` and its temporary file is removed, so the next
+  apply starts that file again.
 - When the file at the path already has the pinned size and hash, nothing is downloaded. The
   daemon records a fingerprint of the file it wrote (device, inode, change time, size, mode, owner
   and hash); while the file still has it, the file is not read again. Otherwise the whole file is
@@ -277,6 +280,8 @@ The download:
 The unpack runs only once the file at the path has matched its hash, and hashes the archive again
 as it opens it:
 
+- The free space of the file system that holds `dir` is checked against `max_bytes` first
+  (`no_space`).
 - The archive is unpacked into `.<dir>.fleet-unpack`, a new directory beside `dir`. Every entry
   is created with `openat`-style calls relative to it, never following a link.
 - Refused with `bad_archive`: an absolute name, a name with a `.` or `..` component, hard links,
@@ -351,8 +356,11 @@ holds; otherwise it is `unchanged`:
 - the unit is not active.
 
 Commands are run with a fixed environment (`PATH`, `LC_ALL=C`, no pager, no colour), from `/`,
-with every name after `--`. Each step has its own deadline, two minutes by default, and is not cut
-off when the session ends; the apply stops between steps with `interrupted` instead.
+with every name after `--`. Each step has its own deadline, two minutes by default (a
+`file.fetch` step's is set by its sizes, above), and is not cut off when the session ends; the
+apply stops between steps with `interrupted` instead. The apply as a whole stops between steps with
+`interrupted` once it has run 15 minutes plus the deadline of each `file.fetch` step in the
+recipe, so the sizes a recipe signs decide how long it may run.
 
 ## State and crash safety
 
@@ -379,8 +387,11 @@ lost.
 `file.fetch` leaves `.<name>.fleet-fetch` files and `.<dir>.fleet-unpack` directories only while
 it runs. One a killed daemon leaves behind is removed at the next start of the daemon and at the
 start of the next apply, for every path the recipe state names, and before each download or unpack
-of its path. A temporary left by a crash during the very first fetch of a path, before the state
-names it, is removed by the next apply of that step.
+of its path. At start the daemon also looks for them anywhere below `/opt/fleet/<recipe>/` of every
+recipe in the state, so one left by a crash during the very first fetch of a path, before the state
+names it, is removed too (the recipe is in the state before its first step runs). That search
+enters only directories owned by root and not writable by group or others, never through a link,
+does not enter the unpacked trees the state names, and stops after 65536 names.
 
 ## Wire messages
 

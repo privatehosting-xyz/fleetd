@@ -88,7 +88,8 @@ func (r *runState) fetch(ctx context.Context, f *FetchSpec) (bool, string, error
 		return false, "", errSystem
 	}
 	want := fileState{mode: mode, uid: owner.UID, gid: owner.GID, size: f.Size, ctx: ctx, known: r.files[f.Path]}
-	changed, fp, err := r.tree.fetch(ctx, r.e.fetchClient(), r.e.cfg.freeSpace, f.URL, f.Path, fixed, want, [32]byte(sum))
+	changed, fp, err := r.tree.fetch(ctx, r.e.fetchClient(), r.e.cfg.freeSpace, r.e.cfg.fetchStall, f.URL, f.Path, fixed,
+		want, [32]byte(sum))
 	if err != nil {
 		return false, "", err
 	}
@@ -109,8 +110,8 @@ func (r *runState) fetch(ctx context.Context, f *FetchSpec) (bool, string, error
 // fetch makes p the file pinned by want and sum, downloading it from url to a temporary file in
 // p's directory first when it is not already there. It returns whether it changed anything and the
 // file's fingerprint.
-func (t *fileTree) fetch(ctx context.Context, c *http.Client, free func(int) (uint64, error), url, p string, fixed int,
-	want fileState, sum [32]byte) (bool, string, error) {
+func (t *fileTree) fetch(ctx context.Context, c *http.Client, free func(int) (uint64, error), stall time.Duration,
+	url, p string, fixed int, want fileState, sum [32]byte) (bool, string, error) {
 	dir, name, made, err := t.walkParent(p, fixed, true)
 	if err != nil {
 		return false, "", err
@@ -134,26 +135,35 @@ func (t *fileTree) fetch(ctx context.Context, c *http.Client, free func(int) (ui
 	if fp != "" {
 		return made, fp, nil
 	}
-	if free == nil {
-		free = freeSpace
+	if err := checkFree(free, dir, want.size); err != nil {
+		return false, "", err
 	}
-	if n, err := free(dir); err != nil {
-		return false, "", errIO
-	} else if n < uint64(want.size) {
-		return false, "", errNoSpace
-	}
-	fp, err = t.download(ctx, c, dir, name, url, want, sum)
+	fp, err = t.download(ctx, c, stall, dir, name, url, want, sum)
 	if err != nil {
 		return false, "", err
 	}
 	return true, fp, nil
 }
 
+// checkFree fails with errNoSpace when the file system of dir has less than n bytes free.
+func checkFree(free func(int) (uint64, error), dir int, n int64) error {
+	if free == nil {
+		free = freeSpace
+	}
+	if got, err := free(dir); err != nil {
+		return errIO
+	} else if got < uint64(n) {
+		return errNoSpace
+	}
+	return nil
+}
+
 // download writes the file at url to a temporary name in dir, checks its size and hash over the
 // whole file, sets its mode and owner and renames it over name. On any failure the temporary
-// file is removed and name is left as it was.
-func (t *fileTree) download(ctx context.Context, c *http.Client, dir int, name, url string, want fileState,
-	sum [32]byte) (string, error) {
+// file is removed and name is left as it was. A download that receives no byte for stall fails
+// with errTimeout, however much of the step's deadline is left.
+func (t *fileTree) download(ctx context.Context, c *http.Client, stall time.Duration, dir int, name, url string,
+	want fileState, sum [32]byte) (string, error) {
 	tmp := fetchTemp(name)
 	fd, err := unix.Openat(dir, tmp, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
@@ -169,7 +179,11 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, dir int, name, 
 	}()
 	t.at("fetch-open")
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := time.AfterFunc(stall, cancel)
+	defer timer.Stop()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", errDownload
 	}
@@ -177,6 +191,9 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, dir int, name, 
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := c.Do(req)
 	if err != nil {
+		if rctx.Err() != nil {
+			return "", errTimeout
+		}
 		return "", errDownload
 	}
 	defer resp.Body.Close()
@@ -192,7 +209,8 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, dir int, name, 
 	// At most one byte more than the recipe says is read, so a server that sends more is caught
 	// without filling the disk.
 	h := sha256.New()
-	n, err := copyTo(io.MultiWriter(f, h), io.LimitReader(ctxReader{ctx, resp.Body}, want.size+1))
+	body := stallReader{r: ctxReader{rctx, resp.Body}, timer: timer, stall: stall}
+	n, err := copyTo(io.MultiWriter(f, h), io.LimitReader(body, want.size+1))
 	if err != nil {
 		return "", err
 	}
@@ -220,6 +238,21 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, dir int, name, 
 		return "", errIO
 	}
 	return fingerprint(&st, sum), nil
+}
+
+// stallReader restarts timer, which cancels the download, each time a read returns bytes.
+type stallReader struct {
+	r     io.Reader
+	timer *time.Timer
+	stall time.Duration
+}
+
+func (s stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.timer.Reset(s.stall)
+	}
+	return n, err
 }
 
 // copyTo copies src to dst, telling a read failure (errDownload) from a write one (errIO).
@@ -275,5 +308,77 @@ func (t *fileTree) sweep(paths map[string]string, log interface{ Warn(string, ..
 			log.Warn("recipe: unpacked tree left behind", "path", p, "err", err)
 		}
 		unix.Close(dir)
+	}
+}
+
+// Limits of the start-up sweep of one recipe's directory.
+const (
+	sweepMaxDepth   = 16 // a recipe path has at most 16 components
+	sweepMaxEntries = 1 << 16
+)
+
+// sweepRecipe removes every download and unpacked tree a crash left anywhere below
+// /opt/fleet/<recipe>/, including beside a path the recipe state does not name yet (a crash in the
+// first fetch of a file). Only directories put would write in are entered: owned by DirUID, not
+// writable by group or others, and never through a link. The trees in skip (the unpacked
+// directories the state names) are not entered, so the sweep reads only the recipe's own
+// directories, and it stops after sweepMaxEntries names.
+func (t *fileTree) sweepRecipe(recipe string, skip map[string]string, log interface{ Warn(string, ...any) }) {
+	dir, _, _, err := t.walkParent(rootOpt+"/"+recipe+"/x", 0, false)
+	if err != nil {
+		return
+	}
+	left := sweepMaxEntries
+	t.sweepDir(dir, rootOpt+"/"+recipe, 0, skip, &left, log)
+	unix.Close(dir)
+	if left <= 0 {
+		log.Warn("recipe: start-up sweep stopped early", "recipe", recipe)
+	}
+}
+
+// sweepDir sweeps dir, which is path, and the directories below it; it closes nothing it was given.
+func (t *fileTree) sweepDir(dir int, path string, depth int, skip map[string]string, left *int,
+	log interface{ Warn(string, ...any) }) {
+	fd, err := unix.Dup(dir)
+	if err != nil {
+		return
+	}
+	d := os.NewFile(uintptr(fd), path)
+	defer d.Close()
+	for *left > 0 {
+		names, err := d.Readdirnames(256)
+		for _, n := range names {
+			if *left--; *left < 0 {
+				return
+			}
+			var st unix.Stat_t
+			if unix.Fstatat(dir, n, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+				continue
+			}
+			isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
+			switch {
+			case strings.HasPrefix(n, ".") && strings.HasSuffix(n, ".fleet-fetch") && !isDir:
+				if err := unix.Unlinkat(dir, n, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+					log.Warn("recipe: download left behind", "path", path+"/"+n, "err", err)
+				}
+			case strings.HasPrefix(n, ".") && strings.HasSuffix(n, ".fleet-unpack"):
+				if err := removeTree(dir, n, 0); err != nil {
+					log.Warn("recipe: unpacked tree left behind", "path", path+"/"+n, "err", err)
+				}
+			case isDir && depth+1 < sweepMaxDepth:
+				if _, ok := skip[path+"/"+n]; ok {
+					continue
+				}
+				sub, _, err := t.openDir(dir, n, false)
+				if err != nil {
+					continue // not a directory put would write in
+				}
+				t.sweepDir(sub, path+"/"+n, depth+1, skip, left, log)
+				unix.Close(sub)
+			}
+		}
+		if err != nil {
+			return
+		}
 	}
 }

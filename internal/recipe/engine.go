@@ -49,7 +49,8 @@ type Config struct {
 	Root string
 	// LockPath is the file locked while an apply runs.
 	LockPath string
-	// StepTimeout bounds one step; default 2 minutes.
+	// StepTimeout bounds one step; default 2 minutes. A file.fetch step gets more, from the sizes
+	// it declares (see stepTimeout).
 	StepTimeout time.Duration
 	Logger      *slog.Logger
 
@@ -60,7 +61,21 @@ type Config struct {
 	fetchRoots  *x509.CertPool
 	dialControl func(network, address string, c syscall.RawConn) error
 	freeSpace   func(fd int) (uint64, error)
+	// In tests: the slowest download and unpack rates a file.fetch step is given time for, and
+	// how long a download may receive nothing (zero: the defaults below).
+	fetchRate, unpackRate int64
+	fetchStall            time.Duration
 }
+
+// Bounds of a file.fetch step. It is given StepTimeout, plus its declared size at fetchMinRate,
+// plus, with unpack, the archive and its declared unpacked bytes at unpackMinRate, at most
+// fetchMaxStep in all. A download that receives nothing for fetchStallTimeout fails sooner.
+const (
+	fetchMinRate      = 1 << 20 // bytes a second: 8 Mbit/s
+	unpackMinRate     = 4 << 20
+	fetchMaxStep      = 24 * time.Hour
+	fetchStallTimeout = 60 * time.Second
+)
 
 // Engine applies recipes, one at a time.
 type Engine struct {
@@ -79,6 +94,15 @@ func NewEngine(cfg Config) *Engine {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
+	if cfg.fetchRate <= 0 {
+		cfg.fetchRate = fetchMinRate
+	}
+	if cfg.unpackRate <= 0 {
+		cfg.unpackRate = unpackMinRate
+	}
+	if cfg.fetchStall <= 0 {
+		cfg.fetchStall = fetchStallTimeout
+	}
 	return &Engine{cfg: cfg}
 }
 
@@ -95,6 +119,29 @@ func (e *Engine) supported() bool {
 type Request struct {
 	Seq  int64
 	Args json.RawMessage
+	// Timeout bounds the apply, checked between steps; a step that has started is let finish.
+	// Each file.fetch step of the recipe adds its own bound (stepTimeout) to it, so the time an
+	// apply may take follows the sizes the owner signed. Zero means no bound.
+	Timeout time.Duration
+}
+
+// stepTimeout is the deadline of step s: StepTimeout, or for a file.fetch step the time its
+// declared sizes take at the slowest rates it is given time for, capped at fetchMaxStep.
+func (e *Engine) stepTimeout(s Step) time.Duration {
+	f := s.Fetch
+	if s.Action != ActFileFetch || f == nil {
+		return e.cfg.StepTimeout
+	}
+	d := e.cfg.StepTimeout + atRate(f.Size, e.cfg.fetchRate)
+	if f.Unpack != nil {
+		d += atRate(f.Size+f.Unpack.MaxBytes, e.cfg.unpackRate)
+	}
+	return min(d, fetchMaxStep)
+}
+
+// atRate is how long n bytes take at rate bytes a second, rounded up to a whole second.
+func atRate(n, rate int64) time.Duration {
+	return time.Duration((n+rate-1)/rate) * time.Second
 }
 
 // Report is told about each step as it finishes.
@@ -143,6 +190,7 @@ func (e *Engine) at(point string) {
 // any point, converges on the same result.
 func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.RawMessage, *proto.ResultError) {
 	log := e.cfg.Logger
+	start := time.Now()
 	// Nothing is read or written, and no seq is spent, where an apply could not succeed.
 	if !e.supported() {
 		return nil, refuse(proto.RecipeUnsupported)
@@ -268,8 +316,18 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	// Downloads and unpacked trees a crash or a failed run left beside this recipe's files go
 	// first. Each file.fetch step also removes its own before it starts.
 	run.tree.sweep(prev.Files, log)
+	// The apply's bound grows by each file.fetch step's own, from the sizes the owner signed.
+	var deadline time.Time
+	if req.Timeout > 0 {
+		deadline = start.Add(req.Timeout)
+		for _, s := range r.Steps {
+			if s.Action == ActFileFetch {
+				deadline = deadline.Add(e.stepTimeout(s))
+			}
+		}
+	}
 	for i, s := range r.Steps {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !deadline.IsZero() && time.Now().After(deadline) {
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
 		}
 		e.at("step")
@@ -279,7 +337,7 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		}
 		// A step is not cut off when the session ends: stopping a change half way helps nothing.
 		// It has its own deadline instead.
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.stepTimeout(s))
 		status := run.step(sctx, i, s, plan[i])
 		cancel()
 		res.Steps = append(res.Steps, status)
@@ -337,8 +395,9 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 }
 
 // Cleanup removes the downloads and unpacked trees that a crash left beside the files of every
-// recipe in the state file. The daemon calls it once at start, before it takes commands; the next
-// apply of a recipe removes them as well.
+// recipe in the state file, and anywhere below each one's /opt/fleet/<recipe>/ (see sweepRecipe),
+// which covers a crash in the first fetch of a file. The daemon calls it once at start, before it
+// takes commands; the next apply of a recipe removes the ones beside its files as well.
 func (e *Engine) Cleanup() {
 	if !e.supported() {
 		return
@@ -363,8 +422,9 @@ func (e *Engine) Cleanup() {
 	// follow, and only of names this package makes, so the account snapshot is not needed.
 	uid, gid := os.Geteuid(), os.Getegid()
 	t := &fileTree{Root: e.cfg.Root, DirUID: uid, DirGID: gid, hook: e.cfg.hook}
-	for _, rs := range st.Recipes {
+	for name, rs := range st.Recipes {
 		t.sweep(rs.Files, log)
+		t.sweepRecipe(name, rs.Files, log)
 	}
 }
 
