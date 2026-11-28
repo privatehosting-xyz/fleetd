@@ -1149,7 +1149,7 @@ func TestHostSystem(t *testing.T) {
 		t.Fatal("unit state misread")
 	}
 	want := []string{
-		"/usr/sbin/useradd --system --user-group --no-create-home --home-dir /var/lib/fleet/db --shell /usr/sbin/nologin -- fleet-db",
+		"/usr/sbin/useradd --system --user-group --no-create-home --no-log-init --home-dir /var/lib/fleet/db --shell /usr/sbin/nologin -- fleet-db",
 		"/usr/bin/systemctl daemon-reload",
 		"/usr/bin/systemctl is-enabled -- fleet-db.service",
 		"/usr/bin/systemctl enable -- fleet-db.service",

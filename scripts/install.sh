@@ -18,6 +18,11 @@
 # platform is not one fleetd supports, or if no hash is given for this platform. It never takes the
 # enrollment code as an argument, where other users could see it.
 #
+# To upgrade a Linux machine that is already enrolled, give no code: `< /dev/null`. fleetd install
+# then keeps the machine key, the enrollment and the policy, replaces the binary and the unit, and
+# moves a state directory an older install left to its daemon user over to root. --mount and
+# --service cannot be given to an upgrade.
+#
 # FLEETD_RELEASES_URL replaces the releases base (default
 # https://github.com/privatehosting-xyz/fleetd/releases). It must be https; the tests use file://.
 set -eu

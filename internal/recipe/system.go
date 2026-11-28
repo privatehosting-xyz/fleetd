@@ -183,8 +183,10 @@ func (s *hostSystem) mustRun(ctx context.Context, argv ...string) error {
 	return nil
 }
 
+// CreateAccount runs useradd with --no-log-init: the daemon's sandbox keeps /var/log read-only,
+// and the lastlog and faillog entries are not needed for an account with no login.
 func (s *hostSystem) CreateAccount(ctx context.Context, name, home string) error {
-	return s.mustRun(ctx, s.useradd, "--system", "--user-group", "--no-create-home",
+	return s.mustRun(ctx, s.useradd, "--system", "--user-group", "--no-create-home", "--no-log-init",
 		"--home-dir", home, "--shell", s.nologin, "--", name)
 }
 

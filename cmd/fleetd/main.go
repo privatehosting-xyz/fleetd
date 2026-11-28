@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -69,6 +70,8 @@ type env struct {
 	openSelf func() (*os.File, error)
 	// getenv reads the environment; nil means os.Getenv.
 	getenv func(string) string
+	// readProc reads a file of /proc/self ("status", "mountinfo"); nil means the real one.
+	readProc func(name string) ([]byte, error)
 }
 
 func (e *env) facts(ctx context.Context, req facts.Request) proto.Facts {
@@ -191,14 +194,23 @@ func (e *env) run(ctx context.Context, args []string) int {
 		}
 		return e.fail(exitConfig, format, args...)
 	}
-	if e.geteuid() == 0 {
+	// On Linux the daemon is the systemd service, which runs as root so recipes can change the
+	// machine; started as anyone else it would only refuse every recipe, so it does not start. The
+	// macOS daemon runs as its own user and never as root.
+	root := e.geteuid() == 0
+	switch {
+	case e.goos == "linux" && !root:
+		return configErr("fleetd run must run as root, as its systemd unit runs it")
+	case e.goos != "linux" && root:
 		return configErr("fleetd run does not run as root; the service runs it as its own user")
 	}
 	pol, err := e.loadPolicy(policyFile)
 	if err != nil {
 		return configErr("%v", err)
 	}
-	dir := state.Dir{Path: stateDir, SkipModeCheck: e.skipModeCheck}
+	// As root, every state file must be root's: one left by the daemon user of an older install
+	// is moved to root by fleetd install, not trusted here.
+	dir := state.Dir{Path: stateDir, SkipModeCheck: e.skipModeCheck, RootOwned: root && !e.skipOwnerCheck}
 	key, enr, err := dir.Load()
 	if errors.Is(err, state.ErrRemoved) {
 		// Exit 0 so the service manager does not start it again.
@@ -219,6 +231,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
 		Facts: func(ctx context.Context) proto.Facts {
 			f := e.facts(ctx, req)
+			f.Privileged = root
 			f.Sandbox = sandbox
 			return f
 		},
@@ -250,18 +263,90 @@ func (e *env) run(ctx context.Context, args []string) int {
 	return exitOK
 }
 
-// sandbox is the systemd sandbox the unit says the daemon runs under, or "" when it says nothing
-// fleetd knows (on macOS, or when started by hand).
+// sandbox is the systemd sandbox the daemon runs under: what the unit says, once the restrictions
+// it names are seen in force in /proc. It is "" on macOS, when the unit says nothing fleetd knows
+// (started by hand) or when /proc does not bear the unit out.
 func (e *env) sandbox() string {
+	if e.goos != "linux" {
+		return ""
+	}
 	get := e.getenv
 	if get == nil {
 		get = os.Getenv
 	}
-	switch s := get("FLEETD_SANDBOX"); s {
-	case proto.SandboxFull, proto.SandboxMinimal:
-		return s
+	read := e.readProc
+	if read == nil {
+		read = func(name string) ([]byte, error) { return os.ReadFile("/proc/self/" + name) }
+	}
+	claimed := get("FLEETD_SANDBOX")
+	if claimed != proto.SandboxFull && claimed != proto.SandboxMinimal {
+		return ""
+	}
+	status, err := read("status")
+	if err != nil {
+		return ""
+	}
+	var mountinfo []byte
+	if claimed == proto.SandboxFull {
+		if mountinfo, err = read("mountinfo"); err != nil {
+			return ""
+		}
+	}
+	return verifySandbox(claimed, status, mountinfo)
+}
+
+// sandboxCaps are the capabilities the unit leaves in the bounding set: CAP_CHOWN (0),
+// CAP_DAC_OVERRIDE (1) and CAP_FOWNER (3).
+const sandboxCaps = 1<<0 | 1<<1 | 1<<3
+
+// verifySandbox returns claimed if /proc/self/status (and, for the full sandbox, mountinfo) show
+// its restrictions in force, and "" if not. Both levels have no_new_privs set, a seccomp filter
+// and no capability outside sandboxCaps in the bounding set; the full one also has / mounted
+// read-only, as ProtectSystem=strict does.
+func verifySandbox(claimed string, status, mountinfo []byte) string {
+	nnp, seccomp, capsOK := false, false, false
+	for _, line := range strings.Split(string(status), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "NoNewPrivs":
+			nnp = v == "1"
+		case "Seccomp":
+			seccomp = v == "2"
+		case "CapBnd":
+			bnd, err := strconv.ParseUint(v, 16, 64)
+			capsOK = err == nil && bnd&^sandboxCaps == 0
+		}
+	}
+	if !nnp || !seccomp || !capsOK {
+		return ""
+	}
+	switch claimed {
+	case proto.SandboxMinimal:
+		return claimed
+	case proto.SandboxFull:
+		if rootReadOnly(mountinfo) {
+			return claimed
+		}
 	}
 	return ""
+}
+
+// rootReadOnly reports whether the last mount of / in a mountinfo file, the one in effect, is
+// read-only. Each line is: id parent major:minor root mountpoint options ...
+func rootReadOnly(mountinfo []byte) bool {
+	ro := false
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 || f[4] != "/" {
+			continue
+		}
+		ro = slices.Contains(strings.Split(f[5], ","), "ro")
+	}
+	return ro
 }
 
 // readCode reads one enrollment code from standard input. Empty input gives "". When standard

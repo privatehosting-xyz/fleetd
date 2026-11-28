@@ -40,6 +40,9 @@ type Dir struct {
 	Path string
 	// SkipModeCheck turns off the permission checks, for tests on file systems that ignore modes.
 	SkipModeCheck bool
+	// RootOwned refuses any file not owned by root. The Linux daemon, which runs as root, sets it,
+	// so a file left by another user (such as the daemon user of an older install) is never trusted.
+	RootOwned bool
 }
 
 // Enrollment is what enrollment returned, kept in StateFile.
@@ -53,6 +56,19 @@ type Enrollment struct {
 	Identity []byte `json:"identity"` // server identity public key
 	Enrolled int64  `json:"enrolled"` // Unix seconds
 	Removed  bool   `json:"removed,omitempty"`
+}
+
+// ParseEnrollment reads a state file's contents and checks them as Load does. A removed machine
+// parses; its Removed is set.
+func ParseEnrollment(b []byte) (*Enrollment, error) {
+	var e Enrollment
+	if err := proto.UnmarshalStrict(b, &e); err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	if err := e.check(); err != nil {
+		return nil, err
+	}
+	return &e, nil
 }
 
 func (e *Enrollment) check() error {
@@ -73,7 +89,6 @@ func (e *Enrollment) IdentityKey() ed25519.PublicKey { return ed25519.PublicKey(
 // Load returns the machine key and enrollment. It fails with ErrNotEnrolled or ErrRemoved when the
 // daemon should not connect.
 func (d Dir) Load() (ed25519.PrivateKey, *Enrollment, error) {
-	var e Enrollment
 	data, err := d.read(StateFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil, ErrNotEnrolled
@@ -81,10 +96,8 @@ func (d Dir) Load() (ed25519.PrivateKey, *Enrollment, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := proto.UnmarshalStrict(data, &e); err != nil {
-		return nil, nil, fmt.Errorf("state: %w", err)
-	}
-	if err := e.check(); err != nil {
+	e, err := ParseEnrollment(data)
+	if err != nil {
 		return nil, nil, err
 	}
 	if e.Removed {
@@ -94,7 +107,7 @@ func (d Dir) Load() (ed25519.PrivateKey, *Enrollment, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return key, &e, nil
+	return key, e, nil
 }
 
 // PendingKey returns the key for an enrollment in progress, making it the first time. A retry
@@ -200,7 +213,8 @@ func (d Dir) readKey(name string) (ed25519.PrivateKey, error) {
 
 func (d Dir) read(name string) ([]byte, error) {
 	p := filepath.Join(d.Path, name)
-	f, err := os.OpenFile(p, os.O_RDONLY|oNoFollow, 0)
+	// O_NONBLOCK: opening a FIFO put in place of the file returns at once instead of hanging.
+	f, err := os.OpenFile(p, os.O_RDONLY|oNoFollow|oNonBlock, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -211,6 +225,9 @@ func (d Dir) read(name string) ([]byte, error) {
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("state: %s is not a regular file", name)
+	}
+	if d.RootOwned && fileOwner(fi) != 0 {
+		return nil, fmt.Errorf("state: %s is not owned by root; run fleetd install again to move the state to root", name)
 	}
 	if !d.SkipModeCheck && fi.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("state: %s must not be readable by group or others", name)

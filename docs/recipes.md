@@ -6,11 +6,19 @@ recipe to apply and supplies the values the recipe declares. A Fleet server that
 trustworthy can therefore make the daemon do only what the owner signed, with values inside the
 grammar the owner wrote.
 
-Recipes are applied on Linux only, and only by a daemon running as root. This release runs the
-daemon as its own unprivileged user under a systemd sandbox, so no apply can succeed yet: the
-daemon does not offer the action and refuses it with `unsupported` before it reads or writes any
-state, spends any seq or looks at the recipe. Running the daemon as root is a later change. On
-other systems the daemon likewise does not offer the action and refuses it with `unsupported`.
+Recipes are applied on Linux only, by the daemon, which runs there as root under a systemd
+sandbox (see Privilege in the [README](../README.md)). The daemon offers the action only when it
+also has an owner key built in. A build with no owner key, as every build of this repository is,
+does not offer it and refuses every apply with `no_owner_key`, so a Fleet server can make it
+change nothing. On other systems, or on Linux when the daemon is not root, the daemon does not
+offer the action and refuses it with `unsupported`. Either refusal comes before the daemon reads
+or writes any state, spends any seq or looks at the recipe.
+
+The sandbox shapes what a step can reach: files are written under `/etc/fleet`, `/opt/fleet` and
+`/etc/systemd/system/fleet-*`, accounts are made with `useradd --no-create-home --no-log-init`
+(a home under `/var/lib/fleet` is named, never created: that directory is not writable to the
+daemon), and the paths the
+sandbox hides, such as `/home`, `/srv` and `/var/www`, cannot be read or written by any step.
 
 ## Format
 

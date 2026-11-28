@@ -56,7 +56,8 @@ func (b *box) env(stdin string) *env {
 	client := agent.NewHTTPClient(b.srv.Roots(), testguard.Control)
 	return &env{
 		stdin: strings.NewReader(stdin), stdout: &b.out, stderr: &b.errOut, goos: "linux",
-		skipOwnerCheck: true, geteuid: func() int { return 1000 },
+		// The Linux daemon runs as root; skipOwnerCheck stands in for the root-owned files.
+		skipOwnerCheck: true, geteuid: func() int { return 0 },
 		collect:   func(context.Context, facts.Request) proto.Facts { return proto.Facts{Hostname: "box.example.com"} },
 		enrollCfg: func(c *agent.EnrollConfig) { c.HTTPClient = client },
 		agentConfig: func(c *agent.Config) {
@@ -124,6 +125,7 @@ func TestEnrollRunAndRemove(t *testing.T) {
 		}
 		return ""
 	}
+	re.readProc = func(name string) ([]byte, error) { return []byte(sandboxedStatus), nil }
 	go func() { done <- re.main(ctx, b.args("run")) }()
 	sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 	defer scancel()
@@ -132,7 +134,8 @@ func TestEnrollRunAndRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := s.Do(sctx, s.NewCommand(proto.ActionFacts, 1, nil))
-	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") || !strings.Contains(string(r.Result.Data), `"sandbox":"minimal"`) {
+	if err != nil || !r.Result.OK || !strings.Contains(string(r.Result.Data), "box.example.com") || !strings.Contains(string(r.Result.Data), `"sandbox":"minimal"`) ||
+		!strings.Contains(string(r.Result.Data), `"privileged":true`) {
 		t.Fatalf("facts: %v %+v", err, r)
 	}
 
@@ -215,7 +218,9 @@ func TestEnrollRefusesCodeForAnotherServer(t *testing.T) {
 func TestInstallNeedsRootOrDryRun(t *testing.T) {
 	b := newBox(t)
 	code := b.srv.NewCode("worker", "worker-node", time.Hour)
-	if st := b.env(code.String()).main(context.Background(), []string{"install"}); st != exitUsage || !strings.Contains(b.errOut.String(), "root") {
+	e := b.env(code.String())
+	e.geteuid = func() int { return 1000 }
+	if st := e.main(context.Background(), []string{"install"}); st != exitUsage || !strings.Contains(b.errOut.String(), "root") {
 		t.Fatalf("%d %q", st, b.errOut.String())
 	}
 	for _, goos := range []string{"linux", "darwin"} {
@@ -236,24 +241,31 @@ func TestInstallNeedsRootOrDryRun(t *testing.T) {
 	}
 }
 
-func TestRunRefusesRootAndStopsLaunchdRestarts(t *testing.T) {
+func TestRunNeedsRootOnLinuxOnly(t *testing.T) {
 	b := newBox(t)
 	code := b.srv.NewCode("worker", "worker-node", time.Hour)
 	b.writePolicy(code)
 	b.enroll(code)
 
+	// On Linux the daemon is root, as its unit runs it; as anyone else it stops at once.
 	e := b.env("")
-	e.geteuid = func() int { return 0 }
+	e.geteuid = func() int { return 1000 }
+	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "must run as root") {
+		t.Fatalf("run as a user on Linux: %d %q", st, b.errOut.String())
+	}
+	// On macOS it runs as its own user and refuses root.
+	e = b.env("")
+	e.goos = "darwin"
 	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "root") {
-		t.Fatalf("run as root: %d %q", st, b.errOut.String())
+		t.Fatalf("run as root on macOS: %d %q", st, b.errOut.String())
 	}
 	if b.srv.Conns() != 0 {
-		t.Fatal("connected as root")
+		t.Fatal("connected")
 	}
 
 	// Under launchd an error a restart cannot fix exits 0, so KeepAlive does not restart it.
 	e = b.env("")
-	e.geteuid = func() int { return 0 }
+	e.goos = "darwin"
 	if st := e.main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK || !strings.Contains(b.errOut.String(), "not restarting") {
 		t.Fatalf("launchd, root: %d %q", st, b.errOut.String())
 	}
@@ -261,16 +273,64 @@ func TestRunRefusesRootAndStopsLaunchdRestarts(t *testing.T) {
 	if st := b.env("").main(context.Background(), b.args("run")); st != exitConfig {
 		t.Fatalf("bad policy: %d", st)
 	}
-	if st := b.env("").main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK {
+	e = b.env("")
+	e.goos, e.geteuid = "darwin", func() int { return 1000 }
+	if st := e.main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK {
 		t.Fatalf("launchd, bad policy: %d", st)
 	}
 }
 
+// sandboxedStatus is the part of /proc/self/status the sandbox check reads, as the unit leaves it.
+const sandboxedStatus = "Name:\tfleetd\nCapBnd:\t000000000000000b\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n"
+
 func TestSandboxFromEnvironment(t *testing.T) {
+	roMount := "21 1 8:1 / / ro,relatime shared:1 - ext4 /dev/root rw\n"
 	for in, want := range map[string]string{"full": "full", "minimal": "minimal", "": "", "none": "", "full\n": ""} {
-		e := &env{getenv: func(string) string { return in }}
+		e := &env{goos: "linux", getenv: func(string) string { return in }, readProc: func(name string) ([]byte, error) {
+			if name == "mountinfo" {
+				return []byte(roMount), nil
+			}
+			return []byte(sandboxedStatus), nil
+		}}
 		if got := e.sandbox(); got != want {
 			t.Errorf("%q: %q", in, got)
+		}
+	}
+	// Not on Linux, and not when /proc cannot be read.
+	e := &env{goos: "darwin", getenv: func(string) string { return "full" }}
+	if e.sandbox() != "" {
+		t.Fatal("sandbox on macOS")
+	}
+	e = &env{goos: "linux", getenv: func(string) string { return "minimal" }, readProc: func(string) ([]byte, error) { return nil, os.ErrNotExist }}
+	if e.sandbox() != "" {
+		t.Fatal("sandbox claimed without /proc")
+	}
+}
+
+// TestVerifySandbox: the unit's word is believed only when /proc shows the restrictions it names,
+// so a daemon started some other way (by hand, or by a unit someone edited) does not claim one.
+func TestVerifySandbox(t *testing.T) {
+	ro := "1 0 8:1 / / rw - ext4 /dev/root rw\n30 1 8:1 / / ro,nosuid - ext4 /dev/root rw\n"
+	rw := "1 0 8:1 / / ro - ext4 /dev/root rw\n30 1 8:1 / / rw,nosuid - ext4 /dev/root rw\n"
+	for name, tc := range map[string]struct {
+		claimed, status, mountinfo, want string
+	}{
+		"minimal":              {"minimal", sandboxedStatus, "", "minimal"},
+		"full":                 {"full", sandboxedStatus, ro, "full"},
+		"full, root writable":  {"full", sandboxedStatus, rw, ""},
+		"full, no mountinfo":   {"full", sandboxedStatus, "", ""},
+		"no seccomp":           {"minimal", strings.Replace(sandboxedStatus, "Seccomp:\t2", "Seccomp:\t0", 1), "", ""},
+		"seccomp strict":       {"minimal", strings.Replace(sandboxedStatus, "Seccomp:\t2", "Seccomp:\t1", 1), "", ""},
+		"new privileges":       {"minimal", strings.Replace(sandboxedStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1), "", ""},
+		"all capabilities":     {"minimal", strings.Replace(sandboxedStatus, "000000000000000b", "000001ffffffffff", 1), "", ""},
+		"CAP_SYS_ADMIN":        {"minimal", strings.Replace(sandboxedStatus, "000000000000000b", "000000000020000b", 1), "", ""},
+		"fewer capabilities":   {"minimal", strings.Replace(sandboxedStatus, "000000000000000b", "0000000000000001", 1), "", "minimal"},
+		"no capability line":   {"minimal", "NoNewPrivs:\t1\nSeccomp:\t2\n", "", ""},
+		"bad capability line":  {"minimal", strings.Replace(sandboxedStatus, "000000000000000b", "zz", 1), "", ""},
+		"unknown sandbox word": {"strict", sandboxedStatus, ro, ""},
+	} {
+		if got := verifySandbox(tc.claimed, []byte(tc.status), []byte(tc.mountinfo)); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
 }
