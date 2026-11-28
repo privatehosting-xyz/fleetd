@@ -3,12 +3,17 @@ package proto
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 func key(t *testing.T, seed byte) ed25519.PrivateKey {
 	t.Helper()
@@ -321,7 +326,8 @@ func enrollExchange(t *testing.T, ik, mk ed25519.PrivateKey) (Code, EnrollHello,
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyEnrollRequest(h, ch, r); err != nil {
+	_, macKey := EnrollKeys(c.Secret)
+	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r); err != nil {
 		t.Fatal(err)
 	}
 	return c, h, ch, r
@@ -339,7 +345,7 @@ func TestEnroll(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The request carries no role or class: an unknown field such as a role claim is refused.
-	if err := UnmarshalStrict([]byte(`{"secret":"","machine_key":"","facts":{},"sig":"","role":"server"}`), new(EnrollRequest)); err == nil {
+	if err := UnmarshalStrict([]byte(`{"code_id":"","machine_key":"","facts":{},"mac":"","sig":"","role":"server"}`), new(EnrollRequest)); err == nil {
 		t.Error("role claim in enroll request accepted")
 	}
 
@@ -363,12 +369,13 @@ func TestEnroll(t *testing.T) {
 	// A request whose facts were changed in transit is refused.
 	r2 := r
 	r2.Facts = json.RawMessage(`{"hostname":"y"}`)
-	if err := VerifyEnrollRequest(h, ch, r2); err == nil {
+	_, macKey := EnrollKeys(c.Secret)
+	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r2); err == nil {
 		t.Error("changed facts accepted")
 	}
 	r4 := r
 	r4.Facts = json.RawMessage(`{"a":1,"a":2}`)
-	if err := VerifyEnrollRequest(h, ch, r4); err == nil {
+	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r4); err == nil {
 		t.Error("duplicate key in facts accepted")
 	}
 	// The name must carry the class, and role and class must be well formed.
@@ -394,6 +401,93 @@ func TestEnroll(t *testing.T) {
 	forged, _ := SignEnrolled(evil, h, ch, r, "m1", "desk0", "desk", "worker-node")
 	if err := VerifyEnrolled(ipub, h, ch, r, forged); err == nil {
 		t.Error("forged enrolled accepted")
+	}
+}
+
+// TestEnrollRelay plays a man in the middle that terminates TLS for the real server and relays the
+// exchange. It sees everything the daemon sends, yet cannot enroll a key of its own.
+func TestEnrollRelay(t *testing.T) {
+	ik, mk, relayKey := key(t, 2), key(t, 1), key(t, 7)
+	c, h, ch, r := enrollExchange(t, ik, mk)
+	codeID, macKey := EnrollKeys(c.Secret)
+
+	// The secret never appears in what the daemon sends.
+	wire, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(wire, c.Secret) || bytes.Contains(wire, []byte(base64.StdEncoding.EncodeToString(c.Secret))) {
+		t.Fatal("secret on the wire")
+	}
+	if bytes.Contains(wire, macKey) || bytes.Contains(wire, []byte(base64.StdEncoding.EncodeToString(macKey))) {
+		t.Fatal("MAC key on the wire")
+	}
+	if !bytes.Equal(r.CodeID, codeID) {
+		t.Fatal("code id")
+	}
+
+	// Swap in the relay's machine key, signed by the relay, keeping the daemon's MAC.
+	swapped := r
+	swapped.MachineKey = relayKey.Public().(ed25519.PublicKey)
+	tr, _ := enrollRequestTranscript(h, ch, c.URL, swapped)
+	swapped.Sig, _ = Sign(relayKey, PurposeEnrollRequest, tr)
+	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, swapped); err == nil {
+		t.Error("relay enrolled its own key")
+	}
+	// Replay the daemon's request into a fresh exchange the relay opened with the server.
+	h2 := h
+	h2.Nonce = nonce(4)
+	ch2, _ := SignEnrollChallenge(ik, h2, nonce(5))
+	if err := VerifyEnrollRequest(h2, ch2, c.URL, macKey, r); err == nil {
+		t.Error("replayed request accepted in another exchange")
+	}
+	// A request made for one URL does not check at another.
+	if err := VerifyEnrollRequest(h, ch, "https://other.example.com", macKey, r); err == nil {
+		t.Error("request for another URL accepted")
+	}
+	// A wrong code (another MAC key) does not check.
+	_, otherKey := EnrollKeys(bytes.Repeat([]byte{9}, SecretSize))
+	if err := VerifyEnrollRequest(h, ch, c.URL, otherKey, r); err == nil {
+		t.Error("wrong code accepted")
+	}
+	// The relay may forward the request unchanged; that enrolls the daemon's own key, which the
+	// relay cannot use.
+	if err := VerifyEnrollRequest(h, ch, c.URL, macKey, r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStrictDecoding(t *testing.T) {
+	var m Message
+	for name, in := range map[string]string{
+		"duplicate key":         `{"type":"a","type":"b","body":{}}`,
+		"wrong case key":        `{"Type":"a","body":{}}`,
+		"invalid UTF-8":         "{\"type\":\"a\xff\",\"body\":{}}",
+		"lone high surrogate":   `{"type":"a\ud800","body":{}}`,
+		"lone low surrogate":    `{"type":"a\udc00","body":{}}`,
+		"unknown field":         `{"type":"a","body":{},"x":1}`,
+		"trailing data":         `{"type":"a","body":{}} {}`,
+		"duplicate in raw body": `{"type":"a","body":{"k":1,"k":2}}`,
+	} {
+		if err := UnmarshalStrict([]byte(in), &m); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if err := UnmarshalStrict([]byte(`{"type":"a\ud83d\ude00","body":{"k":[{"a":1},{"a":1}]}}`), &m); err != nil {
+		t.Errorf("valid message refused: %v", err)
+	}
+	var sc SignedCommand
+	if err := UnmarshalStrict([]byte(`{"command":{"Machine":"m"},"sig":""}`), &sc); err == nil {
+		t.Error("wrong case nested key accepted")
+	}
+	for _, in := range []string{"\"\xff\"", `"\udfff"`, `{"a":"\ud800x"}`} {
+		if _, err := CanonicalizeJSON([]byte(in)); err == nil {
+			t.Errorf("canonical accepted %q", in)
+		}
+	}
+	// A real U+FFFD is still fine: only the inputs that would turn into one are refused.
+	if _, err := CanonicalizeJSON([]byte(`"\ufffd"`)); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -450,6 +544,19 @@ func TestCommand(t *testing.T) {
 	}
 	long := cmd()
 	long.NotAfter = long.Issued + 3600
+	// A lifetime long enough to overflow time.Duration arithmetic is refused too.
+	huge := cmd()
+	huge.Issued, huge.NotAfter = 1000, 1000+295*365*24*3600
+	if _, err := SignCommand(ik, huge); err == nil {
+		t.Error("295-year command signed")
+	}
+	for _, issued := range []int64{0, -1, 1 << 62} {
+		bad := cmd()
+		bad.Issued, bad.NotAfter = issued, issued+60
+		if _, err := SignCommand(ik, bad); err == nil {
+			t.Errorf("issued %d signed", issued)
+		}
+	}
 	if _, err := SignCommand(ik, long); err == nil {
 		t.Error("over-long lifetime signed")
 	}

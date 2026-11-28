@@ -22,7 +22,7 @@ const signingPrefix = "fleetd-v1\x00"
 // Canonical returns the canonical JSON form of v: v is marshalled, then reparsed and written back
 // with object keys sorted by their UTF-8 bytes, no insignificant whitespace, strings escaped the
 // way encoding/json escapes them without HTML escaping, and numbers written as integers. A value
-// that holds a duplicate key, a number with a fraction or exponent, or more than 32 levels of
+// that holds invalid UTF-8, a lone surrogate escape, a duplicate key, a number with a fraction or exponent, or more than 32 levels of
 // nesting is refused, so two different inputs can never canonicalise to the same bytes.
 func Canonical(v any) ([]byte, error) {
 	var raw []byte
@@ -45,6 +45,9 @@ func Canonical(v any) ([]byte, error) {
 
 // CanonicalizeJSON rewrites one JSON document into canonical form (see Canonical).
 func CanonicalizeJSON(raw []byte) ([]byte, error) {
+	if err := checkText(raw); err != nil {
+		return nil, fmt.Errorf("canonical: %w", err)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var out bytes.Buffer
@@ -179,6 +182,7 @@ func writeString(out *bytes.Buffer, s string) {
 const (
 	PurposeEnrollChallenge = "enroll-challenge"
 	PurposeEnrollRequest   = "enroll-request"
+	PurposeEnrollMAC       = "enroll-mac"
 	PurposeEnrolled        = "enrolled"
 	PurposeClientProof     = "client-proof"
 	PurposeWelcome         = "welcome"

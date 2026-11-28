@@ -1,14 +1,12 @@
 package proto
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 )
 
@@ -98,19 +96,8 @@ func DecodeBody(m Message, want string, v any) error {
 	return nil
 }
 
-func strictUnmarshal(data []byte, v any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("trailing data")
-	}
-	return nil
-}
-
-// UnmarshalStrict decodes data into v, refusing unknown fields and trailing data.
+// UnmarshalStrict decodes data into v, refusing unknown, wrong-case and duplicate keys, invalid
+// UTF-8 and trailing data.
 func UnmarshalStrict(data []byte, v any) error { return strictUnmarshal(data, v) }
 
 // Formats of ids and names.

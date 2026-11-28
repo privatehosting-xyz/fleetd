@@ -30,8 +30,17 @@ type Facts struct {
 	Disks     []Disk    `json:"disks"`
 	GPUs      []GPU     `json:"gpus"`
 	Services  []Service `json:"services"`
-	Errors    []string  `json:"errors,omitempty"`
+	// Sandbox is the systemd sandbox the daemon runs under: SandboxFull, or SandboxMinimal when
+	// the installer fell back because the host could not set up namespaces. Empty elsewhere.
+	Sandbox string   `json:"sandbox,omitempty"`
+	Errors  []string `json:"errors,omitempty"`
 }
+
+// Sandbox levels.
+const (
+	SandboxFull    = "full"
+	SandboxMinimal = "minimal"
+)
 
 // OSFacts names the operating system.
 type OSFacts struct {
@@ -65,7 +74,7 @@ type VirtFacts struct {
 	// Unprivileged is true in a container whose root is not the host's root (a user namespace),
 	// as in an unprivileged LXC container.
 	Unprivileged bool `json:"unprivileged,omitempty"`
-	// Source says how it was detected: "systemd", "environ", "detect-virt", "cpuinfo" or "sysctl".
+	// Source says how it was detected: "systemd", "detect-virt", "cpuinfo" or "sysctl".
 	Source string `json:"source,omitempty"`
 }
 

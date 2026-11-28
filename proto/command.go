@@ -17,6 +17,8 @@ const (
 	MaxClockSkew = 5 * time.Minute
 	// MaxCommandLifetime caps NotAfter - Issued.
 	MaxCommandLifetime = 10 * time.Minute
+	// maxUnixSeconds bounds Issued, far beyond any real clock, so time arithmetic never overflows.
+	maxUnixSeconds = 1 << 40
 )
 
 var actionRe = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
@@ -77,7 +79,10 @@ func (c Command) checkShape() error {
 		return errors.New("command: bad action")
 	case c.Seq < 0:
 		return errors.New("command: bad seq")
-	case c.NotAfter < c.Issued || time.Duration(c.NotAfter-c.Issued)*time.Second > MaxCommandLifetime:
+	case c.Issued <= 0 || c.Issued > maxUnixSeconds:
+		return errors.New("command: bad issue time")
+	case c.NotAfter < c.Issued || c.NotAfter-c.Issued > int64(MaxCommandLifetime/time.Second):
+		// Both are positive and bounded here, so the subtraction cannot overflow.
 		return errors.New("command: bad lifetime")
 	}
 	return nil
