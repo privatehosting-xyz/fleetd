@@ -23,7 +23,7 @@ type Facts struct {
 	Collected int64     `json:"collected"` // Unix seconds
 	Hostname  string    `json:"hostname"`
 	OS        OSFacts   `json:"os"`
-	Virt      string    `json:"virt,omitempty"` // "none", "kvm", "lxc", ... when known
+	Virt      VirtFacts `json:"virt"`
 	CPU       CPUFacts  `json:"cpu"`
 	Memory    MemFacts  `json:"memory"`
 	UptimeS   int64     `json:"uptime_s"`
@@ -35,11 +35,38 @@ type Facts struct {
 
 // OSFacts names the operating system.
 type OSFacts struct {
-	Family  string `json:"family"` // GOOS
-	Name    string `json:"name"`   // "Arch Linux", "macOS"
+	Family  string `json:"family"`            // GOOS
+	Name    string `json:"name"`              // "Arch Linux", "macOS"
+	ID      string `json:"id,omitempty"`      // os-release ID: "arch", "debian", "ubuntu"; "macos"
+	IDLike  string `json:"id_like,omitempty"` // os-release ID_LIKE, as written: "debian"
 	Version string `json:"version,omitempty"`
 	Kernel  string `json:"kernel"`
 	Arch    string `json:"arch"` // GOARCH
+	// Packages is the package manager found at its usual path: "apt", "pacman", "dnf", "yum",
+	// "zypper", "apk", "brew" or "none". It is reported only; the daemon never runs it.
+	Packages string `json:"packages"`
+	// Init is the service manager: "systemd", "launchd" or "other".
+	Init string `json:"init"`
+}
+
+// Virtualization kinds.
+const (
+	VirtNone    = "none"    // bare metal
+	VirtVM      = "vm"      // a virtual machine
+	VirtLXC     = "lxc"     // an LXC container
+	VirtOther   = "other"   // another container: docker, podman, systemd-nspawn, ...
+	VirtUnknown = "unknown" // could not tell
+)
+
+// VirtFacts says whether the machine is virtual.
+type VirtFacts struct {
+	Kind   string `json:"kind"`             // one of the Virt* kinds
+	Detail string `json:"detail,omitempty"` // what was detected: "kvm", "lxc", "docker", "apple", ...
+	// Unprivileged is true in a container whose root is not the host's root (a user namespace),
+	// as in an unprivileged LXC container.
+	Unprivileged bool `json:"unprivileged,omitempty"`
+	// Source says how it was detected: "systemd", "environ", "detect-virt", "cpuinfo" or "sysctl".
+	Source string `json:"source,omitempty"`
 }
 
 // CPUFacts describes the processor.
