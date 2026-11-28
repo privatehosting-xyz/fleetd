@@ -31,3 +31,7 @@ jobs:
         run: shellcheck -s sh scripts/*.sh
       - name: install.sh tests
         run: scripts/install_test.sh
+      - name: release build
+        run: |
+          scripts/release-build.sh v0.0.0-ci
+          cat dist/sha256sum.txt
