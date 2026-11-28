@@ -50,8 +50,8 @@ server and answers a fixed set of versioned actions. It never listens on a port.
 
 ## Install
 
-Get the binary for your system (see `scripts/build.sh`), make an enrollment code in Fleet, and
-run as root:
+Get the binary for your system from a release (see [Releases](#releases), or build it with
+`scripts/release-build.sh`), make an enrollment code in Fleet, and run as root:
 
 ```sh
 sudo ./fleetd install < code.txt
@@ -109,11 +109,107 @@ A system moves to "tested" after a real install on it. None has one yet.
 
 ```sh
 go vet ./...
-go test -race ./...     # includes a cross-build of every target; -short skips it
-scripts/build.sh v0.1.0 # writes dist/fleetd-<os>-<arch> and SHA256SUMS
+go test -race ./...         # includes a cross-build of every target; -short skips it
+shellcheck -s sh scripts/*.sh
+scripts/install_test.sh     # tests install.sh against a file:// stand-in for the releases page
 ```
 
 The tests use in-process fake servers only, and they fail if anything tries to reach the network.
 
 Modules are vendored in `vendor/`, so a build needs no network. After a change to `go.mod`, run
 `go mod vendor` and commit the result.
+
+## Releases
+
+### How a release is made
+
+A release is a tag `vMAJOR.MINOR.PATCH` (or `vMAJOR.MINOR.PATCH-PRERELEASE`) pushed to this
+repository. The `release` workflow then runs the tests, runs `scripts/release-build.sh` with the
+tag, and creates the GitHub release with `gh release create` and the workflow's own token. It
+attaches:
+
+| File | What it is |
+|---|---|
+| `fleetd-linux-amd64`, `fleetd-linux-arm64`, `fleetd-darwin-arm64`, `fleetd-darwin-amd64` | the binaries |
+| `install.sh` | the installer, the same file as `scripts/install.sh` at that tag |
+| `sha256sum.txt` | the SHA-256 of each file above, in `sha256sum` format |
+
+Only the job that creates the release can write to the repository (`contents: write`); every
+other job, and the `test` workflow on pushes and pull requests, can only read. The workflows use
+no secrets, and the actions they use are pinned by commit.
+
+### Installing from a release
+
+`install.sh` takes the release tag and the expected SHA-256 of the binary, either one bare hash
+for this machine or one `OS-ARCH=HASH` per platform, so one line fits every machine. Anything
+after `--` goes to `fleetd install` unchanged:
+
+```sh
+sh install.sh VERSION HASH... [-- FLEETD-INSTALL-FLAGS...] < code
+```
+
+It finds the platform with `uname`, refuses anything other than Linux or macOS on amd64 or arm64,
+downloads `fleetd-OS-ARCH` of exactly that tag over https into a private temporary directory,
+checks its SHA-256 with `sha256sum` or `shasum -a 256`, and only then makes it executable and runs
+`fleetd install` with it, passing its own standard input through. The enrollment code is read by
+`fleetd install` as usual (typed at a terminal, it is not shown); it is never an argument. The
+installer stops, having installed nothing, if a hash does not match, no hash is given for this
+machine, or `curl` or `wget`, or both hash tools, are missing. It needs root, as `fleetd install`
+does, unless `-- --dry-run` is given. The temporary directory is removed when it exits.
+
+A full line, with placeholders for the hashes, looks like this:
+
+```sh
+curl -fsSLO https://github.com/privatehosting-xyz/fleetd/releases/download/v0.2.0/install.sh &&
+  echo 'INSTALL_SH_SHA256  install.sh' | sha256sum -c - &&
+  sudo sh install.sh v0.2.0 linux-amd64=HASH linux-arm64=HASH darwin-amd64=HASH darwin-arm64=HASH
+```
+
+(On macOS, `shasum -a 256 -c -` in place of `sha256sum -c -`.)
+
+### Where the trust comes from
+
+The releases page is a download location, not the thing that is trusted. The Fleet server, whose
+own releases its owner signs, carries the expected SHA-256 of `install.sh` and of every fleetd
+binary for the versions it supports, and shows the install line with those hashes in it. The line
+checks `install.sh` before running it, and `install.sh` checks the binary before running it, so a
+changed file on the releases page, or a changed download on the way, stops the install. Because
+the builds are reproducible (below), anyone can rebuild a tag and confirm that the hashes Fleet
+carries are those of this source.
+
+### Verifying a download
+
+```sh
+curl -fsSLO https://github.com/privatehosting-xyz/fleetd/releases/download/v0.2.0/fleetd-linux-amd64
+curl -fsSLO https://github.com/privatehosting-xyz/fleetd/releases/download/v0.2.0/sha256sum.txt
+sha256sum -c --ignore-missing sha256sum.txt      # macOS: shasum -a 256 -c --ignore-missing sha256sum.txt
+```
+
+`sha256sum.txt` comes from the same page as the binary, so it only shows the download is intact.
+To know the file is the one built from the source, compare it with the hash Fleet shows or with
+your own build of the tag.
+
+### Reproducing a build
+
+`scripts/release-build.sh VERSION` writes `dist/fleetd-OS-ARCH`, `dist/install.sh` and
+`dist/sha256sum.txt`. The same commit and version give byte-identical files on any machine with the
+Go version in `.go-version`:
+
+- the script refuses any other Go version, and sets `GOTOOLCHAIN=local` so Go cannot switch;
+- cgo is off, `-trimpath` drops build paths, `-buildvcs=false` and `-buildid=` leave out VCS
+  information and build IDs, and the environment settings that change code generation (`GOFLAGS`,
+  `GOAMD64`, `GOARM64`, `GOEXPERIMENT`) are fixed;
+- modules come from `vendor/`, and the only values stamped in are the tag and the commit hash;
+- it refuses a tree with uncommitted changes, so the commit it stamps is what was built.
+
+To check a release:
+
+```sh
+git clone https://github.com/privatehosting-xyz/fleetd && cd fleetd
+git checkout v0.2.0
+scripts/release-build.sh v0.2.0
+curl -fsSL https://github.com/privatehosting-xyz/fleetd/releases/download/v0.2.0/sha256sum.txt |
+  diff - dist/sha256sum.txt && echo identical
+```
+
+`fleetd version` prints the tag, the commit and the Go version a binary was built from.

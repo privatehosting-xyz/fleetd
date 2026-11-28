@@ -33,8 +33,12 @@ import (
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
-// version is set at build time with -ldflags "-X main.version=...".
-var version = "0.0.0-dev"
+// version and commit are set at build time by scripts/release-build.sh, with
+// -ldflags "-X main.version=... -X main.commit=...".
+var (
+	version = "0.0.0-dev"
+	commit  = "unknown"
+)
 
 // Exit statuses.
 const (
@@ -97,7 +101,7 @@ func (e *env) main(ctx context.Context, args []string) int {
 	case "fingerprint":
 		return e.fingerprint(args[1:])
 	case "version", "--version", "-v":
-		fmt.Fprintf(e.stdout, "fleetd %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintln(e.stdout, versionLine())
 		return exitOK
 	case "help", "--help", "-h":
 		e.usage()
@@ -106,6 +110,13 @@ func (e *env) main(ctx context.Context, args []string) int {
 	fmt.Fprintf(e.stderr, "fleetd: unknown command %q\n", args[0])
 	e.usage()
 	return exitUsage
+}
+
+// versionLine is what fleetd version prints: the release tag, the commit it was built from, the Go
+// version that built it and the target. Each part is fixed at build time, so two builds of one tag
+// with one Go version print the same line.
+func versionLine() string {
+	return fmt.Sprintf("fleetd %s commit %s %s %s/%s", version, commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 }
 
 func (e *env) usage() {

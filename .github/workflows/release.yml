@@ -1,0 +1,65 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: shellcheck -s sh scripts/*.sh
+      - run: scripts/install_test.sh
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: scripts/release-build.sh "$TAG"
+      - name: publish
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Built with $(go env GOVERSION) from $(git rev-parse HEAD) by scripts/release-build.sh."
+            echo "See the README for how to verify and reproduce these files."
+            echo
+            echo '```'
+            cat dist/sha256sum.txt
+            echo '```'
+          } > notes.md
+          prerelease=
+          case $TAG in *-*) prerelease=--prerelease ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "fleetd $TAG" \
+            --notes-file notes.md $prerelease \
+            dist/fleetd-darwin-amd64 dist/fleetd-darwin-arm64 dist/fleetd-linux-amd64 \
+            dist/fleetd-linux-arm64 dist/install.sh dist/sha256sum.txt

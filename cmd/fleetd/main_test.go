@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,8 +79,11 @@ func (b *box) enroll(code proto.Code) {
 
 func TestVersionAndUsage(t *testing.T) {
 	b := newBox(t)
-	if st := b.env("").main(context.Background(), []string{"version"}); st != exitOK || !strings.HasPrefix(b.out.String(), "fleetd ") {
-		t.Fatalf("%d %q", st, b.out.String())
+	for _, arg := range []string{"version", "--version", "-v"} {
+		want := "fleetd 0.0.0-dev commit unknown " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + "\n"
+		if st := b.env("").main(context.Background(), []string{arg}); st != exitOK || b.out.String() != want {
+			t.Fatalf("%s: %d %q, want %q", arg, st, b.out.String(), want)
+		}
 	}
 	for _, args := range [][]string{nil, {"frobnicate"}, {"run", "--bogus"}, {"run", "extra"}} {
 		if st := b.env("").main(context.Background(), args); st != exitUsage {
