@@ -29,7 +29,7 @@
 //  2. server -> daemon  EnrollChallenge  fresh nonce, identity public key, identity signature
 //  3. daemon            checks the identity key against the fingerprint in the code; stops if not
 //  4. daemon -> server  EnrollRequest    code secret, machine public key, first facts, machine signature
-//  5. server -> daemon  Enrolled         machine id, name and class, identity signature
+//  5. server -> daemon  Enrolled         machine id, name, class and role (assigned by Fleet), identity signature
 //
 // # Session (path PathConnect)
 //

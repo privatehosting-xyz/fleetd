@@ -118,6 +118,7 @@ var (
 	idRe    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	nameRe  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 	classRe = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
+	roleRe  = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 	wordRe  = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
 )
 
@@ -129,6 +130,10 @@ func ValidName(s string) bool { return nameRe.MatchString(s) }
 
 // ValidClass reports whether s is a well-formed machine class, such as "gpu" or "mini".
 func ValidClass(s string) bool { return classRe.MatchString(s) }
+
+// ValidRole reports whether s is a well-formed role, such as "gpu-node" or "server". Roles are
+// chosen in Fleet and tied to the enrollment code; a daemon never claims one.
+func ValidRole(s string) bool { return len(s) <= 32 && roleRe.MatchString(s) }
 
 // ValidWord reports whether s is a short fixed word, as used for reasons, error codes, versions
 // and platform names.

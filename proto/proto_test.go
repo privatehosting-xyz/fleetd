@@ -317,7 +317,7 @@ func enrollExchange(t *testing.T, ik, mk ed25519.PrivateKey) (Code, EnrollHello,
 	if _, err := VerifyEnrollChallenge(c, h, ch); err != nil {
 		t.Fatal(err)
 	}
-	r, err := SignEnrollRequest(mk, c, h, ch, "mini", json.RawMessage(`{"hostname":"x", "os":{}}`))
+	r, err := SignEnrollRequest(mk, c, h, ch, json.RawMessage(`{"hostname":"x", "os":{}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,12 +331,16 @@ func TestEnroll(t *testing.T) {
 	ik, mk := key(t, 2), key(t, 1)
 	ipub := ik.Public().(ed25519.PublicKey)
 	c, h, ch, r := enrollExchange(t, ik, mk)
-	e, err := SignEnrolled(ik, h, ch, r, "m1", "mini0", "mini")
+	e, err := SignEnrolled(ik, h, ch, r, "m1", "mini0", "mini", "gpu-node")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := VerifyEnrolled(ipub, h, ch, r, e); err != nil {
 		t.Fatal(err)
+	}
+	// The request carries no role or class: an unknown field such as a role claim is refused.
+	if err := UnmarshalStrict([]byte(`{"secret":"","machine_key":"","facts":{},"sig":"","role":"server"}`), new(EnrollRequest)); err == nil {
+		t.Error("role claim in enroll request accepted")
 	}
 
 	// An impostor server with another key is caught before the secret is sent.
@@ -356,31 +360,38 @@ func TestEnroll(t *testing.T) {
 	if _, err := VerifyEnrollChallenge(c, h2, ch); err == nil {
 		t.Error("replayed challenge accepted")
 	}
-	// A request whose facts or class were changed in transit is refused.
+	// A request whose facts were changed in transit is refused.
 	r2 := r
 	r2.Facts = json.RawMessage(`{"hostname":"y"}`)
 	if err := VerifyEnrollRequest(h, ch, r2); err == nil {
 		t.Error("changed facts accepted")
-	}
-	r3 := r
-	r3.Class = "gpu"
-	if err := VerifyEnrollRequest(h, ch, r3); err == nil {
-		t.Error("changed class accepted")
 	}
 	r4 := r
 	r4.Facts = json.RawMessage(`{"a":1,"a":2}`)
 	if err := VerifyEnrollRequest(h, ch, r4); err == nil {
 		t.Error("duplicate key in facts accepted")
 	}
-	// The answer must be for the class asked and the name must carry the class.
-	if _, err := SignEnrolled(ik, h, ch, r, "m1", "gpu0", "mini"); err == nil {
+	// The name must carry the class, and role and class must be well formed.
+	if _, err := SignEnrolled(ik, h, ch, r, "m1", "gpu0", "mini", "server"); err == nil {
 		t.Error("name without class prefix signed")
 	}
-	wrong, _ := SignEnrolled(ik, h, ch, r, "m1", "gpu0", "gpu")
-	if err := VerifyEnrolled(ipub, h, ch, r, wrong); err == nil {
-		t.Error("other class accepted")
+	for _, role := range []string{"", "GPU", "-x", "x-", "a b", strings.Repeat("a", 33)} {
+		if _, err := SignEnrolled(ik, h, ch, r, "m1", "mini0", "mini", role); err == nil {
+			t.Errorf("role %q signed", role)
+		}
 	}
-	forged, _ := SignEnrolled(evil, h, ch, r, "m1", "mini0", "mini")
+	// A role or class changed in transit breaks the signature.
+	moved := e
+	moved.Role = "server"
+	if err := VerifyEnrolled(ipub, h, ch, r, moved); err == nil {
+		t.Error("changed role accepted")
+	}
+	moved = e
+	moved.Class, moved.Name = "gpu", "gpu0"
+	if err := VerifyEnrolled(ipub, h, ch, r, moved); err == nil {
+		t.Error("changed class accepted")
+	}
+	forged, _ := SignEnrolled(evil, h, ch, r, "m1", "mini0", "mini", "gpu-node")
 	if err := VerifyEnrolled(ipub, h, ch, r, forged); err == nil {
 		t.Error("forged enrolled accepted")
 	}

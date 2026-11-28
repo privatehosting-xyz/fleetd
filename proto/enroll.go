@@ -165,11 +165,11 @@ func VerifyEnrollChallenge(c Code, h EnrollHello, ch EnrollChallenge) (ed25519.P
 }
 
 // EnrollRequest sends the code secret and the new machine key. Sig is made with the machine key, to
-// prove the daemon holds it, over the exchange, the hash of the secret, the class and the facts.
+// prove the daemon holds it, over the exchange, the hash of the secret and the facts. The request
+// claims no role or class: Fleet tied those to the code when it was issued.
 type EnrollRequest struct {
 	Secret     []byte          `json:"secret"`
 	MachineKey []byte          `json:"machine_key"`
-	Class      string          `json:"class"`
 	Facts      json.RawMessage `json:"facts"`
 	Sig        []byte          `json:"sig"`
 }
@@ -180,7 +180,6 @@ type enrollRequestInput struct {
 	Identity    []byte `json:"identity"`
 	SecretHash  []byte `json:"secret_hash"`
 	MachineKey  []byte `json:"machine_key"`
-	Class       string `json:"class"`
 	FactsHash   []byte `json:"facts_hash"`
 }
 
@@ -191,18 +190,14 @@ func enrollRequestSigInput(h EnrollHello, ch EnrollChallenge, r EnrollRequest) (
 	}
 	sh := sha256.Sum256(r.Secret)
 	fh := sha256.Sum256(facts)
-	return enrollRequestInput{h.Nonce, ch.Nonce, ch.Identity, sh[:], r.MachineKey, r.Class, fh[:]}, nil
+	return enrollRequestInput{h.Nonce, ch.Nonce, ch.Identity, sh[:], r.MachineKey, fh[:]}, nil
 }
 
 // SignEnrollRequest builds the daemon's EnrollRequest.
-func SignEnrollRequest(machineKey ed25519.PrivateKey, c Code, h EnrollHello, ch EnrollChallenge, class string, facts json.RawMessage) (EnrollRequest, error) {
-	if !ValidClass(class) {
-		return EnrollRequest{}, errors.New("enroll request: bad class")
-	}
+func SignEnrollRequest(machineKey ed25519.PrivateKey, c Code, h EnrollHello, ch EnrollChallenge, facts json.RawMessage) (EnrollRequest, error) {
 	r := EnrollRequest{
 		Secret:     c.Secret,
 		MachineKey: machineKey.Public().(ed25519.PublicKey),
-		Class:      class,
 		Facts:      facts,
 	}
 	in, err := enrollRequestSigInput(h, ch, r)
@@ -216,7 +211,7 @@ func SignEnrollRequest(machineKey ed25519.PrivateKey, c Code, h EnrollHello, ch 
 // VerifyEnrollRequest checks the shape of the request and the machine key's signature. The server
 // then checks the secret against the codes it issued.
 func VerifyEnrollRequest(h EnrollHello, ch EnrollChallenge, r EnrollRequest) error {
-	if len(r.Secret) != SecretSize || len(r.MachineKey) != ed25519.PublicKeySize || !ValidClass(r.Class) {
+	if len(r.Secret) != SecretSize || len(r.MachineKey) != ed25519.PublicKeySize {
 		return errors.New("enroll request: malformed")
 	}
 	in, err := enrollRequestSigInput(h, ch, r)
@@ -226,12 +221,13 @@ func VerifyEnrollRequest(h EnrollHello, ch EnrollChallenge, r EnrollRequest) err
 	return Verify(ed25519.PublicKey(r.MachineKey), PurposeEnrollRequest, in, r.Sig)
 }
 
-// Enrolled tells the daemon its machine id, name and class. Sig is the identity key's signature
-// over them, the exchange and the machine key.
+// Enrolled tells the daemon its machine id, name, class and role, all assigned by Fleet from the
+// code. Sig is the identity key's signature over them, the exchange and the machine key.
 type Enrolled struct {
 	Machine string `json:"machine"`
 	Name    string `json:"name"`
 	Class   string `json:"class"`
+	Role    string `json:"role"`
 	Sig     []byte `json:"sig"`
 }
 
@@ -242,16 +238,17 @@ type enrolledInput struct {
 	Machine     string `json:"machine"`
 	Name        string `json:"name"`
 	Class       string `json:"class"`
+	Role        string `json:"role"`
 }
 
 // SignEnrolled builds the server's Enrolled.
-func SignEnrolled(identity ed25519.PrivateKey, h EnrollHello, ch EnrollChallenge, r EnrollRequest, machine, name, class string) (Enrolled, error) {
-	e := Enrolled{Machine: machine, Name: name, Class: class}
+func SignEnrolled(identity ed25519.PrivateKey, h EnrollHello, ch EnrollChallenge, r EnrollRequest, machine, name, class, role string) (Enrolled, error) {
+	e := Enrolled{Machine: machine, Name: name, Class: class, Role: role}
 	if err := e.check(); err != nil {
 		return e, err
 	}
 	var err error
-	e.Sig, err = Sign(identity, PurposeEnrolled, enrolledInput{h.Nonce, ch.Nonce, r.MachineKey, machine, name, class})
+	e.Sig, err = Sign(identity, PurposeEnrolled, enrolledInput{h.Nonce, ch.Nonce, r.MachineKey, machine, name, class, role})
 	return e, err
 }
 
@@ -261,6 +258,8 @@ func (e Enrolled) check() error {
 		return errors.New("enrolled: bad machine id")
 	case !ValidClass(e.Class):
 		return errors.New("enrolled: bad class")
+	case !ValidRole(e.Role):
+		return errors.New("enrolled: bad role")
 	case !ValidName(e.Name) || !strings.HasPrefix(e.Name, e.Class):
 		return errors.New("enrolled: name must start with the class")
 	}
@@ -268,13 +267,10 @@ func (e Enrolled) check() error {
 }
 
 // VerifyEnrolled checks the server's answer against the identity key the challenge showed and the
-// request the daemon sent, including that the class is the one asked for.
+// request the daemon sent.
 func VerifyEnrolled(identityPub ed25519.PublicKey, h EnrollHello, ch EnrollChallenge, r EnrollRequest, e Enrolled) error {
 	if err := e.check(); err != nil {
 		return err
 	}
-	if e.Class != r.Class {
-		return errors.New("enrolled: class is not the one asked for")
-	}
-	return Verify(identityPub, PurposeEnrolled, enrolledInput{h.Nonce, ch.Nonce, r.MachineKey, e.Machine, e.Name, e.Class}, e.Sig)
+	return Verify(identityPub, PurposeEnrolled, enrolledInput{h.Nonce, ch.Nonce, r.MachineKey, e.Machine, e.Name, e.Class, e.Role}, e.Sig)
 }
