@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -126,14 +125,14 @@ type Options struct {
 	Code     string    // the enrollment code, as given
 	Mounts   []string
 	Services []string
-	Sandbox  string // linux: auto, full or minimal
+	// Sandbox is the daemon's sandbox on Linux: "full" (the default) or "minimal". Only the
+	// full one lets the daemon apply recipes (see sandboxConf).
+	Sandbox string
 
 	// made are the directories this run made on the way to install's own (see parents).
 	made []string
 	// saving is set while saveDirs writes the list, whose own parents may be recorded meanwhile.
 	saving bool
-	// unitMounts are the mounts the daemon reports on, which the full sandbox must leave visible.
-	unitMounts []string
 }
 
 func (o *Options) path(p string) string {
@@ -329,6 +328,10 @@ func Install(ctx context.Context, o Options) error {
 		o.Sleep = time.Sleep
 	}
 	if l.OS == "linux" {
+		// A wrong --sandbox is refused before anything is touched.
+		if _, err := o.fullSandbox(); err != nil {
+			return err
+		}
 		if err := o.checkSystemd(); err != nil {
 			return err
 		}
@@ -366,7 +369,6 @@ func Install(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	o.unitMounts = o.Mounts
 
 	o.say("installing fleetd")
 	if err := o.checkAllParents(); err != nil {
@@ -514,7 +516,6 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 	if proto.Fingerprint(enr.IdentityKey()) != pol.Fleet.Identity || enr.URL != pol.Fleet.URL {
 		return fmt.Errorf("install: the enrollment in %s does not match the server in %s; run fleetd uninstall, then install with a new code", l.StateDir, l.PolicyFile)
 	}
-	o.unitMounts = pol.Report.Mounts
 	o.say("upgrading fleetd (enrolled as %s; the machine key, enrollment and policy are kept)", enr.Name)
 	if err := o.checkAllParents(); err != nil {
 		return err
@@ -524,6 +525,11 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 	if _, err := o.planMigrate(); err != nil {
 		return err
 	}
+	// A stop that fails (no such unit yet, or systemctl itself failing) is safe to carry on from.
+	// A daemon left running is the older one, as the old user: once migrateState locks the state
+	// directory (root's, mode 0700) it can neither read nor write anything there, and the binary
+	// replaced under it is a new file, so the running one is untouched. startSystemd's restart then
+	// replaces it, or fails and install reports that the daemon did not start.
 	o.run(ctx, Cmd{Argv: []string{o.tool("systemctl"), "stop", l.Label}, MayFail: true})
 	if err := o.writeBinary(src); err != nil {
 		return err
@@ -625,10 +631,10 @@ func Uninstall(ctx context.Context, o Options) error {
 	case "linux":
 		if sc := o.tool("systemctl"); sc != "" {
 			o.run(ctx, Cmd{Argv: []string{sc, "disable", "--now", l.Label}, MayFail: true})
-			errs = append(errs, o.remove(l.Service))
+			errs = append(errs, o.removeUnits()...)
 			o.run(ctx, Cmd{Argv: []string{sc, "daemon-reload"}, MayFail: true})
 		} else {
-			errs = append(errs, o.remove(l.Service))
+			errs = append(errs, o.removeUnits()...)
 		}
 		errs = append(errs, o.remove(filepath.Dir(l.Binary)), o.remove(l.Sysusers))
 	case "darwin":
@@ -744,15 +750,15 @@ const (
 
 func (o *Options) startSystemd(ctx context.Context) error {
 	l := o.Layout
-	mode := o.Sandbox
-	if mode == "" {
-		mode = "auto"
+	full, err := o.fullSandbox()
+	if err != nil {
+		return err
 	}
-	if mode != "auto" && mode != "full" && mode != "minimal" {
-		return errors.New("install: --sandbox must be auto, full or minimal")
+	if !full {
+		o.say("  note  the minimal sandbox does not keep the daemon from reading client data; fleetd refuses every recipe under it")
 	}
 	systemctl := o.tool("systemctl")
-	if err := o.writeUnit(ctx, mode != "minimal"); err != nil {
+	if err := o.writeUnit(ctx, full); err != nil {
 		return err
 	}
 	if _, err := o.run(ctx, Cmd{Argv: []string{systemctl, "enable", l.Label}}); err != nil {
@@ -762,38 +768,71 @@ func (o *Options) startSystemd(ctx context.Context) error {
 	if o.DryRun {
 		return nil
 	}
-	// Some containers cannot set up the namespaces the full sandbox asks for; systemd then fails
-	// the start with status 226 (NAMESPACE). Fall back to the minimal sandbox in that case only.
-	if mode == "auto" && st["ExecMainStatus"] == "226" {
-		o.say("  note  the full sandbox is not available here (status 226); using the minimal sandbox")
-		if err := o.writeUnit(ctx, false); err != nil {
-			return err
-		}
-		st, startErr = o.restart(ctx)
-	}
 	if st["ActiveState"] != "active" {
 		why := "state " + strconv.Quote(st["ActiveState"])
+		if s := st["ExecMainStatus"]; s != "" && s != "0" {
+			why += ", exit status " + s
+		}
 		if startErr != nil {
 			why += ", " + startErr.Error()
 		}
-		return fmt.Errorf("install: fleetd is enrolled but did not start (%s); see systemctl status %s and journalctl -u %s, fix the cause and run systemctl restart %s",
-			why, l.Label, l.Label, l.Label)
+		hint := ""
+		if full {
+			// No silent fallback: the minimal sandbox is only ever asked for.
+			hint = "; if systemd here cannot set up the full sandbox (exit status 226), install again with --sandbox minimal, which does not keep the daemon from reading client data and under which fleetd refuses every recipe"
+		}
+		return fmt.Errorf("install: fleetd is enrolled but did not start (%s); see systemctl status %s and journalctl -u %s, fix the cause and run systemctl restart %s%s",
+			why, l.Label, l.Label, l.Label, hint)
 	}
 	return nil
 }
 
+// fullSandbox reports whether --sandbox asks for the full sandbox, the default.
+func (o *Options) fullSandbox() (bool, error) {
+	switch o.Sandbox {
+	case "", proto.SandboxFull:
+		return true, nil
+	case proto.SandboxMinimal:
+		return false, nil
+	}
+	return false, errors.New("install: --sandbox must be full or minimal")
+}
+
+// writeUnit writes the drop-ins, then the unit, then has systemd read them. The drop-ins go first:
+// a unit is never there with an older drop-in, and the daemon checks its sandbox in /proc anyway.
 func (o *Options) writeUnit(ctx context.Context, full bool) error {
-	if err := o.write(o.Layout.Service, []byte(SystemdUnit(o.Layout, full, o.unitMounts)), 0o644, "root"); err != nil {
+	for _, d := range o.Layout.dropIns(full) {
+		if err := o.mkdir(filepath.Dir(d.path), 0o755, "root"); err != nil {
+			return err
+		}
+		if err := o.write(d.path, []byte(d.data), 0o644, "root"); err != nil {
+			return err
+		}
+	}
+	if err := o.write(o.Layout.Service, []byte(SystemdUnit(o.Layout)), 0o644, "root"); err != nil {
 		return err
 	}
 	_, err := o.run(ctx, Cmd{Argv: []string{o.tool("systemctl"), "daemon-reload"}})
 	return err
 }
 
+// removeUnits removes the unit, then the drop-ins and their directories once empty. A drop-in
+// left by a run that stopped part way is harmless without the unit.
+func (o *Options) removeUnits() []error {
+	errs := []error{o.remove(o.Layout.Service)}
+	for _, d := range o.Layout.dropIns(true) {
+		errs = append(errs, o.remove(d.path), o.removeMadeDirs([]string{filepath.Dir(d.path)}))
+	}
+	return errs
+}
+
 // restart restarts the service, waits a moment and returns its state as systemctl shows it. A
 // failed restart is not returned as such: the state says whether the daemon runs.
 func (o *Options) restart(ctx context.Context) (map[string]string, error) {
 	systemctl := o.tool("systemctl")
+	// An install run again soon after one that was stopped part way, or after a failed start,
+	// would otherwise meet systemd's start limit and not start the daemon at all.
+	o.run(ctx, Cmd{Argv: []string{systemctl, "reset-failed", o.Layout.Label}, MayFail: true})
 	_, err := o.run(ctx, Cmd{Argv: []string{systemctl, "restart", o.Layout.Label}})
 	if o.DryRun {
 		return nil, nil
@@ -847,136 +886,6 @@ func (o *Options) startLaunchd(ctx context.Context) error {
 			why, l.Label, l.LogDir, l.Label)
 	}
 	return nil
-}
-
-// hidden are the paths the full sandbox makes inaccessible: where client and proprietary data
-// usually lives (homes, served sites, mail, backups, databases, containers and virtual machines)
-// and the host's own secrets (SSH, TLS and VPN keys, saved network logins, the Proxmox cluster
-// files). Recipes write nowhere under them. "-" in the unit ignores a path that is not there.
-var hidden = []string{
-	"/home", "/root", "/run/user", "/srv", "/mnt", "/media",
-	"/var/www", "/var/mail", "/var/spool/mail", "/var/backups",
-	"/var/lib/docker", "/var/lib/containers", "/var/lib/mysql", "/var/lib/postgresql",
-	"/var/lib/libvirt", "/var/lib/lxc", "/var/lib/machines", "/var/lib/vz",
-	"/etc/ssh", "/etc/ssl/private", "/etc/pki/tls/private", "/etc/letsencrypt", "/etc/wireguard",
-	"/etc/NetworkManager/system-connections", "/etc/pve",
-}
-
-// homeDirs are what ProtectHome=yes hides.
-var homeDirs = []string{"/home", "/root", "/run/user"}
-
-// covers reports whether hiding p would hide one of the mounts fleetd reports on: p is the mount
-// or above it. systemd hides a path by mounting an empty node over it, and statfs would then
-// measure that node instead of the mount. The mounts are only compared here, never written into
-// the unit.
-func covers(p string, mounts []string) bool {
-	for _, m := range mounts {
-		if m == p || strings.HasPrefix(m, p+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-// SystemdUnit returns the unit file. The daemon runs as root, with only the capabilities recipes
-// need and a system call filter, in both sandboxes; full adds the namespace-based sandbox, which
-// makes the system read-only except where fleetd and recipes write and hides user data. mounts
-// are the mounts fleetd reports on, which stay visible. The unit tells the daemon which sandbox it
-// runs under; the daemon checks that against /proc and reports it to Fleet.
-//
-// The sandbox limits what a bug in the daemon can do; it does not contain a daemon an attacker
-// controls (root may still ask systemd to start any unit). That rests on the signatures: the
-// daemon runs only what the server identity signs, and applies only recipes the owner key signs.
-func SystemdUnit(l Layout, full bool, mounts []string) string {
-	sandbox := proto.SandboxMinimal
-	if full {
-		sandbox = proto.SandboxFull
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, `[Unit]
-Description=fleetd, the Fleet daemon
-Documentation=https://github.com/privatehosting-xyz/fleetd
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=simple
-# Root, so recipes can make accounts, write under %[5]s and manage fleet-* units; what that
-# root may do is cut down below.
-User=%[1]s
-Group=%[1]s
-ExecStart=%[2]s run
-Restart=on-failure
-RestartSec=5s
-RestartPreventExitStatus=%[3]d
-Environment=FLEETD_SANDBOX=%[4]s
-UMask=0077
-NoNewPrivileges=yes
-# The only capabilities kept, for recipes:
-#   CAP_CHOWN         give the files and directories a recipe writes to the account it names
-#   CAP_DAC_OVERRIDE  let useradd update /etc/shadow and /etc/gshadow, which some distributions
-#                     keep at mode 0000
-#   CAP_FOWNER        set the mode of a file once it belongs to that account
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
-AmbientCapabilities=
-RestrictSUIDSGID=yes
-LockPersonality=yes
-RestrictRealtime=yes
-RestrictNamespaces=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryDenyWriteExecute=yes
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
-# @privileged holds the chown calls, which CAP_CHOWN is kept for.
-SystemCallFilter=@chown
-# A call the filter refuses fails with EPERM rather than killing the daemon or the program it ran.
-SystemCallErrorNumber=EPERM
-# No devices but the standard ones (/dev/null and the like) and those nvidia-smi opens for the
-# GPU facts: with CAP_DAC_OVERRIDE, root could otherwise read disks directly.
-DevicePolicy=closed
-DeviceAllow=char-nvidia-frontend rw
-DeviceAllow=char-nvidia-uvm rw
-DeviceAllow=char-nvidia-caps rw
-`, l.User, l.Binary, ExitConfig, sandbox, strings.Join(l.RecipeDirs, " and "))
-	if full {
-		// /etc stays writable as a whole: useradd writes its lock, temporary and backup files
-		// beside the account files and renames them over. fleetd's own policy and unit stay
-		// read-only within it.
-		b.WriteString(`ProtectSystem=strict
-ReadWritePaths=/etc
-`)
-		for _, d := range l.RecipeDirs {
-			if !strings.HasPrefix(d, "/etc/") {
-				fmt.Fprintf(&b, "ReadWritePaths=-%s\n", d)
-			}
-		}
-		fmt.Fprintf(&b, `ReadWritePaths=%s
-ReadOnlyPaths=%s
-ReadOnlyPaths=%s
-PrivateTmp=yes
-ProtectProc=invisible
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-ProtectHostname=yes
-`, l.StateDir, l.PolicyDir, l.Service)
-		if !slices.ContainsFunc(homeDirs, func(p string) bool { return covers(p, mounts) }) {
-			b.WriteString("ProtectHome=yes\n")
-		}
-		for _, p := range hidden {
-			if !covers(p, mounts) {
-				fmt.Fprintf(&b, "InaccessiblePaths=-%s\n", p)
-			}
-		}
-	}
-	b.WriteString(`
-[Install]
-WantedBy=multi-user.target
-`)
-	return b.String()
 }
 
 // LaunchdPlist returns the launchd property list.

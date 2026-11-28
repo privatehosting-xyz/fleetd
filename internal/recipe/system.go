@@ -1,15 +1,15 @@
 package recipe
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 )
 
 // ErrUnsupported is returned where recipes are not applied (every system but Linux).
@@ -34,13 +34,17 @@ type System interface {
 	// Privileged reports whether this process may change the machine: it runs as root. Applying
 	// needs the root daemon; until then every apply is refused as unsupported.
 	Privileged() bool
-	// LookupAccount finds an account by name. "root" must resolve to the owner of system files.
+	// Refresh reads the accounts and unit links again, which the daemon sees only through a
+	// snapshot (see internal/snapshot). An apply starts with it.
+	Refresh(ctx context.Context) error
+	// LookupAccount finds an account by name, as of the last Refresh. "root" must resolve to the
+	// owner of system files.
 	LookupAccount(name string) (Account, bool, error)
 	// CreateAccount makes a system account with its own group, a no-login shell, the given home
-	// (not created) and no other group.
+	// (not created) and no other group, and refreshes the accounts.
 	CreateAccount(ctx context.Context, name, home string) error
-	// UnitLinked reports whether /etc/systemd/system/<unit> is a link to path. It is an error
-	// (errUnitExists) when something else is there.
+	// UnitLinked reports whether /etc/systemd/system/<unit> was a link to path at the last
+	// Refresh. It is an error (errUnitExists) when something else is there.
 	UnitLinked(unit, path string) (bool, error)
 	// LinkUnit asks systemd to link the unit file at path into /etc/systemd/system/.
 	LinkUnit(ctx context.Context, path string) error
@@ -57,16 +61,21 @@ type System interface {
 // status.
 type runner func(ctx context.Context, argv []string) (stdout []byte, exit int, err error)
 
-// hostSystem is the real System for a systemd Linux host. Root is "/" in the daemon; the account
-// files are read under it.
+// hostSystem is the real System for a systemd Linux host. Root is "/" in the daemon, a temporary
+// directory in tests; the programs and the snapshot directory are found under it.
+//
+// The daemon's sandbox hides /etc but for the few files it needs, so the account files and the
+// unit links are read from a snapshot the fleetd binary takes in a transient unit of its own.
 type hostSystem struct {
 	root    string
 	run     runner
+	binary  string // fleetd, which takes the snapshot
 	useradd string
 	nologin string
 	systemd string // systemctl
 	sdrun   string // systemd-run
 	euid    func() int
+	snap    *snapshot.Snapshot
 }
 
 // firstExisting returns the first of paths (under root) that exists, or "".
@@ -79,10 +88,11 @@ func firstExisting(root string, paths ...string) string {
 	return ""
 }
 
-func newHostSystem(root string, run runner) (*hostSystem, error) {
+func newHostSystem(root, binary string, run runner) (*hostSystem, error) {
 	s := &hostSystem{
 		root:    root,
 		run:     run,
+		binary:  binary,
 		useradd: firstExisting(root, "/usr/sbin/useradd", "/sbin/useradd", "/usr/bin/useradd"),
 		nologin: firstExisting(root, "/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin"),
 		systemd: firstExisting(root, "/usr/bin/systemctl", "/bin/systemctl"),
@@ -95,35 +105,30 @@ func newHostSystem(root string, run runner) (*hostSystem, error) {
 	return s, nil
 }
 
-const maxAccountFile = 4 << 20
-
-func (s *hostSystem) readLines(name string) ([][]string, error) {
-	f, err := os.Open(filepath.Join(s.root, name))
+// Refresh takes a new snapshot. It is kept only when it is whole: an error leaves none, so every
+// lookup fails until a Refresh succeeds.
+func (s *hostSystem) Refresh(ctx context.Context) error {
+	s.snap = nil
+	snap, err := snapshot.Refresh(ctx, func(ctx context.Context, argv []string) (int, error) {
+		_, code, err := s.run(ctx, argv)
+		return code, err
+	}, s.sdrun, s.binary, filepath.Join(s.root, snapshot.Dir))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer f.Close()
-	var out [][]string
-	sc := bufio.NewScanner(io.LimitReader(f, maxAccountFile))
-	sc.Buffer(make([]byte, 64<<10), 64<<10)
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		out = append(out, strings.Split(line, ":"))
-	}
-	return out, sc.Err()
+	s.snap = snap
+	return nil
 }
 
+var errNoSnapshot = errors.New("recipe: no snapshot of the accounts")
+
 func (s *hostSystem) LookupAccount(name string) (Account, bool, error) {
-	pw, err := s.readLines("/etc/passwd")
-	if err != nil {
-		return Account{}, false, err
+	if s.snap == nil {
+		return Account{}, false, errNoSnapshot
 	}
 	var a Account
 	found := false
-	for _, f := range pw {
+	for _, f := range s.snap.Passwd {
 		if len(f) == 7 && f[0] == name {
 			uid, err1 := strconv.Atoi(f[2])
 			gid, err2 := strconv.Atoi(f[3])
@@ -138,10 +143,7 @@ func (s *hostSystem) LookupAccount(name string) (Account, bool, error) {
 	if !found {
 		return Account{}, false, nil
 	}
-	gr, err := s.readLines("/etc/group")
-	if err != nil {
-		return Account{}, false, err
-	}
+	gr := s.snap.Group
 	primary := 0
 	for _, f := range gr {
 		if len(f) == 4 && f[2] == strconv.Itoa(a.GID) {
@@ -199,21 +201,22 @@ const AccountUnitPrefix = "fleetd-account-"
 // otherwise turn some of it off (LXC's turns off NoNewPrivileges for every service).
 //
 // useradd may write /etc only: it writes the account files there under lock, temporary and
-// backup names and renames them over. It keeps:
-//   - CAP_CHOWN, to give the new files the owner of the old ones (/etc/shadow is root:shadow on
-//     some distributions);
-//   - CAP_DAC_OVERRIDE, to read and write /etc/shadow and /etc/gshadow, which some distributions
-//     keep at mode 0000;
-//   - CAP_FOWNER, to set the mode of those files.
+// backup names and renames them over. It keeps CAP_CHOWN alone, to give the new files the owner
+// and group of the old ones (/etc/shadow and /etc/gshadow are root:shadow on the Debian family).
+// It needs nothing more where root owns the account files with an owner write bit, as on the
+// Debian family and Arch (0640 and 0600). Where they are mode 0000, as on the Red Hat family,
+// useradd fails here: that would need CAP_DAC_OVERRIDE, which is not given.
+//
+// It has no network namespace of its own (containers often cannot make one, and LXC turns
+// PrivateNetwork off for every service); RestrictAddressFamilies leaves it only local sockets.
 var AccountUnitSandbox = []string{
 	"ProtectSystem=strict",
 	"ReadWritePaths=/etc",
 	"ProtectHome=yes",
 	"PrivateTmp=yes",
 	"PrivateDevices=yes",
-	"PrivateNetwork=yes",
 	"NoNewPrivileges=yes",
-	"CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER",
+	"CapabilityBoundingSet=CAP_CHOWN",
 	"AmbientCapabilities=",
 	"RestrictAddressFamilies=AF_UNIX",
 	"RestrictNamespaces=yes",
@@ -225,6 +228,8 @@ var AccountUnitSandbox = []string{
 	"ProtectKernelModules=yes",
 	"ProtectKernelLogs=yes",
 	"ProtectControlGroups=yes",
+	"ProtectClock=yes",
+	"ProtectHostname=yes",
 	"SystemCallArchitectures=native",
 	"SystemCallFilter=@system-service",
 	"SystemCallErrorNumber=EPERM",
@@ -237,7 +242,10 @@ var AccountUnitSandbox = []string{
 // useradd runs with --no-log-init, so it writes nothing to /var/log, which its sandbox keeps
 // read-only, and the lastlog and faillog entries are not needed for an account with no login.
 func (s *hostSystem) CreateAccount(ctx context.Context, name, home string) error {
-	return s.mustRun(ctx, accountArgv(s.sdrun, s.useradd, s.nologin, name, home)...)
+	if err := s.mustRun(ctx, accountArgv(s.sdrun, s.useradd, s.nologin, name, home)...); err != nil {
+		return err
+	}
+	return s.Refresh(ctx)
 }
 
 func accountArgv(sdrun, useradd, nologin, name, home string) []string {
@@ -251,24 +259,14 @@ func accountArgv(sdrun, useradd, nologin, name, home string) []string {
 }
 
 func (s *hostSystem) UnitLinked(unit, path string) (bool, error) {
-	fi, err := os.Lstat(filepath.Join(s.root, rootSystemd, unit))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+	if s.snap == nil {
+		return false, errNoSnapshot
 	}
-	if err != nil {
-		return false, err
-	}
-	if fi.Mode()&os.ModeSymlink == 0 {
+	linked, there := s.snap.Linked(unit, path)
+	if there && !linked {
 		return false, errUnitExists
 	}
-	target, err := os.Readlink(filepath.Join(s.root, rootSystemd, unit))
-	if err != nil {
-		return false, err
-	}
-	if target != path {
-		return false, errUnitExists
-	}
-	return true, nil
+	return linked, nil
 }
 
 func (s *hostSystem) LinkUnit(ctx context.Context, path string) error {

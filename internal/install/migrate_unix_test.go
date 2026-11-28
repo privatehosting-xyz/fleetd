@@ -127,7 +127,7 @@ func TestUpgradeKeepsTheEnrollment(t *testing.T) {
 	if unit := readFile(t, o.Root, Linux.Service); !strings.Contains(unit, "User=root\n") || strings.Contains(unit, "InaccessiblePaths=-/srv\n") {
 		t.Fatal("unit not rewritten for the policy's mounts")
 	}
-	want := []string{systemctl + " stop", systemctl + " daemon-reload", systemctl + " enable", systemctl + " restart", systemctl + " show"}
+	want := []string{systemctl + " stop", systemctl + " daemon-reload", systemctl + " enable", systemctl + " reset-failed", systemctl + " restart", systemctl + " show"}
 	cmds := h.commands()
 	if len(cmds) != len(want) {
 		t.Fatalf("ran %q", cmds)
@@ -207,6 +207,23 @@ func TestUpgradeRefused(t *testing.T) {
 			fi, _ := os.Lstat(dir)
 			w.other[ino(fi)] = true
 		}, "neither root nor fleetd"},
+		"a root file with another name": {func(t *testing.T, o *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, state.RecipeFile)
+			os.WriteFile(p, []byte("{}"), 0o600)
+			if err := os.Link(p, filepath.Join(o.Root, "elsewhere")); err != nil {
+				t.Fatal(err)
+			}
+		}, "hard link"},
+		"a mount point": {func(t *testing.T, o *Options, w *oldOwners, dir string) {
+			real := isMountPoint
+			t.Cleanup(func() { isMountPoint = real })
+			isMountPoint = func(p string) (bool, error) { return p == dir, nil }
+		}, "is a mount point"},
+		"a mount table that cannot be read": {func(t *testing.T, o *Options, w *oldOwners, dir string) {
+			real := isMountPoint
+			t.Cleanup(func() { isMountPoint = real })
+			isMountPoint = func(p string) (bool, error) { return false, errors.New("no /proc") }
+		}, "mount point"},
 		"no old user": {func(t *testing.T, o *Options, w *oldOwners, dir string) {
 			o.Lookup = func(string) (int, int, error) { return 0, 0, errors.New("unknown user") }
 		}, "neither root nor fleetd"},

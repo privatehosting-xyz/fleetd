@@ -49,6 +49,7 @@ func (a *accounts) UnitActive(context.Context, string) (bool, error)  { return t
 func (a *accounts) RestartUnit(context.Context, string) error         { return nil }
 func (a *accounts) UnitLinked(string, string) (bool, error)           { return true, nil }
 func (a *accounts) LinkUnit(context.Context, string) error            { return nil }
+func (a *accounts) Refresh(context.Context) error                     { return nil }
 
 type recipeRig struct {
 	*rig
@@ -71,7 +72,7 @@ func newRecipeRig(t *testing.T, withKey bool) *recipeRig {
 		System:    &accounts{m: map[string]recipe.Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid()}}},
 		Root:      r.root,
 		LockPath:  dir.RecipeLockPath(),
-		Sandboxed: true,
+		Sandboxed: func() bool { return true },
 	}
 	if withKey {
 		cfg.OwnerKeys = []ed25519.PublicKey{pub}

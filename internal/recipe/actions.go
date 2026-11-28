@@ -30,8 +30,12 @@ type runState struct {
 	dirty bool
 }
 
-// begin finds the owner of system files, which owns the directories file.put walks through.
-func (r *runState) begin() error {
+// begin reads the accounts and unit links afresh and finds the owner of system files, which owns
+// the directories file.put walks through.
+func (r *runState) begin(ctx context.Context) error {
+	if err := r.e.cfg.System.Refresh(ctx); err != nil {
+		return err
+	}
 	root, ok, err := r.e.cfg.System.LookupAccount("root")
 	if err != nil || !ok {
 		return errors.New("recipe: no root account")

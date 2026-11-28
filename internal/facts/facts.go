@@ -52,7 +52,13 @@ type Collector struct {
 	Now      func() time.Time
 	// Exists reports whether a file is there; it never opens or runs it.
 	Exists func(path string) bool
+	// Disks measures the mounts, in their order; nil means MeasureDisk each here. The root
+	// daemon's sandbox hides most mounts from it, so it measures them in a helper instead.
+	Disks func(ctx context.Context, mounts []string) []proto.Disk
 }
+
+// MeasureDisk sizes the file system mounted at mount, as seen from this process.
+func MeasureDisk(mount string) proto.Disk { return (&Collector{}).disk(mount) }
 
 // MaxOutput caps what is read from any one program.
 const MaxOutput = 1 << 20
@@ -168,8 +174,12 @@ func (c *Collector) Collect(ctx context.Context, req Request) proto.Facts {
 		fail(ErrHostname)
 	}
 	c.collectOS(ctx, &f, fail)
-	for _, m := range req.Mounts {
-		f.Disks = append(f.Disks, c.disk(m))
+	if c.Disks != nil && len(req.Mounts) > 0 {
+		f.Disks = append(f.Disks, c.Disks(ctx, req.Mounts)...)
+	} else {
+		for _, m := range req.Mounts {
+			f.Disks = append(f.Disks, c.disk(m))
+		}
 	}
 	if len(req.Services) > 0 {
 		svcs, err := c.services(ctx, req.Services)

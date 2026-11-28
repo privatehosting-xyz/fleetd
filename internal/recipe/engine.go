@@ -34,10 +34,11 @@ type Config struct {
 	// System changes the machine. Nil means recipes are not applied here; every apply is refused
 	// as unsupported.
 	System System
-	// Sandboxed is set when the daemon saw at start that it runs under the full sandbox (see
-	// cmd/fleetd). Without it every apply is refused as unsupported: recipes are applied only by a
-	// daemon that cannot read client data.
-	Sandboxed bool
+	// Sandboxed reports whether the daemon runs under the full sandbox, as /proc shows it now (see
+	// cmd/fleetd). It is asked before recipe.apply is advertised and before each apply; when it is
+	// nil or false the apply is refused as unsupported, before the seq or any state is touched:
+	// recipes are applied only by a daemon that cannot read client data.
+	Sandboxed func() bool
 	// Root is where file paths start: "/" in the daemon, a temporary directory in tests.
 	Root string
 	// LockPath is the file locked while an apply runs.
@@ -75,7 +76,7 @@ func NewEngine(cfg Config) *Engine {
 func (e *Engine) Advertise() bool { return e.supported() && len(e.cfg.OwnerKeys) > 0 }
 
 func (e *Engine) supported() bool {
-	return e.cfg.System != nil && e.cfg.System.Privileged() && e.cfg.Sandboxed
+	return e.cfg.System != nil && e.cfg.System.Privileged() && e.cfg.Sandboxed != nil && e.cfg.Sandboxed()
 }
 
 // Request is one recipe.apply command, already checked by the agent: signed by Fleet, for this
@@ -224,7 +225,11 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		return b
 	}
 	run := &runState{e: e, recipe: r, done: done, files: files}
-	if err := run.begin(); err != nil {
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
+	err = run.begin(bctx)
+	cancel()
+	if err != nil {
+		log.Warn("recipe start", "err", err)
 		return nil, refuse(proto.RecipeStateError)
 	}
 	for i, s := range r.Steps {

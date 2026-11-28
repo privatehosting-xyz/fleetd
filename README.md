@@ -50,78 +50,98 @@ server and answers a fixed set of versioned actions. It never listens on a port.
 
 ### The Linux sandbox
 
-The unit cuts that root down. Both sandboxes set:
+The unit itself holds no sandbox. `fleetd install` writes it as a drop-in,
+`/etc/systemd/system/fleetd.service.d/zzzz-fleetd-sandbox.conf`, named to sort after a
+container's own drop-ins (LXC's turns `NoNewPrivileges=` off for every service). Every list
+setting is reset first, so the drop-in alone says what the sandbox is.
 
-- `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER` and an empty
-  `AmbientCapabilities=`. `CAP_CHOWN` gives a recipe's files to its account, `CAP_DAC_OVERRIDE`
-  lets `useradd` update `/etc/shadow` and `/etc/gshadow` where they are mode 0000, and
-  `CAP_FOWNER` sets the mode of a file once it is the account's. Nothing else: no
-  `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SETUID`, `CAP_NET_*`, `CAP_SYS_MODULE` or
-  `CAP_DAC_READ_SEARCH`.
+The full sandbox is an allowlist. The daemon's file system starts as an empty read-only tmpfs
+(`TemporaryFileSystem=/:ro`) and holds only what is bound into it:
+
+- Read-only: `/usr` (with `/usr/local` hidden again), `/bin`, `/sbin`, `/lib*`, `/proc`, `/sys`;
+  from `/etc` only `os-release`, `resolv.conf`, `hosts`, `nsswitch.conf`, `host.conf`, `gai.conf`,
+  `localtime`, `ld.so.cache` and the TLS roots (`/etc/ssl/certs`, `/etc/ssl/cert.pem`,
+  `/etc/ssl/ca-bundle.pem`, `/etc/pki/tls/certs`, `/etc/pki/ca-trust/extracted`,
+  `/etc/ca-certificates`); the policy `/etc/fleetd`; from `/run` only `/run/systemd/container`
+  and the resolver's directory.
+- Read-write: the state directory `/var/lib/fleetd`, `/etc/fleet` and `/opt/fleet`, the runtime
+  directory `/run/fleetd` (root's, 0700, where the snapshot helper writes) and a private `/tmp`.
+- Sockets: `/run/systemd/private` only, systemd's own socket, which `systemctl` and
+  `systemd-run` use as root. Not the D-Bus system bus, not `/run/user`, not a container runtime's
+  socket (`docker.sock`, `containerd`, `podman`, `incus`, `lxd`), not `/run/systemd/journal`.
+- Devices: `PrivateDevices=yes`, plus the NVIDIA nodes `nvidia-smi` opens for the GPU facts, so
+  root cannot read a disk device.
+- No mount given with `--mount` is bound: the snapshot helper (below) measures them, so a
+  reported mount under a hidden tree exposes nothing of it, not even itself, to the daemon.
+
+Everything else (`/home`, `/root`, `/srv`, `/mnt`, `/media`, `/var` but the state directory,
+`/opt` but `/opt/fleet`, all of `/etc` but the files above, `/etc/systemd/system` among it) is
+not in the daemon's view at all. A directory made later, or a file system mounted later, outside
+the bound trees is not there either.
+
+The rest of the drop-in:
+
+- `CapabilityBoundingSet=CAP_CHOWN` and an empty `AmbientCapabilities=`. `CAP_CHOWN` gives the
+  files and directories a recipe writes to the account the recipe names. The daemon makes each
+  one and sets its mode first, while it is still root's, so it needs neither `CAP_FOWNER` nor
+  `CAP_DAC_OVERRIDE`: file permissions apply to it as to any process, though everything it sees
+  is root's or its own.
 - `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `UMask=0077`, `LockPersonality=yes`,
   `RestrictRealtime=yes`, `RestrictNamespaces=yes`, `MemoryDenyWriteExecute=yes`.
 - `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` and `SystemCallArchitectures=native`.
-- `SystemCallFilter=@system-service`, then `~@privileged @resources`, then `@chown` back for the
-  recipe engine, with `SystemCallErrorNumber=EPERM`.
-- `DevicePolicy=closed`, with `DeviceAllow=` only for the NVIDIA devices `nvidia-smi` opens for
-  the GPU facts, so root cannot read a disk device directly.
+- `SystemCallFilter=@system-service`, then `~@privileged @resources`, then `@chown` back, with
+  `SystemCallErrorNumber=EPERM`.
+- `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`,
+  `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`.
 
-The full sandbox adds the namespace-based settings:
+The daemon believes none of this from the unit. For every report and every apply it reads
+`/proc/self/status` and `/proc/self/mountinfo` and calls the sandbox full only when no_new_privs
+is set, a seccomp filter is in force, the bounding set is `CAP_CHOWN` alone, `/` is a read-only
+tmpfs, `/usr`, `/proc`, `/sys` and the policy are read-only, and every mount point is one of the
+allowlist above, with none read-write at or under a read-only tree or in `/etc` outside
+`/etc/fleet`. Only then does it offer and accept `recipe.apply`; the facts report `sandbox: full`.
 
-- `ProtectSystem=strict`: the whole system is read-only except `/etc` (where `useradd` writes its
-  lock, temporary and backup files beside the account files, and recipes write `/etc/fleet` and
-  `fleet-*` units), `/opt/fleet` and the state directory `/var/lib/fleetd`. `/etc/fleetd` (the
-  policy) and the daemon's own unit stay read-only. `/var/lib/fleet`, where recipe accounts have
-  their homes, is not writable: recipes do not create home directories.
-- `PrivateTmp=yes`, `ProtectProc=invisible`, `ProtectKernelTunables=yes`,
-  `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`,
-  `ProtectClock=yes`, `ProtectHostname=yes`.
-- User data hidden: `ProtectHome=yes` and `InaccessiblePaths=` over `/home`, `/root`,
-  `/run/user`, `/srv`, `/mnt`, `/media`, `/var/www`, `/var/mail`, `/var/spool/mail`,
-  `/var/backups`, the container, VM and database stores under `/var/lib` (`docker`, `containers`,
-  `mysql`, `postgresql`, `libvirt`, `lxc`, `machines`, `vz`), and host secrets (`/etc/ssh`,
-  `/etc/ssl/private`, `/etc/pki/tls/private`, `/etc/letsencrypt`, `/etc/wireguard`,
-  `/etc/NetworkManager/system-connections`, `/etc/pve`). Each is optional (`-`), so a path a
-  host does not have is skipped. A mount given with `--mount` is left visible, with every listed
-  path above it, because hiding a path mounts an empty node over it and the disk numbers would
-  then be for that node; a mount under a home directory drops `ProtectHome=` (the other home
-  paths are still hidden one by one).
+Two transient units the daemon starts with `systemd-run` have their own sandbox, set as unit
+properties and again as drop-ins: `fleetd-account-<name>.service` runs `useradd` with a fixed
+command line, may write `/etc` only and keeps `CAP_CHOWN` alone (see
+[docs/recipes.md](docs/recipes.md)); `fleetd-snapshot.service` runs `fleetd snapshot`, which
+keeps no capability, may write `/run/fleetd` only and copies out what the daemon cannot see:
+`/etc/passwd` and `/etc/group` without password fields, the `fleet-*` names in
+`/etc/systemd/system` and the size of the reported mounts.
 
-With `--sandbox auto` (the default), if systemd cannot set up the namespaces the full sandbox
-needs (exit status 226, as in some containers), the installer falls back to the minimal one and
-says so. In an unprivileged LXC container, directive by directive:
+`fleetd install` writes the full sandbox. If systemd on a machine cannot set it up (the start
+fails with exit status 226), install fails and says so; it does not fall back.
+`--sandbox minimal` must be asked for: it keeps no capability, the filter and no_new_privs, but
+has no namespace of its own, so the daemon can read everything root can, including client data.
+**It does not meet the rule that the daemon cannot read client data.** Under it the daemon reports
+`sandbox: minimal`, does not offer `recipe.apply` and refuses every recipe.
 
-- The capability bounding set, `NoNewPrivileges=`, the system call filter, the address family
-  and personality restrictions and `MemoryDenyWriteExecute=` are plain process settings and are
-  kept: if seccomp itself is unavailable the unit fails to start rather than run without it.
-- The namespace settings (`ProtectSystem=`, `ProtectHome=`, `InaccessiblePaths=`,
-  `PrivateTmp=`, the `Protect*` kernel settings) need mount namespaces. Where systemd cannot make
-  them the start fails with 226 and `auto` drops to minimal; `--sandbox full` then fails instead.
-- `DevicePolicy=` uses a cgroup BPF program. Where the container cannot attach one, systemd
-  logs a warning and starts the daemon without the device rule; the container's own device rules
-  still apply.
-- `ProtectProc=` needs systemd 247 or later and is ignored before that.
+Tested in an Ubuntu 24.04 VM (systemd 255) and an unprivileged Arch LXC container (systemd 262)
+with nesting off and on: the full sandbox starts and verifies in each.
 
 ### What the sandbox does not guarantee
 
-- It limits what a bug in the daemon can do; it does not contain a daemon an attacker controls.
-  Root may ask systemd over D-Bus to start or change any unit, and `/etc` and
-  `/etc/systemd/system` are writable, so a daemon running code of the attacker's choosing could
-  leave the sandbox. That rests on the signatures: the daemon runs only actions the pinned server
-  identity signs and applies only recipes the built-in owner key signs.
-- The hidden list is a list. Data elsewhere (another application's files under `/var/lib` or
-  `/opt`, say) is readable by the daemon: with `CAP_DAC_OVERRIDE`, `CAP_CHOWN` and `CAP_FOWNER`
-  file permissions and ACLs do not stop it. Only the mount view does.
-- Other processes' files through `/proc/<pid>/root` are out of reach only because
-  `CAP_SYS_PTRACE` is not kept; a process of the same uid that is not otherwise protected can
-  still be reached.
-- The minimal sandbox has no read-only system and hides nothing: the daemon sees the whole file
-  system as root, cut down only by its capabilities, system call filter and device rule.
+- The sandbox limits what the daemon itself reads and writes. It does not limit what the daemon
+  can ask systemd to do: through `/run/systemd/private` it can link, enable and start `fleet-*`
+  units, and start the two transient units, and those run outside its sandbox. Code execution in
+  the daemon together with a valid owner-signed recipe is therefore root on the machine. The
+  control is the owner signature: the daemon applies only recipes the built-in owner key signs,
+  runs only actions the pinned server identity signs, and a build with no owner key refuses every
+  recipe. An attacker running code in the daemon without such a recipe can still talk to systemd
+  as root; the sandbox does not stop that.
+- A file bound on its own (`resolv.conf`, `hosts`, `localtime`) is the file as it was at start;
+  one replaced later by rename is seen at the next start.
+- A file system mounted later inside a bound tree shows up in the daemon's view. Under the state,
+  `/etc/fleet` or `/opt/fleet` that is allowed; anywhere else in the allowlist, or read-write under
+  a read-only tree, the daemon stops calling the sandbox full and refuses recipes until it is
+  gone. A file system mounted later outside the bound trees is not seen.
+- `/proc` is the host's (the container's): the daemon can read other processes' command lines and
+  environment where the kernel lets root, and their files through `/proc/<pid>/root` are out of
+  reach only because `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` are not kept.
 - With SELinux enforcing, `NoNewPrivileges=yes` stops domain transitions, so `useradd` runs in
   the daemon's domain; a policy that needs the transition makes account steps fail.
-- `useradd` on a system set to create mail spools tries `/var/spool/mail`, which is hidden; it
-  warns and goes on.
-- The device rule may be skipped in a container (see above).
+- `useradd` on a system set to create mail spools tries `/var/spool/mail`, which it may not
+  write; it warns and goes on.
 - `AF_NETLINK` is not allowed, so `useradd` cannot send audit records; it goes on without them.
 
 ## Install
@@ -191,7 +211,7 @@ the same way on every supported system without assuming a package manager, and t
 unit and policy come from the same code that the tests check.
 
 ```
-fleetd install [--mount PATH]... [--service NAME]... [--sandbox auto|full|minimal] [--dry-run] < code
+fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
 fleetd uninstall [--dry-run]
 fleetd fingerprint        # this machine's name and key fingerprint, to compare in Fleet
 fleetd version

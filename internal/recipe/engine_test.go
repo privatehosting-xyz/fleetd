@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig/sshsigtest"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/internal/testguard"
@@ -29,16 +30,17 @@ func TestMain(m *testing.M) { testguard.Main(m) }
 // fakeSystem is the machine as far as accounts and systemd go. It outlives a simulated crash, as
 // a real machine would.
 type fakeSystem struct {
-	mu       sync.Mutex
-	accounts map[string]Account
-	enabled  map[string]bool
-	active   map[string]bool
-	links    map[string]string // unit name to the file systemd links it to
-	reloads  int
-	restarts int
-	events   *[]string
-	hook     func(string)
-	failOn   string // a method name that fails
+	mu        sync.Mutex
+	accounts  map[string]Account
+	enabled   map[string]bool
+	active    map[string]bool
+	links     map[string]string // unit name to the file systemd links it to
+	reloads   int
+	restarts  int
+	refreshes int
+	events    *[]string
+	hook      func(string)
+	failOn    string // a method name that fails
 	// unprivileged makes Privileged false, as for a daemon not running as root.
 	unprivileged bool
 }
@@ -66,6 +68,16 @@ func (f *fakeSystem) fail(m string) error {
 	if f.failOn == m {
 		return errors.New("fake failure")
 	}
+	return nil
+}
+
+func (f *fakeSystem) Refresh(context.Context) error {
+	if err := f.fail("Refresh"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.refreshes++
+	f.mu.Unlock()
 	return nil
 }
 
@@ -205,7 +217,7 @@ func (r *rig) engine(hook func(string)) *Engine {
 		System:    r.sys,
 		Root:      r.root,
 		LockPath:  r.dir.RecipeLockPath(),
-		Sandboxed: !r.unsandboxed,
+		Sandboxed: func() bool { return !r.unsandboxed },
 		hook:      hook,
 	})
 }
@@ -814,9 +826,45 @@ func TestUnsandboxed(t *testing.T) {
 	if _, err := os.Stat(r.dir.RecipeLockPath()); err == nil {
 		t.Fatal("lock file made")
 	}
+	// The check is made at each call, so the same engine applies once the sandbox is whole, and
+	// refuses again when it no longer is (a mount that appeared later, say).
 	r.unsandboxed = false
-	if _, rerr := r.engine(nil).Apply(context.Background(), Request{Seq: 5, Args: args}, nil); rerr != nil {
+	if r.sys.refreshes != 0 {
+		t.Fatal("a refused apply took a snapshot")
+	}
+	if !e.Advertise() {
+		t.Fatal("not advertised under the full sandbox")
+	}
+	if _, rerr := e.Apply(context.Background(), Request{Seq: 5, Args: args}, nil); rerr != nil {
 		t.Fatalf("after: %+v", rerr)
+	}
+	if r.sys.refreshes != 1 {
+		t.Fatalf("an apply took %d snapshots", r.sys.refreshes)
+	}
+	r.unsandboxed = true
+	before, _ := r.dir.ReadRecipeState()
+	_, rerr = e.Apply(context.Background(), Request{Seq: 6, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeUnsupported)
+	if after, _ := r.dir.ReadRecipeState(); string(after) != string(before) {
+		t.Fatal("state changed by a refused apply")
+	}
+	// No check at all is no sandbox.
+	cfg := r.engine(nil).cfg
+	cfg.Sandboxed = nil
+	if NewEngine(cfg).Advertise() {
+		t.Fatal("advertised with no sandbox check")
+	}
+}
+
+// An apply whose snapshot of the accounts fails stops before any step.
+func TestRefreshFails(t *testing.T) {
+	r := newRig(t)
+	r.sys.failOn = "Refresh"
+	_, rerr := r.apply(r.engine(nil), r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeStateError)
+	r.untouched()
+	if len(r.events) != 0 {
+		t.Fatalf("a step ran: %v", r.events)
 	}
 }
 
@@ -1296,15 +1344,42 @@ func TestHostSystem(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("root:x:0:0:root:/root:/bin/bash\n# c\nfleet-web:x:998:997::/var/lib/fleet/web:/usr/sbin/nologin\n"+
 		"fleet-db:x:996:995::/var/lib/fleet/db:/usr/sbin/nologin\n"), 0o644)
 	os.WriteFile(filepath.Join(root, "etc/group"), []byte("root:x:0:\nsudo:x:27:alice,fleet-web\nfleet-web:x:997:\nfleet-db:x:995:\nshare:x:995:\n"), 0o644)
+	unitDir := filepath.Join(root, "etc/systemd/system")
+	os.MkdirAll(unitDir, 0o755)
+	if err := os.MkdirAll(filepath.Join(root, snapshot.Dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The helper is played by the runner: on its command line it takes the snapshot of root.
 	var calls []string
-	s, err := newHostSystem(root, func(_ context.Context, argv []string) ([]byte, int, error) {
-		calls = append(calls, strings.Join(argv, " "))
-		if argv[1] == "is-enabled" {
+	helperFails := false
+	const binary = "/usr/lib/fleetd/fleetd"
+	snapArgv := strings.Join(snapshot.Argv("/usr/bin/systemd-run", binary), " ")
+	s, err := newHostSystem(root, binary, func(_ context.Context, argv []string) ([]byte, int, error) {
+		line := strings.Join(argv, " ")
+		calls = append(calls, line)
+		switch {
+		case line == snapArgv:
+			if helperFails {
+				return nil, 1, nil
+			}
+			snap, err := snapshot.Take(root, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return nil, 0, snapshot.Write(filepath.Join(root, snapshot.Dir), snap)
+		case argv[1] == "is-enabled":
 			return []byte("disabled\n"), 1, nil
 		}
 		return nil, 0, nil
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LookupAccount("root"); !errors.Is(err, errNoSnapshot) {
+		t.Fatalf("lookup before a snapshot: %v", err)
+	}
+	ctx := context.Background()
+	if err := s.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
 	a, ok, err := s.LookupAccount("fleet-web")
@@ -1326,7 +1401,7 @@ func TestHostSystem(t *testing.T) {
 	if _, ok, _ := s.LookupAccount("fleet-none"); ok {
 		t.Fatal("found a missing account")
 	}
-	ctx := context.Background()
+	calls = nil
 	s.CreateAccount(ctx, "fleet-db", "/var/lib/fleet/db")
 	s.DaemonReload(ctx)
 	on, _ := s.UnitEnabled(ctx, "fleet-db.service")
@@ -1336,6 +1411,11 @@ func TestHostSystem(t *testing.T) {
 	if on || !act {
 		t.Fatal("unit state misread")
 	}
+	// useradd keeps CAP_CHOWN alone. Drop-ins add to a capability set, so none may name more.
+	if all := strings.Join(AccountUnitSandbox, "\n"); !strings.Contains(all, "CapabilityBoundingSet=CAP_CHOWN\n") ||
+		strings.Count(all, "CAP_") != 1 {
+		t.Fatalf("useradd capabilities: %v", AccountUnitSandbox)
+	}
 	props := ""
 	for _, p := range AccountUnitSandbox {
 		props += " --property=" + p
@@ -1344,6 +1424,7 @@ func TestHostSystem(t *testing.T) {
 		"/usr/bin/systemd-run --quiet --collect --no-ask-password --service-type=oneshot --unit=fleetd-account-fleet-db.service" +
 			" --description=fleetd: make account fleet-db" + props +
 			" -- /usr/sbin/useradd --system --user-group --no-create-home --no-log-init --home-dir /var/lib/fleet/db --shell /usr/sbin/nologin -- fleet-db",
+		snapArgv,
 		"/usr/bin/systemctl daemon-reload",
 		"/usr/bin/systemctl is-enabled -- fleet-db.service",
 		"/usr/bin/systemctl enable -- fleet-db.service",
@@ -1354,19 +1435,24 @@ func TestHostSystem(t *testing.T) {
 		t.Fatalf("calls:\n%s", strings.Join(calls, "\n"))
 	}
 
-	// A unit is linked only as systemd links it: a symbolic link to the recipe's file.
-	unitDir := filepath.Join(root, "etc/systemd/system")
-	os.MkdirAll(unitDir, 0o755)
+	// A unit is linked only as systemd links it: a symbolic link to the recipe's file. The links
+	// are seen as of the last snapshot.
 	const p = "/etc/fleet/db/units/fleet-db.service"
 	if ok, err := s.UnitLinked("fleet-db.service", p); ok || err != nil {
 		t.Fatalf("missing link: %v %v", ok, err)
 	}
 	os.Symlink(p, filepath.Join(unitDir, "fleet-db.service"))
-	if ok, err := s.UnitLinked("fleet-db.service", p); !ok || err != nil {
-		t.Fatalf("link: %v %v", ok, err)
+	if ok, _ := s.UnitLinked("fleet-db.service", p); ok {
+		t.Fatal("link seen before a snapshot")
 	}
 	os.Symlink("/etc/fleet/x/units/fleet-db.service", filepath.Join(unitDir, "fleet-dbx.service"))
 	os.WriteFile(filepath.Join(unitDir, "fleet-dby.service"), nil, 0o644)
+	if err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.UnitLinked("fleet-db.service", p); !ok || err != nil {
+		t.Fatalf("link: %v %v", ok, err)
+	}
 	for _, u := range []string{"fleet-dbx.service", "fleet-dby.service"} {
 		if _, err := s.UnitLinked(u, "/etc/fleet/db/units/"+u); !errors.Is(err, errUnitExists) {
 			t.Fatalf("%s: %v", u, err)
@@ -1377,9 +1463,20 @@ func TestHostSystem(t *testing.T) {
 	if fmt.Sprint(calls) != "[/usr/bin/systemctl link -- "+p+"]" {
 		t.Fatalf("link: %v", calls)
 	}
+	// A helper that fails leaves no snapshot, so nothing is looked up from an old one.
+	helperFails = true
+	if err := s.Refresh(ctx); err == nil {
+		t.Fatal("refresh with a failing helper")
+	}
+	if _, _, err := s.LookupAccount("root"); !errors.Is(err, errNoSnapshot) {
+		t.Fatalf("lookup after a failed refresh: %v", err)
+	}
+	if _, err := s.UnitLinked("fleet-db.service", p); !errors.Is(err, errNoSnapshot) {
+		t.Fatalf("link after a failed refresh: %v", err)
+	}
 	// Without systemd-run, recipes cannot make accounts, and the system is not made at all.
 	os.Remove(filepath.Join(root, "usr/bin/systemd-run"))
-	if _, err := newHostSystem(root, nil); err == nil {
+	if _, err := newHostSystem(root, binary, nil); err == nil {
 		t.Fatal("made without systemd-run")
 	}
 }

@@ -81,7 +81,37 @@ func (o *Options) checkStateDir(old int) (fs.FileInfo, error) {
 		uid, _ := owner(fi)
 		return nil, fmt.Errorf("install: %s is owned by uid %d, neither root nor %s; fleetd will not use it", p, uid, o.Layout.OldUser)
 	}
+	// A mount point is refused: what is mounted there, and whether it stays, is not install's to
+	// say, and the daemon's sandbox binds the directory, not what is mounted on it.
+	mounted, err := o.stateMounted(fi)
+	if err != nil {
+		return nil, fmt.Errorf("install: checking whether %s is a mount point: %w", p, err)
+	}
+	if mounted {
+		return nil, fmt.Errorf("install: %s is a mount point; fleetd will not use it", p)
+	}
 	return fi, nil
+}
+
+// stateMounted reports whether the state directory fi describes is a mount point: on another
+// device than its parent, or listed as one by the kernel.
+func (o *Options) stateMounted(fi fs.FileInfo) (bool, error) {
+	full := o.path(o.Layout.StateDir)
+	pfi, err := os.Stat(filepath.Dir(full))
+	if err != nil {
+		return false, err
+	}
+	if devOf(fi) != devOf(pfi) {
+		return true, nil
+	}
+	return isMountPoint(full)
+}
+
+func devOf(fi fs.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Dev)
+	}
+	return 0
 }
 
 // stateEntries checks every entry of the state directory and returns them.
@@ -114,6 +144,10 @@ func (o *Options) stateEntries(old int) ([]stateEntry, error) {
 		}
 		uid, _ := owner(e.fi)
 		switch {
+		case uid == o.trustedUID() && linkCount(e.fi) > 1:
+			// A root file with another name elsewhere: the daemon would trust whatever that other
+			// name is, which may not be fleetd's.
+			return nil, refuse("is root's and has another name (a hard link)")
 		case slices.Contains(rootNames, base) && uid != o.trustedUID():
 			return nil, refuse(fmt.Sprintf("is owned by uid %d, but only the root daemon writes it", uid))
 		case !o.stateOwnerOK(e.fi, old):
@@ -156,7 +190,16 @@ func (o *Options) migrateState() error {
 		return err
 	}
 	if !there {
-		return o.mkdir(l.StateDir, 0o700, "root")
+		if err := o.mkdir(l.StateDir, 0o700, "root"); err != nil || o.DryRun {
+			return err
+		}
+		// A new directory takes the default ACL of its parent, if it has one.
+		d, err := os.OpenFile(o.path(l.StateDir), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		return stripACL(d)
 	}
 	if err := o.parents(filepath.Dir(l.StateDir), filepath.Base(l.StateDir)); err != nil {
 		return err
@@ -190,6 +233,10 @@ func (o *Options) migrateState() error {
 	if err := d.Chmod(0o700); err != nil {
 		return err
 	}
+	// No ACL may let anyone else in, nor give the files made in it from now on an ACL.
+	if err := stripACL(d); err != nil {
+		return fmt.Errorf("install: removing the ACL of %s: %w", l.StateDir, err)
+	}
 	if err := d.Sync(); err != nil {
 		return err
 	}
@@ -217,6 +264,10 @@ func (o *Options) migrateState() error {
 			continue
 		}
 		if uid, _ := owner(e.fi); uid == o.trustedUID() && e.fi.Mode().Perm() == 0o600 && linkCount(e.fi) == 1 {
+			// Kept as it is, but with no ACL.
+			if err := o.stripFileACL(full, e); err != nil {
+				return fmt.Errorf("install: removing the ACL of %s/%s: %w", l.StateDir, e.name, err)
+			}
 			continue
 		}
 		if err := o.copyToRoot(d, full, e); err != nil {
@@ -268,6 +319,24 @@ func (o *Options) copyToRoot(d *os.File, full string, e stateEntry) error {
 	}
 	ok = true
 	return d.Sync()
+}
+
+// stripFileACL removes any ACL from the file e of the locked state directory.
+func (o *Options) stripFileACL(full string, e stateEntry) error {
+	p := filepath.Join(full, e.name)
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(e.fi, ffi) {
+		return errors.New("changed while install looked at it")
+	}
+	return stripACL(f)
 }
 
 // readNoFollow reads the regular file p, which must still be the file fi describes, without

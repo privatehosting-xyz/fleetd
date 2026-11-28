@@ -225,12 +225,21 @@ func TestInstallLinux(t *testing.T) {
 		t.Fatalf("state dir mode %o", fi.Mode().Perm())
 	}
 	unit := readFile(t, o.Root, Linux.Service)
-	if !strings.Contains(unit, "ProtectSystem=strict") || !strings.Contains(unit, "User=root\n") {
-		t.Fatal("full root sandbox not used")
+	if unit != SystemdUnit(Linux) || !strings.Contains(unit, "User=root\n") {
+		t.Fatal("unit not written")
 	}
-	// The mount the policy reports on stays visible to the daemon.
-	if strings.Contains(unit, "InaccessiblePaths=-/srv\n") || !strings.Contains(unit, "InaccessiblePaths=-/home\n") {
-		t.Fatal("hidden paths wrong for the mount /srv")
+	// The full sandbox is the default, in a drop-in; the transient units get theirs.
+	for _, d := range Linux.dropIns(true) {
+		if readFile(t, o.Root, d.path) != d.data {
+			t.Fatalf("drop-in %s not written", d.path)
+		}
+		if got := perm(t, o.Root, d.path); got != 0o644 {
+			t.Fatalf("%s is %o", d.path, got)
+		}
+	}
+	if sb := readFile(t, o.Root, Linux.Service+".d/"+DropInName); !strings.Contains(sb, "TemporaryFileSystem=/:ro\n") ||
+		!strings.Contains(sb, "CapabilityBoundingSet=CAP_CHOWN\n") {
+		t.Fatal("full sandbox not used")
 	}
 	// No user is made on Linux: the daemon is root.
 	if _, err := os.Lstat(filepath.Join(o.Root, Linux.Sysusers)); err == nil {
@@ -242,7 +251,7 @@ func TestInstallLinux(t *testing.T) {
 			t.Fatalf("%s is %o", d, got)
 		}
 	}
-	want := []string{Linux.Binary + " enroll", systemctl + " daemon-reload", systemctl + " enable", systemctl + " restart", systemctl + " show"}
+	want := []string{Linux.Binary + " enroll", systemctl + " daemon-reload", systemctl + " enable", systemctl + " reset-failed", systemctl + " restart", systemctl + " show"}
 	cmds := h.commands()
 	if len(cmds) != len(want) {
 		t.Fatalf("ran %q", cmds)
@@ -260,9 +269,6 @@ func TestInstallLinux(t *testing.T) {
 	// The enroll output, with the machine key fingerprint, is shown.
 	if !strings.Contains(out.String(), "machine key SHA256:testfingerprint") {
 		t.Fatalf("fingerprint not shown:\n%s", out)
-	}
-	if !strings.Contains(unit, "Environment=FLEETD_SANDBOX=full\n") {
-		t.Fatal("sandbox not reported")
 	}
 
 	// Install with a code on an enrolled machine is refused before anything is touched, with
@@ -283,52 +289,50 @@ func TestInstallLinux(t *testing.T) {
 	}
 }
 
-func TestInstallLinuxSandboxFallback(t *testing.T) {
+// TestInstallLinuxNoFallback: a daemon the full sandbox keeps from starting is an install error
+// that names --sandbox minimal; install never turns to the minimal sandbox by itself.
+func TestInstallLinuxNoFallback(t *testing.T) {
+	dropIn := Linux.Service + ".d/" + DropInName
+	for _, st := range []string{"ExecMainStatus=226\nActiveState=activating\n", "ExecMainStatus=226\nActiveState=failed\n", "ExecMainStatus=3\nActiveState=failed\n"} {
+		h, o, _ := setup(t, Linux)
+		h.status = []string{st, "ExecMainStatus=0\nActiveState=active\n"}
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), "did not start") || !strings.Contains(err.Error(), "--sandbox minimal") {
+			t.Fatalf("%q: %v", st, err)
+		}
+		if h.ranPrefix(systemctl+" restart") != 1 || readFile(t, o.Root, dropIn) != sandboxConf(Linux, true) {
+			t.Fatalf("%q: fell back: %q", st, h.commands())
+		}
+	}
+
+	// A restart that fails is an error whatever the status says after.
+	h, o, _ := setup(t, Linux)
+	h.fail = map[string]error{systemctl + " restart": errors.New("exit status 1")}
+	h.status = []string{"ExecMainStatus=1\nActiveState=failed\n"}
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "exit status 1") {
+		t.Fatalf("failed start: %v", err)
+	}
+
+	// --sandbox minimal is written only when asked for, and said to be less.
 	h, o, out := setup(t, Linux)
-	h.status = []string{"ExecMainStatus=226\nActiveState=activating\n", "ExecMainStatus=0\nActiveState=active\n"}
+	o.Sandbox = "minimal"
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	unit := readFile(t, o.Root, Linux.Service)
-	if strings.Contains(unit, "ProtectSystem") || !strings.Contains(unit, "FLEETD_SANDBOX=minimal") {
-		t.Fatal("full sandbox kept after status 226")
-	}
-	if h.ranPrefix(systemctl+" restart") != 2 || !strings.Contains(out.String(), "minimal sandbox") {
-		t.Fatalf("no fallback restart: %q", h.commands())
+	if readFile(t, o.Root, dropIn) != sandboxConf(Linux, false) || !strings.Contains(out.String(), "refuses every recipe") {
+		t.Fatalf("minimal not written: %s", out)
 	}
 
-	// The minimal sandbox that still fails is an error too.
-	h, o, _ = setup(t, Linux)
-	h.status = []string{"ExecMainStatus=226\nActiveState=failed\n"}
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
-		t.Fatalf("failed fallback: %v", err)
-	}
-
-	// --sandbox full never falls back, and a failed start is an error.
-	h, o, _ = setup(t, Linux)
-	o.Sandbox = "full"
-	h.fail = map[string]error{systemctl + " restart": errors.New("exit status 1")}
-	h.status = []string{"ExecMainStatus=1\nActiveState=failed\n"}
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
-		t.Fatalf("failed start: %v", err)
-	}
-	if h.ranPrefix(systemctl+" restart") != 1 {
-		t.Fatalf("full sandbox fell back: %q", h.commands())
-	}
-
-	// A start that dies without the 226 status (a crash, a bad policy) is not a success, whatever
-	// the restart command said.
-	h, o, _ = setup(t, Linux)
-	h.status = []string{"ExecMainStatus=3\nActiveState=failed\n"}
-	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "did not start") {
-		t.Fatalf("crashed start: %v", err)
-	}
-	if h.ranPrefix(systemctl+" restart") != 1 {
-		t.Fatalf("fell back without status 226: %q", h.commands())
-	}
-	o.Sandbox = "bogus"
-	if err := Install(context.Background(), o); err == nil {
-		t.Fatal("bad sandbox accepted")
+	// Any other word is refused before anything is touched.
+	for _, bad := range []string{"bogus", "auto", "Full"} {
+		h, o, _ = setup(t, Linux)
+		o.Sandbox = bad
+		if err := Install(context.Background(), o); err == nil || len(h.ran) != 0 {
+			t.Fatalf("%q accepted: %v %q", bad, err, h.commands())
+		}
+		if _, err := os.Lstat(filepath.Join(o.Root, Linux.PolicyFile)); err == nil {
+			t.Fatalf("%q: policy written", bad)
+		}
 	}
 }
 
@@ -545,7 +549,13 @@ func TestUninstall(t *testing.T) {
 		if err := Uninstall(context.Background(), o); err != nil {
 			t.Fatalf("%s: %v", l.OS, err)
 		}
-		for _, p := range append([]string{l.Service, l.Binary, filepath.Dir(l.Binary), l.StateDir, l.PolicyDir, l.LogDir, l.NewsysConf, l.Sysusers}, l.RecipeDirs...) {
+		left := append([]string{l.Service, l.Binary, filepath.Dir(l.Binary), l.StateDir, l.PolicyDir, l.LogDir, l.NewsysConf, l.Sysusers}, l.RecipeDirs...)
+		if l.OS == "linux" {
+			for _, d := range l.dropIns(true) {
+				left = append(left, d.path, filepath.Dir(d.path))
+			}
+		}
+		for _, p := range left {
 			if p == "" {
 				continue
 			}
@@ -625,66 +635,77 @@ func TestDryRunTouchesNothing(t *testing.T) {
 }
 
 func TestSystemdUnit(t *testing.T) {
-	full, min := SystemdUnit(Linux, true, nil), SystemdUnit(Linux, false, nil)
-	for _, want := range []string{"User=root\n", "Group=root\n", "ExecStart=/usr/lib/fleetd/fleetd run", "Restart=on-failure",
-		"RestartPreventExitStatus=3", "UMask=0077\n", "NoNewPrivileges=yes\n", "CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER\n",
-		"AmbientCapabilities=\n", "RestrictSUIDSGID=yes\n", "DevicePolicy=closed\n", "SystemCallErrorNumber=EPERM\n", "WantedBy=multi-user.target"} {
-		if !strings.Contains(full, want) || !strings.Contains(min, want) {
+	u := SystemdUnit(Linux)
+	for _, want := range []string{"User=root\n", "Group=root\n", "ExecStart=/usr/lib/fleetd/fleetd run\n", "Restart=on-failure\n",
+		"RestartPreventExitStatus=3\n", "WantedBy=multi-user.target\n"} {
+		if !strings.Contains(u, want) {
 			t.Errorf("unit lacks %q", want)
 		}
 	}
-	// Root's own state directory: never a DynamicUser or a StateDirectory= that would chown it.
-	for _, bad := range []string{"User=fleetd", "StateDirectory=", "DynamicUser", "CAP_SYS_ADMIN", "CAP_SYS_PTRACE", "CAP_SETUID", "CAP_NET_ADMIN", "PrivateDevices"} {
-		if strings.Contains(full, bad) || strings.Contains(min, bad) {
+	// The sandbox is all in the drop-in.
+	for _, bad := range []string{"Protect", "Capability", "SystemCall", "Paths=", "TemporaryFileSystem", "Environment", "StateDirectory", "DynamicUser"} {
+		if strings.Contains(u, bad) {
 			t.Errorf("unit has %q", bad)
 		}
 	}
-	if !strings.Contains(full, "ProtectSystem=strict") || strings.Contains(min, "ProtectSystem") {
-		t.Fatal("sandbox levels wrong")
+
+	full, min := sandboxConf(Linux, true), sandboxConf(Linux, false)
+	// Each list setting is reset first, so nothing a unit or another drop-in says is added to.
+	for _, reset := range []string{"CapabilityBoundingSet=\n", "SystemCallFilter=\n", "RestrictAddressFamilies=\n", "DeviceAllow=\n",
+		"ReadWritePaths=\n", "ReadOnlyPaths=\n", "InaccessiblePaths=\n", "TemporaryFileSystem=\n", "BindPaths=\n", "BindReadOnlyPaths=\n"} {
+		for name, c := range map[string]string{"full": full, "minimal": min} {
+			if !strings.Contains(c, reset) {
+				t.Errorf("%s does not reset %q", name, reset)
+			}
+		}
 	}
-	// The minimal sandbox keeps what needs no namespaces; @chown comes after the deny list so the
-	// recipe engine can chown its files.
-	for _, want := range []string{"SystemCallFilter=@system-service\nSystemCallFilter=~@privileged @resources\n", "SystemCallFilter=@chown\n",
-		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n", "MemoryDenyWriteExecute=yes\n", "RestrictNamespaces=yes\n", "SystemCallArchitectures=native\n",
-		"DeviceAllow=char-nvidia-frontend rw\n"} {
-		if !strings.Contains(min, want) || !strings.Contains(full, want) {
+	for _, want := range []string{"UMask=0077\n", "NoNewPrivileges=yes\n", "AmbientCapabilities=\n", "RestrictSUIDSGID=yes\n",
+		"SystemCallFilter=@system-service\nSystemCallFilter=~@privileged @resources\n", "SystemCallErrorNumber=EPERM\n",
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n", "MemoryDenyWriteExecute=yes\n", "SystemCallArchitectures=native\n"} {
+		if !strings.Contains(full, want) || !strings.Contains(min, want) {
 			t.Errorf("a sandbox lacks %q", want)
 		}
 	}
-	// Namespace-based settings are in the full one only.
-	for _, want := range []string{"ProtectProc=invisible\n", "ProtectHome=yes\n", "InaccessiblePaths=-/home\n", "InaccessiblePaths=-/root\n",
-		"InaccessiblePaths=-/etc/ssh\n", "InaccessiblePaths=-/var/lib/docker\n", "PrivateTmp=yes\n", "ReadWritePaths=/etc\n",
-		"ReadWritePaths=-/opt/fleet\n", "ReadWritePaths=/var/lib/fleetd\n", "ReadOnlyPaths=/etc/fleetd\n", "ReadOnlyPaths=/etc/systemd/system/fleetd.service\n"} {
-		if !strings.Contains(full, want) || strings.Contains(min, want) {
-			t.Errorf("%q misplaced", want)
+	// The full sandbox keeps CAP_CHOWN alone, and @chown after the deny list; the minimal none.
+	if !strings.Contains(full, "CapabilityBoundingSet=CAP_CHOWN\n") || !strings.Contains(full, "~@privileged @resources\n") ||
+		strings.Index(full, "SystemCallFilter=@chown\n") < strings.Index(full, "~@privileged") {
+		t.Error("full capabilities wrong")
+	}
+	if strings.Contains(min, "CAP_") || strings.Contains(min, "@chown") || strings.Contains(min, "TemporaryFileSystem=/") {
+		t.Error("minimal has more than it should")
+	}
+	for _, bad := range []string{"CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_SYS_ADMIN", "CAP_SETUID", "/run/dbus", "docker", "containerd", "/home", "/root", "/var\n", "/var "} {
+		if strings.Contains(full, bad) {
+			t.Errorf("full sandbox has %q", bad)
 		}
 	}
-	if strings.Contains(full, "ReadWritePaths=/var/lib/fleet\n") || strings.Contains(full, "ReadWritePaths=/var\n") {
-		t.Fatal("more of /var writable than the state directory")
+	// An empty read-only root with only the allowlist bound into it.
+	for _, want := range []string{"TemporaryFileSystem=/:ro\n", "BindReadOnlyPaths=/usr -/bin", "BindReadOnlyPaths=/etc/fleetd -/etc/os-release",
+		"BindPaths=/var/lib/fleetd /etc/fleet /opt/fleet\n", "BindPaths=/run/systemd/private\n", "TemporaryFileSystem=/tmp /run/systemd/system:ro /usr/local:ro\n",
+		"RuntimeDirectory=fleetd\n", "RuntimeDirectoryMode=0700\n", "PrivateDevices=yes\n", "BindPaths=-/dev/nvidiactl", "DeviceAllow=char-nvidia-frontend rw\n",
+		"ProtectKernelTunables=yes\n", "ProtectControlGroups=yes\n", "RestrictNamespaces=yes\n", "Environment=SYSTEMD_IN_CHROOT=0\n"} {
+		if !strings.Contains(full, want) {
+			t.Errorf("full sandbox lacks %q", want)
+		}
 	}
-	if !strings.Contains(full, "Environment=FLEETD_SANDBOX=full\n") || !strings.Contains(min, "Environment=FLEETD_SANDBOX=minimal\n") {
-		t.Fatal("sandbox not named in the unit")
+	// /etc as a whole is never bound, and no secret of it is.
+	for _, bad := range []string{" /etc ", " /etc\n", "/etc/shadow", "/etc/ssh", "/etc/sudoers", "/etc/systemd"} {
+		if strings.Contains(full, bad) {
+			t.Errorf("full sandbox binds %q", bad)
+		}
 	}
 
-	// A mount the policy reports on is not hidden, nor is anything above it; ProtectHome is
-	// dropped when the mount is under a home directory, the rest of the list stays.
-	u := SystemdUnit(Linux, true, []string{"/srv/data", "/var/lib/docker"})
-	for _, gone := range []string{"InaccessiblePaths=-/srv\n", "InaccessiblePaths=-/var/lib/docker\n"} {
-		if strings.Contains(u, gone) {
-			t.Errorf("%q hides a reported mount", gone)
+	// The drop-ins sort after a container's and the transient units get one each.
+	ds := Linux.dropIns(true)
+	if len(ds) != 3 || ds[0].path != "/etc/systemd/system/fleetd.service.d/"+DropInName ||
+		ds[1].path != "/etc/systemd/system/fleetd-account-.service.d/"+DropInName ||
+		ds[2].path != "/etc/systemd/system/fleetd-snapshot.service.d/"+DropInName || DropInName <= "zzz-lxc-service.conf" {
+		t.Fatalf("%+v", ds)
+	}
+	for _, d := range ds[1:] {
+		if !strings.Contains(d.data, "NoNewPrivileges=yes\n") || !strings.Contains(d.data, "ProtectSystem=strict\n") {
+			t.Errorf("%s: %s", d.path, d.data)
 		}
-	}
-	if !strings.Contains(u, "InaccessiblePaths=-/home\n") || !strings.Contains(u, "ProtectHome=yes\n") {
-		t.Error("unrelated paths not hidden")
-	}
-	u = SystemdUnit(Linux, true, []string{"/home"})
-	if strings.Contains(u, "ProtectHome") || strings.Contains(u, "InaccessiblePaths=-/home\n") || !strings.Contains(u, "InaccessiblePaths=-/root\n") {
-		t.Error("home mount handled wrong")
-	}
-	// A mount that only shares a prefix with a hidden path does not uncover it.
-	u = SystemdUnit(Linux, true, []string{"/srvx"})
-	if !strings.Contains(u, "InaccessiblePaths=-/srv\n") {
-		t.Error("/srvx uncovered /srv")
 	}
 }
 
