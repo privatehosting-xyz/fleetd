@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -37,6 +38,7 @@ const (
 // Action names.
 const (
 	ActFilePut       = "file.put"
+	ActFileFetch     = "file.fetch"
 	ActAccountEnsure = "account.ensure"
 	ActUnitPut       = "unit.put"
 	ActUnitEnable    = "unit.enable"
@@ -87,6 +89,7 @@ type Step struct {
 	ID      string       `json:"id"`
 	Action  string       `json:"action"`
 	File    *FileSpec    `json:"file,omitempty"`
+	Fetch   *FetchSpec   `json:"fetch,omitempty"`
 	Account *AccountSpec `json:"account,omitempty"`
 	Unit    *UnitSpec    `json:"unit,omitempty"`
 	Name    string       `json:"name,omitempty"` // unit.enable and unit.restart: the unit
@@ -101,6 +104,41 @@ type FileSpec struct {
 	Content  string `json:"content"`
 	SHA256   string `json:"sha256"` // of Content as written in the recipe, before substitution
 }
+
+// FetchSpec is the argument of file.fetch: one file downloaded over HTTPS, pinned by its size and
+// SHA-256, and written to Path. With Unpack set it is also a tar archive, unpacked into a directory.
+type FetchSpec struct {
+	URL    string      `json:"url"`
+	SHA256 string      `json:"sha256"`
+	Size   int64       `json:"size"` // exact, in bytes
+	Path   string      `json:"path"`
+	Mode   string      `json:"mode"`
+	Owner  string      `json:"owner"`
+	Unpack *UnpackSpec `json:"unpack,omitempty"`
+}
+
+// UnpackSpec says how a fetched archive is unpacked: its format, the directory that receives its
+// tree, and the most entries and regular-file bytes the tree may hold.
+type UnpackSpec struct {
+	Format     string `json:"format"`
+	Dir        string `json:"dir"`
+	MaxEntries int    `json:"max_entries"`
+	MaxBytes   int64  `json:"max_bytes"`
+}
+
+// Archive formats of file.fetch unpack.
+const (
+	FormatTarGz  = "tar.gz"
+	FormatTarZst = "tar.zst"
+)
+
+// Limits of file.fetch.
+const (
+	MaxFetchBytes    = 1 << 40 // one fetched file
+	MaxFetchURLLen   = 2048
+	MaxUnpackEntries = 1 << 20
+	MaxUnpackBytes   = 1 << 40 // the regular-file bytes of one unpacked tree
+)
 
 // AccountSpec is the argument of account.ensure.
 type AccountSpec struct {
@@ -249,6 +287,42 @@ func (r *Recipe) check() error {
 			return fmt.Errorf("recipe: step %s: %w", s.ID, err)
 		}
 	}
+	return r.checkTargets()
+}
+
+// checkTargets refuses a recipe whose unpacked trees overlap each other or a file another step
+// writes, and one that would keep more file fingerprints than the state file holds for a recipe.
+func (r *Recipe) checkTargets() error {
+	var files, dirs []string
+	for _, s := range r.Steps {
+		switch s.Action {
+		case ActFilePut:
+			files = append(files, s.File.Path)
+		case ActUnitPut:
+			p, _ := unitPath(r.Name, s.Unit.Name)
+			files = append(files, p)
+		case ActFileFetch:
+			files = append(files, s.Fetch.Path)
+			if s.Fetch.Unpack != nil {
+				dirs = append(dirs, s.Fetch.Unpack.Dir)
+			}
+		}
+	}
+	if len(files)+len(dirs) > MaxSteps {
+		return errors.New("recipe: too many files")
+	}
+	for i, d := range dirs {
+		for _, f := range files {
+			if atOrUnder(f, d) || atOrUnder(d, f) {
+				return fmt.Errorf("recipe: unpack directory %s overlaps %s", d, f)
+			}
+		}
+		for _, o := range dirs[i+1:] {
+			if atOrUnder(o, d) || atOrUnder(d, o) {
+				return fmt.Errorf("recipe: unpack directories %s and %s overlap", d, o)
+			}
+		}
+	}
 	return nil
 }
 
@@ -278,6 +352,9 @@ func (s Step) check(recipe string, decl map[string]ValueDecl, accounts, units, p
 	if s.File != nil {
 		set++
 	}
+	if s.Fetch != nil {
+		set++
+	}
 	if s.Account != nil {
 		set++
 	}
@@ -302,6 +379,17 @@ func (s Step) check(recipe string, decl map[string]ValueDecl, accounts, units, p
 			return errors.New("path written twice")
 		}
 		paths[s.File.Path] = true
+	case ActFileFetch:
+		if s.Fetch == nil {
+			return errors.New("file.fetch takes fetch")
+		}
+		if err := s.Fetch.check(recipe, accounts); err != nil {
+			return err
+		}
+		if paths[s.Fetch.Path] {
+			return errors.New("path written twice")
+		}
+		paths[s.Fetch.Path] = true
 	case ActAccountEnsure:
 		if s.Account == nil {
 			return errors.New("account.ensure takes account")
@@ -344,6 +432,77 @@ func (f *FileSpec) check(recipe string, decl map[string]ValueDecl, accounts map[
 	}
 	_, err := parseTemplate(f.Template, f.Content, decl)
 	return err
+}
+
+func (f *FetchSpec) check(recipe string, accounts map[string]bool) error {
+	if err := checkFetchURL(f.URL); err != nil {
+		return err
+	}
+	if !proto.ValidHexHash(f.SHA256) {
+		return errors.New("sha256 must be 64 lower-case hex digits")
+	}
+	if f.Size < 1 || f.Size > MaxFetchBytes {
+		return errors.New("size must be from 1 byte to 1 TiB")
+	}
+	if _, err := filePathRoot(recipe, f.Path); err != nil {
+		return err
+	}
+	if !under(f.Path, rootOpt+"/"+recipe) {
+		return errors.New("file.fetch path must be under /opt/fleet/<recipe>/")
+	}
+	mode, err := parseMode(f.Mode)
+	if err != nil {
+		return err
+	}
+	if f.Owner != "root" && !accounts[f.Owner] {
+		return errors.New("owner must be root or an account an earlier step ensures")
+	}
+	u := f.Unpack
+	if u == nil {
+		return nil
+	}
+	switch {
+	case u.Format != FormatTarGz && u.Format != FormatTarZst:
+		return errors.New("unpack format must be tar.gz or tar.zst")
+	case f.Owner != "root" || mode&0o400 == 0:
+		// The daemon has no CAP_DAC_OVERRIDE: it reads the archive again only if it owns it.
+		return errors.New("an archive to unpack must be owned by root and readable by it")
+	case u.MaxEntries < 1 || u.MaxEntries > MaxUnpackEntries:
+		return errors.New("unpack max_entries must be from 1 to 1048576")
+	case u.MaxBytes < 1 || u.MaxBytes > MaxUnpackBytes:
+		return errors.New("unpack max_bytes must be from 1 byte to 1 TiB")
+	case checkPathSyntax(u.Dir) != nil || !under(u.Dir, rootOpt+"/"+recipe):
+		return errors.New("unpack dir must be under /opt/fleet/<recipe>/")
+	}
+	return nil
+}
+
+// checkFetchURL requires an https URL with a host name or IPv4 address, an optional port, and no
+// user info or fragment, all printable ASCII with no space, quote or backslash.
+func checkFetchURL(s string) error {
+	if len(s) == 0 || len(s) > MaxFetchURLLen {
+		return errors.New("bad url length")
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c <= 0x20 || c > 0x7e || c == '"' || c == '\\' || c == '#' {
+			return errors.New("url holds a character that is not allowed")
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Host == "" ||
+		!validHostname(u.Hostname()) {
+		return errors.New("url must be https://host[:port]/path with no user info")
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != p {
+			return errors.New("bad url port")
+		}
+	}
+	if u.Host != u.Hostname() && u.Host != u.Hostname()+":"+u.Port() {
+		return errors.New("bad url host")
+	}
+	return nil
 }
 
 func (a *AccountSpec) check(recipe string) error {

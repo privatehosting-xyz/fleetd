@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig"
@@ -52,6 +55,11 @@ type Config struct {
 
 	// hook, in tests, is called at each point where a crash is simulated.
 	hook func(point string)
+	// In tests: the certificate authorities file.fetch trusts (nil: the system's), the dialer
+	// control of its connections, and how free space is measured (nil: the file system's).
+	fetchRoots  *x509.CertPool
+	dialControl func(network, address string, c syscall.RawConn) error
+	freeSpace   func(fd int) (uint64, error)
 }
 
 // Engine applies recipes, one at a time.
@@ -257,6 +265,9 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		log.Warn("recipe start", "err", err)
 		return nil, refuse(proto.RecipeStateError)
 	}
+	// Downloads and unpacked trees a crash or a failed run left beside this recipe's files go
+	// first. Each file.fetch step also removes its own before it starts.
+	run.tree.sweep(prev.Files, log)
 	for i, s := range r.Steps {
 		if ctx.Err() != nil {
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
@@ -298,6 +309,13 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			p = s.File.Path
 		case ActUnitPut:
 			p, _ = unitPath(r.Name, s.Unit.Name)
+		case ActFileFetch:
+			p = s.Fetch.Path
+			if u := s.Fetch.Unpack; u != nil {
+				if fp, ok := run.files[u.Dir]; ok {
+					kept[u.Dir] = fp
+				}
+			}
 		default:
 			continue
 		}
@@ -316,6 +334,38 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	}
 	res.Done = true
 	return data(), nil
+}
+
+// Cleanup removes the downloads and unpacked trees that a crash left beside the files of every
+// recipe in the state file. The daemon calls it once at start, before it takes commands; the next
+// apply of a recipe removes them as well.
+func (e *Engine) Cleanup() {
+	if !e.supported() {
+		return
+	}
+	log := e.cfg.Logger
+	if !e.mu.TryLock() {
+		return
+	}
+	defer e.mu.Unlock()
+	unlock, err := lockFile(e.cfg.LockPath)
+	if err != nil {
+		log.Warn("recipe cleanup: lock", "err", err)
+		return
+	}
+	defer unlock()
+	st, err := e.load()
+	if err != nil {
+		log.Warn("recipe cleanup: state", "err", err)
+		return
+	}
+	// The daemon runs as root, which owns every directory a recipe writes in. Only removals
+	// follow, and only of names this package makes, so the account snapshot is not needed.
+	uid, gid := os.Geteuid(), os.Getegid()
+	t := &fileTree{Root: e.cfg.Root, DirUID: uid, DirGID: gid, hook: e.cfg.hook}
+	for _, rs := range st.Recipes {
+		t.sweep(rs.Files, log)
+	}
 }
 
 // copyFiles copies a fingerprint map, or returns nil for an empty one.

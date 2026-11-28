@@ -686,8 +686,11 @@ func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.Syst
 		log.Error("owner keys built into this binary are malformed; refusing every recipe", "err", err)
 		keys = nil
 	}
-	return recipe.NewEngine(recipe.Config{
+	eng := recipe.NewEngine(recipe.Config{
 		OwnerKeys: keys, Class: class, Store: dir, System: sys, LockPath: dir.RecipeLockPath(), Logger: log,
 		Sandboxed: sandboxed,
 	})
+	// Downloads and unpacked trees a crash left behind are removed before any command is taken.
+	eng.Cleanup()
+	return eng
 }
