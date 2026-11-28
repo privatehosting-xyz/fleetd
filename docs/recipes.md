@@ -98,7 +98,8 @@ invalid UTF-8 and trailing data are refused.
 | `values` | at most 16 declarations; names `[a-z][a-z0-9_]{0,31}`, each once |
 | `steps` | 1 to 64 steps; ids `[a-z][a-z0-9-]{0,31}`, each once |
 
-Each step sets exactly the one field its action takes: `file`, `account`, `unit` or `name`.
+Each step sets exactly the one field its action takes: `file`, `fetch`, `account`, `unit` or
+`name`.
 
 A recipe may touch only what is named after it, so one signed recipe can never overwrite another's
 files, accounts or units:
@@ -146,7 +147,8 @@ in its one canonical spelling, at most 253 bytes:
 | `hostname-under-suffix` | `suffix`, such as `example.com` | a lower-case host name strictly below the suffix |
 | `port` | none | 1 to 65535, no leading zero or sign |
 
-Values go into file content only, never into paths, account or unit names, command lines or URLs.
+Values go into file content only, never into paths, account or unit names, command lines or URLs
+(a `file.fetch` step takes none).
 Unit fields take no values at all. A `file.put` step names a template format:
 
 - `none`: the content is written as it is; `{{` has no meaning.
@@ -200,7 +202,8 @@ Each action looks at the machine first and changes only what differs, so running
 nothing. A step reports only its status (`changed`, `unchanged` or `failed`) and, for the actions
 that write a file, the SHA-256 of the file now in place. A failure is a fixed word: `symlink`,
 `not_directory`, `not_regular`, `unsafe_directory`, `missing_parent`, `io`, `no_account`,
-`account_mismatch`, `unit_changed`, `timeout` or `system`.
+`account_mismatch`, `unit_changed`, `download`, `size_mismatch`, `hash_mismatch`, `no_space`,
+`bad_archive`, `archive_too_large`, `timeout` or `system`.
 
 ### file.put
 
@@ -221,6 +224,85 @@ Writes one file below `/etc/fleet/<recipe>/` or `/opt/fleet/<recipe>/`.
   removed by the next write. Anything at the target that is not a regular file is refused.
 
 Unit files are written only by `unit.put`, so its hardening cannot be left out.
+
+### file.fetch
+
+Downloads one file, pinned by size and SHA-256, to a path below `/opt/fleet/<recipe>/`, and
+optionally unpacks it as an archive into a directory there.
+
+```json
+{"id": "model", "action": "file.fetch",
+ "fetch": {"url": "https://downloads.example.com/web-1.2.tar.zst",
+           "sha256": "<hex sha256 of the file>", "size": 73400320,
+           "path": "/opt/fleet/web/dl/web-1.2.tar.zst", "mode": "0644", "owner": "root",
+           "unpack": {"format": "tar.zst", "dir": "/opt/fleet/web/app",
+                      "max_entries": 5000, "max_bytes": 268435456}}}
+```
+
+- `url`: `https://host[:port]/path`, at most 2048 bytes of printable ASCII with no space, quote,
+  backslash or fragment. The host is a lower-case host name or a dotted IPv4 address; no user
+  info. It takes no values.
+- `sha256` is 64 lower-case hex digits; `size` is the exact size in bytes, 1 byte to 1 TiB.
+- `path`, `mode` and `owner` follow the `file.put` rules, and the path must be below
+  `/opt/fleet/<recipe>/`. The path is walked the same way.
+- `unpack` is optional. `format` is `tar.gz` or `tar.zst`; `dir` is a path below
+  `/opt/fleet/<recipe>/`; `max_entries` (1 to 1048576) and `max_bytes` (the bytes of all regular
+  files, 1 byte to 1 TiB) are required. An archive to unpack must be owned by root, readable by
+  it, and not writable by group or others.
+- No two steps may name the same path. An unpack directory may not be, hold or lie inside any
+  file a step writes (the archive included), nor nest with another unpack directory. A recipe
+  writes at most 64 files and directories in all.
+
+The download:
+
+- HTTPS only, TLS 1.2 or later, checked against the system's certificate authorities. No proxy,
+  no cookies, no credentials, no compression (`Accept-Encoding: identity`; a response with any
+  other `Content-Encoding` fails with `download`). Only status 200 is accepted.
+- At most 3 redirects, each to `https` with no user info; anything else fails with `download`.
+- Every connection, the first and each redirect's, is made only to a public address: the address
+  the name resolved to is checked as the connection is made, so loopback, private, link-local,
+  unspecified, multicast, carrier-NAT and similar ranges fail with `download`, whatever DNS says.
+- The free space of the destination's file system is checked against `size` first (`no_space`).
+- The body is written to `.<name>.fleet-fetch` in the destination's directory, created new with
+  `O_EXCL` and `O_NOFOLLOW`, mode `0600`, hashing as it goes. At most one byte past `size` is
+  read, so a server that sends more cannot fill the disk. A `Content-Length` or a body of another
+  size fails with `size_mismatch`; the wrong content fails with `hash_mismatch`. Either way the
+  temporary file is removed and the file already at the path is left as it was.
+- A file that matches is moded and owned (mode first, then owner), synced and renamed over the
+  path, and the directory is synced.
+- The step has its own deadline instead of the two-minute one: two minutes plus `size` at
+  1 MiB/s, plus, with `unpack`, `size` and `max_bytes` together at 4 MiB/s, and never more than
+  24 hours. A download that receives nothing for 60 seconds, or less than 64 KiB/s over any 60
+  seconds, fails with `timeout` at once. A download cut off any of these ways fails with
+  `timeout` and its temporary file is removed, so the next apply starts that file again.
+- When the file at the path already has the pinned size and hash, nothing is downloaded. The
+  daemon records a fingerprint of the file it wrote (device, inode, change time, size, mode, owner
+  and hash); while the file still has it, the file is not read again. Otherwise the whole file is
+  hashed.
+
+The unpack runs only once the file at the path has matched its hash, and hashes the archive again
+as it opens it:
+
+- The free space of the file system that holds `dir` is checked against `max_bytes` first
+  (`no_space`).
+- The archive is unpacked into `.<dir>.fleet-unpack`, a new directory beside `dir`. Every entry
+  is created with `openat`-style calls relative to it, never following a link.
+- Refused with `bad_archive`: an absolute name, a name with a `.` or `..` component, hard links,
+  device, fifo and socket entries, symbolic links with an absolute target, symbolic links that
+  resolve outside the tree (followed through other links in the archive, up to 40 hops), writing
+  through a symbolic link, an entry that already exists, and an archive that does not decompress
+  or parse. Relative links that stay inside the tree, dangling or not, are kept.
+- More entries than `max_entries` or more file bytes than `max_bytes` fail with
+  `archive_too_large`. A full disk fails with `no_space`.
+- Every file, directory and link is owned by root. Files keep their execute bits; setuid, setgid,
+  sticky and every group and other write bit are dropped. Directories are at least `0700` and at
+  most `0755`. So nothing in the tree is writable by a recipe's account.
+- The tree is synced, then swapped in: with `dir` absent it is renamed into place; with `dir`
+  present the two are exchanged in one atomic rename (`RENAME_EXCHANGE` on Linux) and the old tree
+  is removed. A failed unpack removes its temporary tree and leaves `dir` as it was.
+- The daemon records a fingerprint of `dir` tied to the archive's hash and the unpack fields, so
+  applying the same step again leaves the tree alone. It does not look deeper than `dir` itself:
+  a change made inside the root-owned tree by root is not undone until the archive changes.
 
 ### account.ensure
 
@@ -277,8 +359,13 @@ holds; otherwise it is `unchanged`:
 - the unit is not active.
 
 Commands are run with a fixed environment (`PATH`, `LC_ALL=C`, no pager, no colour), from `/`,
-with every name after `--`. Each step has its own deadline, two minutes by default, and is not cut
-off when the session ends; the apply stops between steps with `interrupted` instead.
+with every name after `--`. Each step has its own deadline, two minutes by default (a
+`file.fetch` step's is set by its sizes, above), and is not cut off when the session ends; the
+apply stops between steps with `interrupted` instead. The apply as a whole stops between steps with
+`interrupted` once it has run 15 minutes plus the deadline of each `file.fetch` step in the
+recipe, counted from its first step, so the sizes a recipe signs decide how long it may run. No
+apply runs longer than 24 hours: at that point a running step is cut off as well (`timeout`) and
+no further step starts.
 
 ## State and crash safety
 
@@ -290,7 +377,8 @@ The daemon keeps `recipes.json` in its state directory, written atomically, mode
 
 - `seq`: the highest command seq accepted.
 - per recipe: the highest version tried, the hash of the last attempt, and the last step of that
-  attempt that finished (`-1` for none).
+  attempt that finished (`-1` for none), and the fingerprints of the files and unpacked
+  directories the recipe wrote.
 
 The hash is the hex SHA-256 of the SHA-256 of the recipe bytes followed by the canonical JSON of
 the values. No value or file content is stored. A damaged or unknown state file refuses every
@@ -300,6 +388,15 @@ The record is stored before the first step and after each step. Each action is i
 every write is atomic, so if the daemon is killed at any instant, applying the same recipe again
 converges on the same machine, and the restart rule above makes sure a pending restart is not
 lost.
+
+`file.fetch` leaves `.<name>.fleet-fetch` files and `.<dir>.fleet-unpack` directories only while
+it runs. One a killed daemon leaves behind is removed at the next start of the daemon and at the
+start of the next apply, for every path the recipe state names, and before each download or unpack
+of its path. At start the daemon also looks for them anywhere below `/opt/fleet/<recipe>/` of every
+recipe in the state, so one left by a crash during the very first fetch of a path, before the state
+names it, is removed too (the recipe is in the state before its first step runs). That search
+enters only directories owned by root and not writable by group or others, never through a link,
+does not enter the unpacked trees the state names, and stops after 65536 names.
 
 ## Wire messages
 

@@ -23,8 +23,9 @@ import (
 
 // accounts is the smallest System a recipe of accounts and files needs.
 type accounts struct {
-	mu sync.Mutex
-	m  map[string]recipe.Account
+	mu    sync.Mutex
+	m     map[string]recipe.Account
+	delay time.Duration // how long CreateAccount takes
 }
 
 func (a *accounts) LookupAccount(n string) (recipe.Account, bool, error) {
@@ -35,6 +36,7 @@ func (a *accounts) LookupAccount(n string) (recipe.Account, bool, error) {
 }
 
 func (a *accounts) CreateAccount(_ context.Context, n, home string) error {
+	time.Sleep(a.delay)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.m[n] = recipe.Account{Name: n, UID: os.Getuid(), GID: os.Getgid(), Group: n, Home: home, Shell: "/usr/sbin/nologin"}
@@ -56,6 +58,7 @@ type recipeRig struct {
 	*rig
 	root  string
 	owner ed25519.PrivateKey
+	sys   *accounts
 }
 
 func newRecipeRig(t *testing.T, withKey bool) *recipeRig {
@@ -66,11 +69,12 @@ func newRecipeRig(t *testing.T, withKey bool) *recipeRig {
 	}
 	pub, key, _ := ed25519.GenerateKey(rand.Reader)
 	r.owner = key
+	r.sys = &accounts{m: map[string]recipe.Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid()}}}
 	dir := state.Dir{Path: t.TempDir()}
 	cfg := recipe.Config{
 		Class:     "worker",
 		Store:     dir,
-		System:    &accounts{m: map[string]recipe.Account{"root": {Name: "root", UID: os.Getuid(), GID: os.Getgid()}}},
+		System:    r.sys,
 		Root:      r.root,
 		LockPath:  dir.RecipeLockPath(),
 		Sandboxed: func() bool { return true },
@@ -190,5 +194,26 @@ func TestRecipeApplyWithoutEngine(t *testing.T) {
 	}
 	if res := do(t, s, s.NewSeqCommand(proto.ActionRecipeApply, 1, 1, nil)); res.OK || res.Error.Code != proto.ErrCodeRefused {
 		t.Fatalf("%+v", res.Error)
+	}
+}
+
+// TestRecipeApplyTimeout: the agent's ApplyTimeout reaches the engine, which stops a slow apply
+// between steps; without it the engine's own 15-minute default would let this one finish.
+func TestRecipeApplyTimeout(t *testing.T) {
+	r := newRecipeRig(t, true)
+	r.sys.delay = 800 * time.Millisecond
+	r.cfg.ApplyTimeout = 200 * time.Millisecond
+	r.start()
+	s := r.session()
+	res := do(t, s, s.NewSeqCommand(proto.ActionRecipeApply, 1, 1, r.args(t, "8080")))
+	if res.OK || res.Error.Code != proto.ErrCodeFailed || res.Error.Message != proto.RecipeInterrupted {
+		t.Fatalf("%+v", res.Error)
+	}
+	var out proto.RecipeApplyResult
+	if err := json.Unmarshal(res.Data, &out); err != nil || out.Done || len(out.Steps) != 1 || out.Steps[0].Step != "account" {
+		t.Fatalf("result %s", res.Data)
+	}
+	if _, err := os.Stat(filepath.Join(r.root, "etc/fleet/app/app.conf")); err == nil {
+		t.Fatal("the step after the bound ran")
 	}
 }

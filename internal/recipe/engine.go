@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig"
@@ -46,12 +49,56 @@ type Config struct {
 	Root string
 	// LockPath is the file locked while an apply runs.
 	LockPath string
-	// StepTimeout bounds one step; default 2 minutes.
+	// StepTimeout bounds one step; default 2 minutes. A file.fetch step gets more, from the sizes
+	// it declares (see stepTimeout).
 	StepTimeout time.Duration
 	Logger      *slog.Logger
 
 	// hook, in tests, is called at each point where a crash is simulated.
 	hook func(point string)
+	// In tests: the certificate authorities file.fetch trusts (nil: the system's), the dialer
+	// control of its connections, and how free space is measured (nil: the file system's).
+	fetchRoots  *x509.CertPool
+	dialControl func(network, address string, c syscall.RawConn) error
+	freeSpace   func(fd int) (uint64, error)
+	// In tests: the slowest download and unpack rates a file.fetch step is given time for, and
+	// how long a download may receive nothing (zero: the defaults below).
+	fetchRate, unpackRate int64
+	fetchStall            time.Duration
+	// In tests: the least a download must receive in each fetchStall (zero: fetchMinBytes), and
+	// the hard cap of one apply (zero: applyMaxTotal).
+	fetchFloor int64
+	applyMax   time.Duration
+	// allowLocal, in tests only, lets file.fetch reach the loopback test server. It has no effect
+	// outside a test binary (see fetchDialControl).
+	allowLocal bool
+}
+
+// Bounds of a file.fetch step. It is given StepTimeout, plus its declared size at fetchMinRate,
+// plus, with unpack, the archive and its declared unpacked bytes at unpackMinRate, at most
+// fetchMaxStep in all. A download that receives nothing for fetchStallTimeout fails sooner.
+const (
+	fetchMinRate      = 1 << 20 // bytes a second: 8 Mbit/s
+	unpackMinRate     = 4 << 20
+	fetchMaxStep      = 24 * time.Hour
+	fetchStallTimeout = 60 * time.Second
+	// A download must also receive this much in each fetchStallTimeout, 64 KiB/s, or fail with
+	// timeout: a server that drips a byte now and then does not hold the apply for its deadline.
+	fetchMinBytes = 64 << 10 * 60
+)
+
+// Bounds of one apply: the default when the request gives none, and the hard cap however many
+// file.fetch steps the recipe has.
+const (
+	applyDefaultTimeout = 15 * time.Minute
+	applyMaxTotal       = 24 * time.Hour
+)
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 // Engine applies recipes, one at a time.
@@ -71,6 +118,21 @@ func NewEngine(cfg Config) *Engine {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
+	if cfg.fetchRate <= 0 {
+		cfg.fetchRate = fetchMinRate
+	}
+	if cfg.unpackRate <= 0 {
+		cfg.unpackRate = unpackMinRate
+	}
+	if cfg.fetchStall <= 0 {
+		cfg.fetchStall = fetchStallTimeout
+	}
+	if cfg.fetchFloor <= 0 {
+		cfg.fetchFloor = fetchMinBytes
+	}
+	if cfg.applyMax <= 0 {
+		cfg.applyMax = applyMaxTotal
+	}
 	return &Engine{cfg: cfg}
 }
 
@@ -87,6 +149,45 @@ func (e *Engine) supported() bool {
 type Request struct {
 	Seq  int64
 	Args json.RawMessage
+	// Timeout bounds the apply, counted from its first step and checked between steps; a step
+	// that has started is let finish. Each file.fetch step of the recipe adds its own bound
+	// (stepTimeout) to it, so the time an apply may take follows the sizes the owner signed.
+	// Zero means applyDefaultTimeout. However large, an apply stops at applyMaxTotal, a step that
+	// is running then included.
+	Timeout time.Duration
+}
+
+// stepTimeout is the deadline of step s: StepTimeout, or for a file.fetch step the time its
+// declared sizes take at the slowest rates it is given time for, capped at fetchMaxStep.
+func (e *Engine) stepTimeout(s Step) time.Duration {
+	f := s.Fetch
+	if s.Action != ActFileFetch || f == nil {
+		return e.cfg.StepTimeout
+	}
+	d := e.cfg.StepTimeout + atRate(f.Size, e.cfg.fetchRate)
+	if f.Unpack != nil {
+		d += atRate(f.Size+f.Unpack.MaxBytes, e.cfg.unpackRate)
+	}
+	return min(d, fetchMaxStep)
+}
+
+// applyBound is how long the steps of r may run, checked between them: timeout, or
+// applyDefaultTimeout for none, plus each file.fetch step's own deadline, at most applyMax.
+func (e *Engine) applyBound(r *Recipe, timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		timeout = applyDefaultTimeout
+	}
+	for _, s := range r.Steps {
+		if s.Action == ActFileFetch {
+			timeout += e.stepTimeout(s)
+		}
+	}
+	return min(timeout, e.cfg.applyMax)
+}
+
+// atRate is how long n bytes take at rate bytes a second, rounded up to a whole second.
+func atRate(n, rate int64) time.Duration {
+	return time.Duration((n+rate-1)/rate) * time.Second
 }
 
 // Report is told about each step as it finishes.
@@ -257,8 +358,16 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		log.Warn("recipe start", "err", err)
 		return nil, refuse(proto.RecipeStateError)
 	}
+	// Downloads and unpacked trees a crash or a failed run left beside this recipe's files go
+	// first. Each file.fetch step also removes its own before it starts.
+	run.tree.sweep(prev.Files, log)
+	// The apply's bound, counted from its first step, grows by each file.fetch step's own, from
+	// the sizes the owner signed, and never passes applyMaxTotal: no apply holds the lock longer.
+	start := time.Now()
+	hard := start.Add(e.cfg.applyMax)
+	deadline := start.Add(e.applyBound(r, req.Timeout))
 	for i, s := range r.Steps {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || time.Now().After(deadline) {
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
 		}
 		e.at("step")
@@ -267,8 +376,8 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeUnsupported}
 		}
 		// A step is not cut off when the session ends: stopping a change half way helps nothing.
-		// It has its own deadline instead.
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cfg.StepTimeout)
+		// It has its own deadline instead, cut short only by the apply's hard cap.
+		sctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), minTime(time.Now().Add(e.stepTimeout(s)), hard))
 		status := run.step(sctx, i, s, plan[i])
 		cancel()
 		res.Steps = append(res.Steps, status)
@@ -298,6 +407,13 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			p = s.File.Path
 		case ActUnitPut:
 			p, _ = unitPath(r.Name, s.Unit.Name)
+		case ActFileFetch:
+			p = s.Fetch.Path
+			if u := s.Fetch.Unpack; u != nil {
+				if fp, ok := run.files[u.Dir]; ok {
+					kept[u.Dir] = fp
+				}
+			}
 		default:
 			continue
 		}
@@ -316,6 +432,40 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	}
 	res.Done = true
 	return data(), nil
+}
+
+// Cleanup removes the downloads and unpacked trees that a crash left beside the files of every
+// recipe in the state file, and anywhere below each one's /opt/fleet/<recipe>/ (see sweepRecipe),
+// which covers a crash in the first fetch of a file. The daemon calls it once at start, before it
+// takes commands; the next apply of a recipe removes the ones beside its files as well.
+func (e *Engine) Cleanup() {
+	if !e.supported() {
+		return
+	}
+	log := e.cfg.Logger
+	if !e.mu.TryLock() {
+		return
+	}
+	defer e.mu.Unlock()
+	unlock, err := lockFile(e.cfg.LockPath)
+	if err != nil {
+		log.Warn("recipe cleanup: lock", "err", err)
+		return
+	}
+	defer unlock()
+	st, err := e.load()
+	if err != nil {
+		log.Warn("recipe cleanup: state", "err", err)
+		return
+	}
+	// The daemon runs as root, which owns every directory a recipe writes in. Only removals
+	// follow, and only of names this package makes, so the account snapshot is not needed.
+	uid, gid := os.Geteuid(), os.Getegid()
+	t := &fileTree{Root: e.cfg.Root, DirUID: uid, DirGID: gid, hook: e.cfg.hook}
+	for name, rs := range st.Recipes {
+		t.sweep(rs.Files, log)
+		t.sweepRecipe(name, rs.Files, log)
+	}
 }
 
 // copyFiles copies a fingerprint map, or returns nil for an empty one.

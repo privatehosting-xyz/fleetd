@@ -94,7 +94,8 @@ func (r *runState) step(ctx context.Context, i int, s Step, content []byte) prot
 // word turns an error into its fixed word; anything unexpected becomes "system".
 func word(err error) string {
 	for _, w := range []error{errSymlink, errNotDirectory, errNotRegular, errUnsafeDir, errMissingParent, errIO,
-		errNoAccount, errAccountMismatch, errTimeout, errUnitExists, errUnitChanged} {
+		errNoAccount, errAccountMismatch, errTimeout, errUnitExists, errUnitChanged, errDownload, errSize, errHash,
+		errNoSpace, errArchive, errArchiveBig} {
 		if errors.Is(err, w) {
 			return w.Error()
 		}
@@ -118,6 +119,8 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 		fixed, _ := filePathRoot(r.recipe.Name, f.Path)
 		res, err := r.put(f.Path, fixed, fileState{data: content, mode: mode, uid: owner.UID, gid: owner.GID})
 		return res.changed, res.hash, err
+	case ActFileFetch:
+		return r.fetch(ctx, s.Fetch)
 	case ActAccountEnsure:
 		return r.ensureAccount(ctx, s.Account)
 	case ActUnitPut:

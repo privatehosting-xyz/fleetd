@@ -3,6 +3,7 @@
 package recipe
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -47,6 +48,10 @@ type fileState struct {
 	data     []byte
 	mode     uint32
 	uid, gid int
+	// size, when above 0, is the length of a file whose content is not in data (file.fetch); ctx
+	// then bounds the reading of it.
+	size int64
+	ctx  context.Context
 	// known is the fingerprint the last put of this path recorded, or "". It stands in for the
 	// content when the daemon may not read the file (see same).
 	known string
@@ -65,26 +70,11 @@ type putResult struct {
 func (t *fileTree) put(p string, fixed int, want fileState) (putResult, error) {
 	sum := sha256.Sum256(want.data)
 	hash := hex.EncodeToString(sum[:])
-	comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
-	if len(comps) < 2 || fixed >= len(comps) {
-		return putResult{}, errMissingParent
-	}
-	dir, err := unix.Open(t.Root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dir, name, changed, err := t.walkParent(p, fixed, true)
 	if err != nil {
-		return putResult{}, errIO
+		return putResult{}, err
 	}
-	defer func() { unix.Close(dir) }()
-	changed := false
-	for i, c := range comps[:len(comps)-1] {
-		next, made, err := t.openDir(dir, c, i >= fixed)
-		if err != nil {
-			return putResult{}, err
-		}
-		unix.Close(dir)
-		dir = next
-		changed = changed || made
-	}
-	name := comps[len(comps)-1]
+	defer unix.Close(dir)
 	fp, err := t.same(dir, name, want, sum)
 	if err != nil {
 		return putResult{}, err
@@ -98,29 +88,41 @@ func (t *fileTree) put(p string, fixed int, want fileState) (putResult, error) {
 	return putResult{changed: true, hash: hash, fp: fp}, nil
 }
 
+// walkParent opens the directory that holds p's last component, walking from Root one component
+// at a time as openDir does, and returns it with that last component. With create set, a missing
+// directory past the first fixed components is made; made reports whether one was.
+func (t *fileTree) walkParent(p string, fixed int, create bool) (dir int, name string, made bool, err error) {
+	comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	if len(comps) < 2 || (create && fixed >= len(comps)) {
+		return -1, "", false, errMissingParent
+	}
+	dir, err = unix.Open(t.Root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, "", false, errIO
+	}
+	for i, c := range comps[:len(comps)-1] {
+		next, m, err := t.openDir(dir, c, create && i >= fixed)
+		unix.Close(dir)
+		if err != nil {
+			return -1, "", false, err
+		}
+		dir = next
+		made = made || m
+	}
+	return dir, comps[len(comps)-1], made, nil
+}
+
 // verify reports whether p holds want now, without changing anything: no directory is made and
 // nothing written. Every directory on the way is checked as put checks it. A path that does not
 // hold want is errUnitChanged; one that cannot be walked is the error put would give.
 func (t *fileTree) verify(p string, want fileState) error {
 	sum := sha256.Sum256(want.data)
-	comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
-	if len(comps) < 2 {
-		return errMissingParent
-	}
-	dir, err := unix.Open(t.Root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dir, name, _, err := t.walkParent(p, 0, false)
 	if err != nil {
-		return errIO
+		return err
 	}
-	defer func() { unix.Close(dir) }()
-	for _, c := range comps[:len(comps)-1] {
-		next, _, err := t.openDir(dir, c, false)
-		if err != nil {
-			return err
-		}
-		unix.Close(dir)
-		dir = next
-	}
-	fp, err := t.same(dir, comps[len(comps)-1], want, sum)
+	defer unix.Close(dir)
+	fp, err := t.same(dir, name, want, sum)
 	if err != nil {
 		return err
 	}
@@ -285,7 +287,11 @@ func (t *fileTree) same(dir int, name string, want fileState, sum [32]byte) (str
 		return "", nil
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, int64(len(want.data))+1)); err != nil {
+	var src io.Reader = f
+	if want.ctx != nil {
+		src = ctxReader{want.ctx, f}
+	}
+	if _, err := io.Copy(h, io.LimitReader(src, want.length()+1)); err != nil {
 		return "", errIO
 	}
 	if [32]byte(h.Sum(nil)) != sum {
@@ -297,7 +303,28 @@ func (t *fileTree) same(dir int, name string, want fileState, sum [32]byte) (str
 // sameMeta reports whether st has want's owner, mode and size.
 func (t *fileTree) sameMeta(st *unix.Stat_t, want fileState) bool {
 	return int(st.Uid) == want.uid && int(st.Gid) == want.gid && uint32(st.Mode)&0o7777 == want.mode &&
-		st.Size == int64(len(want.data))
+		st.Size == want.length()
+}
+
+// length is the size the file must have.
+func (w fileState) length() int64 {
+	if w.size > 0 {
+		return w.size
+	}
+	return int64(len(w.data))
+}
+
+// ctxReader stops reading once its context ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // replace writes want to a temporary name in dir and renames it over name. It returns the new
