@@ -109,7 +109,8 @@ tmpfs, `/usr` and the policy are read-only, `/proc` is a procfs mounted `hidepid
 read-only, `/sys` is the read-only skeleton and not sysfs, and every mount point is one of the
 allowlist above, with none read-write at or under a read-only tree (`/proc` and `/sys` included,
 so a later `binfmt_misc`, `efivarfs`, `bpffs` or `configfs` mount there counts) or in `/etc`
-outside `/etc/fleet`, and `/proc` lists no process but the daemon and those it started (see
+outside `/etc/fleet`, `/proc` lists no process but the daemon and those it started, and the
+snapshot helper counts no root thread the daemon could reach (see
 [Other processes](#other-processes)). Only then does it offer and accept `recipe.apply`; the facts
 report `sandbox: full`. Otherwise the facts have no `sandbox` key and their `errors` carry one
 word for the first check that failed: `sandbox_filter` (no_new_privs, seccomp or `/proc/self/status`
@@ -123,7 +124,12 @@ command line, may write `/etc` only and keeps `CAP_CHOWN` and `CAP_BLOCK_SUSPEND
 keeps only `CAP_BLOCK_SUSPEND`, makes itself non-dumpable, may write `/run/fleetd` only and copies
 out what the daemon cannot see:
 `/etc/passwd` and `/etc/group` without password fields, the `fleet-*` names in
-`/etc/systemd/system` and the size of the reported mounts.
+`/etc/systemd/system`, the size of the reported mounts and how many root threads the daemon
+could reach (see [What the sandbox does not guarantee](#what-the-sandbox-does-not-guarantee)).
+systemd stops useradd after 55 seconds and the helper after 35, and kills either hard 5 seconds
+later. A helper the kernel cannot kill (stuck on a dead network mount) cannot be cleared: its
+unit stays under its fixed name and the machine reports the error (`sandbox_processes`, disks
+not measured) until it ends.
 
 `fleetd install` writes the full sandbox. If systemd on a machine cannot set it up (the start
 fails with exit status 226), install fails and says so; it does not fall back.
@@ -193,11 +199,18 @@ capabilities passes the check.
 - The process check runs at each report, under the apply lock and before each step, not in
   between: a container process that starts after a check is in the daemon's reach until the next
   check calls the sandbox not full.
-- The check sees only what `/proc` lists, and `/proc` lists a process by its main thread. A
-  thread that drops its capabilities on its own, in a process whose main thread keeps them, is
-  not listed (nor under that process's `task`), yet its `/proc/<tid>` can be opened, `root`
-  included. Finding such threads means trying every pid up to `pid_max` (about 2.5 seconds for
-  4194304 in the test VM), which the daemon does not do.
+- The daemon's own `/proc` lists a process by its main thread. A thread that drops its
+  capabilities on its own, in a process whose main thread keeps them, is not listed there (nor
+  under that process's `task`), yet its `/proc/<tid>` can be opened, `root` included. The
+  snapshot helper, which sees the host's whole `/proc`, therefore reads the `status` of every
+  thread (`/proc/<pid>/task/<tid>`) and counts those with uid 0 and no permitted capability but
+  `CAP_CHOWN` outside the daemon's own cgroup; it hands the daemon a count only. While the count
+  is not 0, or the helper failed or could not count (its `/proc` mounted with `hidepid`, more
+  than 65536 threads), the machine reports `sandbox_processes` and recipes are refused. The
+  helper runs at most once a minute (about 10 milliseconds for the scan in the test VM), so a
+  thread that drops its capabilities after a scan is in the daemon's reach until the next one.
+  Still not caught: a root process that moves itself into the daemon's cgroup, which only root
+  outside the sandbox can arrange.
 - With SELinux enforcing, `NoNewPrivileges=yes` stops domain transitions, so `useradd` runs in
   the daemon's domain; a policy that needs the transition makes account steps fail.
 - `useradd` on a system set to create mail spools tries `/var/spool/mail`, which it may not

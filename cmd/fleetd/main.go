@@ -82,6 +82,8 @@ type env struct {
 	listProcs func() (self int, procs []install.Proc, err error)
 	// noDump makes the snapshot helper not dumpable; nil means the real one.
 	noDump func() error
+	// helperSnap runs the snapshot helper for the daemon; nil means helperSnapshot.
+	helperSnap func(context.Context) *snapshot.Snapshot
 }
 
 // facts gathers the facts. helper says the mounts are measured by the snapshot helper: the full
@@ -97,12 +99,32 @@ func (e *env) facts(ctx context.Context, req facts.Request, helper bool) proto.F
 	return c.Collect(ctx, req)
 }
 
-// helperDisks measures the mounts with the snapshot helper, at most once a minute.
+// helperDisks measures the mounts with the snapshot helper.
 func helperDisks(ctx context.Context, mounts []string) []proto.Disk {
-	diskCache.Lock()
-	defer diskCache.Unlock()
-	if diskCache.disks == nil || time.Since(diskCache.at) > time.Minute {
-		diskCache.disks, diskCache.at = nil, time.Now()
+	var got []proto.Disk
+	if s := helperSnapshot(ctx); s != nil {
+		got = s.Disks
+	}
+	out := make([]proto.Disk, 0, len(mounts))
+	for _, m := range mounts {
+		d := proto.Disk{Mount: m, Error: facts.ErrDisk}
+		for _, g := range got {
+			if g.Mount == m {
+				d = g
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// helperSnapshot runs the snapshot helper at most once a minute and returns what it saw, or nil
+// when it failed. The facts take the disks from it and the sandbox check the root threads.
+func helperSnapshot(ctx context.Context) *snapshot.Snapshot {
+	helperCache.Lock()
+	defer helperCache.Unlock()
+	if helperCache.at.IsZero() || time.Since(helperCache.at) > time.Minute {
+		helperCache.snap, helperCache.at = nil, time.Now()
 		sdrun, systemctl := "/usr/bin/systemd-run", "/usr/bin/systemctl"
 		if _, err := os.Stat(sdrun); err != nil {
 			sdrun = "/bin/systemd-run"
@@ -125,26 +147,16 @@ func helperDisks(ctx context.Context, mounts []string) []proto.Disk {
 			return 0, err
 		}
 		if s, err := snapshot.Refresh(ctx, run, sdrun, systemctl, l.Binary, snapshot.Dir); err == nil {
-			diskCache.disks = s.Disks
+			helperCache.snap = s
 		}
 	}
-	out := make([]proto.Disk, 0, len(mounts))
-	for _, m := range mounts {
-		d := proto.Disk{Mount: m, Error: facts.ErrDisk}
-		for _, got := range diskCache.disks {
-			if got.Mount == m {
-				d = got
-			}
-		}
-		out = append(out, d)
-	}
-	return out
+	return helperCache.snap
 }
 
-var diskCache struct {
+var helperCache struct {
 	sync.Mutex
-	at    time.Time
-	disks []proto.Disk
+	at   time.Time
+	snap *snapshot.Snapshot
 }
 
 func main() {
@@ -301,12 +313,16 @@ func (e *env) run(ctx context.Context, args []string) int {
 	}
 	// The sandbox is read from /proc again for each report and each recipe: a mount that appears
 	// later where none may be ends recipes from then on.
-	sandboxed := func() bool { sb, _ := e.sandbox(); return sb == proto.SandboxFull }
+	sandboxed := func() bool { sb, _ := e.sandbox(context.Background()); return sb == proto.SandboxFull }
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
 		Facts: func(ctx context.Context) proto.Facts {
-			sb, why := e.sandbox()
+			// The disks are measured by the helper wherever the daemon is in the full sandbox as
+			// its own /proc shows it, which hides them; the root threads the helper counts may
+			// still make the sandbox not full.
+			sb, why := e.ownSandbox()
 			f := e.facts(ctx, req, sb == proto.SandboxFull && sysErr == nil)
+			sb, why = e.withThreads(ctx, sb, why)
 			f.Privileged = root
 			f.Sandbox = sb
 			if why != "" {
@@ -344,10 +360,34 @@ func (e *env) run(ctx context.Context, args []string) int {
 	return exitOK
 }
 
-// sandbox is the systemd sandbox the daemon runs under, as /proc shows it: proto.SandboxFull,
-// proto.SandboxMinimal or "", and for "" on Linux why (install.NotFull...). Nothing the unit says
-// is believed. It is "" on macOS.
-func (e *env) sandbox() (level, why string) {
+// sandbox is the systemd sandbox the daemon runs under: proto.SandboxFull, proto.SandboxMinimal
+// or "", and for "" on Linux why (install.NotFull...). Nothing the unit says is believed. It is ""
+// on macOS.
+func (e *env) sandbox(ctx context.Context) (level, why string) {
+	level, why = e.ownSandbox()
+	return e.withThreads(ctx, level, why)
+}
+
+// withThreads takes the full sandbox for not full (install.NotFullProcesses) unless the snapshot
+// helper, which sees the host's whole /proc, counted no root thread the daemon could reach but
+// its own: one that dropped its capabilities in a process whose leader kept them, which the
+// daemon's /proc does not list. A helper that failed, or could not count, counts as one.
+func (e *env) withThreads(ctx context.Context, level, why string) (string, string) {
+	if level != proto.SandboxFull {
+		return level, why
+	}
+	snap := e.helperSnap
+	if snap == nil {
+		snap = helperSnapshot
+	}
+	if !snap(ctx).Clear() {
+		return "", install.NotFullProcesses
+	}
+	return level, why
+}
+
+// ownSandbox is the sandbox as the daemon's own /proc shows it (install.CheckSandbox).
+func (e *env) ownSandbox() (level, why string) {
 	if e.goos != "linux" {
 		return "", ""
 	}
@@ -402,7 +442,7 @@ func (e *env) snapshot(args []string) int {
 	if err != nil {
 		return e.fail(exitFail, "%v", err)
 	}
-	s, err := snapshot.Take("/", pol.Report.Mounts, facts.MeasureDisk)
+	s, err := snapshot.Take("/", l.Label, pol.Report.Mounts, facts.MeasureDisk)
 	if err == nil {
 		err = snapshot.Write(snapshot.Dir, s)
 	}

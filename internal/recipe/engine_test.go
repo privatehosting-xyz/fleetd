@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig/sshsigtest"
@@ -44,6 +45,9 @@ type fakeSystem struct {
 	failOn    string // a method name that fails
 	// unprivileged makes Privileged false, as for a daemon not running as root.
 	unprivileged bool
+	// hang makes CreateAccount wait for its context to end and then fail with an error of its
+	// own, as systemd-run killed at the deadline does.
+	hang bool
 }
 
 func newFakeSystem(events *[]string) *fakeSystem {
@@ -89,9 +93,13 @@ func (f *fakeSystem) LookupAccount(name string) (Account, bool, error) {
 	return a, ok, f.fail("LookupAccount")
 }
 
-func (f *fakeSystem) CreateAccount(_ context.Context, name, home string) error {
+func (f *fakeSystem) CreateAccount(ctx context.Context, name, home string) error {
 	if err := f.fail("CreateAccount"); err != nil {
 		return err
+	}
+	if f.hang {
+		<-ctx.Done()
+		return errors.New("signal: killed")
 	}
 	f.mu.Lock()
 	// The test runs as an ordinary user, so the accounts it makes are that user: the files they
@@ -1032,6 +1040,38 @@ func TestSystemFailure(t *testing.T) {
 	}
 }
 
+// A step that runs out of time fails with "timeout", not with the error of the command killed at
+// the deadline, and nothing after it runs.
+func TestStepTimeout(t *testing.T) {
+	r := newRig(t)
+	r.sys.hang = true
+	e := r.engine(nil)
+	e.cfg.StepTimeout = 50 * time.Millisecond
+	res, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+	if !strings.HasSuffix(statuses(res), "failed:timeout") || res.Done {
+		t.Fatalf("statuses %s", statuses(res))
+	}
+}
+
+// One account step runs useradd's unit and then the snapshot helper's. Each at its worst, killed
+// at its start limit and then hard, must end inside the step's time, with time to spare for the
+// commands around them, so a step that cannot finish fails with "timeout" and leaves no unit
+// running under its fixed name. The helper must also end inside the minute the facts give it.
+func TestAccountStepFitsItsTime(t *testing.T) {
+	step := NewEngine(Config{}).cfg.StepTimeout
+	if got := snapshot.Worst(AccountUnitTimeout) + snapshot.Worst(snapshot.Timeout); got+10*time.Second > step {
+		t.Fatalf("an account step may take %v of %v", got, step)
+	}
+	if snapshot.Worst(snapshot.Timeout)+10*time.Second > time.Minute {
+		t.Fatalf("the helper may take %v", snapshot.Worst(snapshot.Timeout))
+	}
+	// systemd kills a unit that ran out of time well inside the 30 seconds Stop gives systemctl.
+	if 2*snapshot.StopTimeout > 15*time.Second {
+		t.Fatalf("stop timeout %v", snapshot.StopTimeout)
+	}
+}
+
 // unreadableRecipe writes one file the daemon cannot read back once written: mode 0200, as a file
 // given to an account with no read bit for its owner's group or others is to a root daemon
 // without CAP_DAC_OVERRIDE.
@@ -1363,7 +1403,7 @@ func TestHostSystem(t *testing.T) {
 			if helperFails {
 				return nil, 1, nil
 			}
-			snap, err := snapshot.Take(root, nil, nil)
+			snap, err := snapshot.Take(root, "fleetd.service", nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1417,7 +1457,7 @@ func TestHostSystem(t *testing.T) {
 	// useradd keeps CAP_CHOWN, and the marker that puts it out of the daemon's reach, and nothing
 	// else. Drop-ins add to a capability set, so none may name more.
 	if all := strings.Join(AccountUnitSandbox, "\n"); !strings.Contains(all, "CapabilityBoundingSet=CAP_CHOWN "+snapshot.MarkerCap+"\n") ||
-		strings.Count(all, "CAP_") != 2 || !strings.Contains(all, "\nTimeoutStartSec="+AccountUnitTimeout) {
+		strings.Count(all, "CAP_") != 2 || !strings.HasSuffix(all, "\nTimeoutStartSec=55s\nTimeoutStopSec=5s") {
 		t.Fatalf("useradd capabilities: %v", AccountUnitSandbox)
 	}
 	props := ""

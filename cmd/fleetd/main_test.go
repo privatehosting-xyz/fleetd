@@ -18,6 +18,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/fakefleet"
 	"github.com/privatehosting-xyz/fleetd/internal/install"
+	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 	"github.com/privatehosting-xyz/fleetd/internal/testguard"
 	"github.com/privatehosting-xyz/fleetd/proto"
 	"golang.org/x/sys/unix"
@@ -311,6 +312,9 @@ func TestSandboxFromProc(t *testing.T) {
 		return 40, []install.Proc{{PID: 40, PPID: 1}, {PID: 900, PPID: 899}}, nil
 	}
 	failing := func() (int, []install.Proc, error) { return 40, nil, os.ErrPermission }
+	count := func(n int) *snapshot.Snapshot { return &snapshot.Snapshot{RootThreads: &n} }
+	helper := count(0)
+	snap := func(context.Context) *snapshot.Snapshot { return helper }
 	t.Setenv("FLEETD_SANDBOX", "full")
 	for _, tc := range []struct {
 		goos, status, mountinfo string
@@ -327,9 +331,27 @@ func TestSandboxFromProc(t *testing.T) {
 		{"linux", sandboxedStatus, "", os.ErrNotExist, own, "", install.NotFullFilter},
 		{"darwin", full, string(vm), nil, own, "", ""},
 	} {
-		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.mountinfo, tc.err), listProcs: tc.procs}
-		if got, why := e.sandbox(); got != tc.want || why != tc.why {
+		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.mountinfo, tc.err), listProcs: tc.procs, helperSnap: snap}
+		if got, why := e.sandbox(context.Background()); got != tc.want || why != tc.why {
 			t.Errorf("%s %q %v: %q %q, want %q %q", tc.goos, tc.status, tc.err, got, why, tc.want, tc.why)
+		}
+	}
+	// Full as the daemon's /proc shows it, the sandbox is not full while the helper counts a root
+	// thread the daemon could reach, could not count (-1), failed (no snapshot) or is of a fleetd
+	// that does not count (no field). The minimal sandbox does not ask the helper.
+	for name, s := range map[string]*snapshot.Snapshot{"one": count(1), "unknown": count(-1), "failed": nil, "old": {}} {
+		helper = s
+		e := &env{goos: "linux", readProc: proc(full, string(vm), nil), listProcs: own, helperSnap: snap}
+		if got, why := e.sandbox(context.Background()); got != "" || why != install.NotFullProcesses {
+			t.Errorf("%s: %q %q", name, got, why)
+		}
+		if got, _ := e.ownSandbox(); got != "full" {
+			t.Errorf("%s: own %q", name, got)
+		}
+		e = &env{goos: "linux", readProc: proc(sandboxedStatus, "", nil), listProcs: own,
+			helperSnap: func(context.Context) *snapshot.Snapshot { t.Fatal("helper asked"); return nil }}
+		if got, _ := e.sandbox(context.Background()); got != "minimal" {
+			t.Errorf("%s: minimal %q", name, got)
 		}
 	}
 }

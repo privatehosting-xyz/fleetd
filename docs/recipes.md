@@ -35,16 +35,21 @@ its state. So:
   where the account files are root's with an owner write bit (the Debian family, mode 0640, and
   Arch, 0600). Where they are mode 0000 (the Red Hat family) useradd fails and the step with it:
   making accounts there is not supported. A home under `/var/lib/fleet` is named, never created.
-  systemd stops useradd after 90 seconds.
+  systemd stops useradd after 55 seconds.
 - The daemon learns which accounts and `fleet-*` units exist from a snapshot: a helper,
   `fleetd snapshot`, run in its own transient unit `fleetd-snapshot.service` with no capability
 but the unused `CAP_BLOCK_SUSPEND`,
   reads `/etc/passwd`, `/etc/group` (password fields dropped) and the `fleet-*` names in
   `/etc/systemd/system`, and writes them to `/run/fleetd`. It runs before each apply and after
-  each account it makes. systemd stops it after 45 seconds.
+  each account it makes. systemd stops it after 35 seconds.
+- systemd kills either unit hard 5 seconds after it stops it (`TimeoutStopSec`), so an account
+  step, useradd and then the helper at their worst, ends inside its two minutes; a step that runs
+  out of time fails with `timeout`.
 - A transient unit that fails, or whose `systemd-run` the daemon gives up on, is stopped and its
   failed state cleared (`systemctl stop` and `reset-failed`), so the next run under the same
-  name is not blocked.
+  name is not blocked. A unit the kernel cannot kill (a process stuck on a dead network mount)
+  cannot be cleared: it stays under its fixed name, and its step, or the machine's report, shows
+  the error until it ends.
 
 ## Format
 
