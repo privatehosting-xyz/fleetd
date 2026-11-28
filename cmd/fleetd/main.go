@@ -103,9 +103,12 @@ func helperDisks(ctx context.Context, mounts []string) []proto.Disk {
 	defer diskCache.Unlock()
 	if diskCache.disks == nil || time.Since(diskCache.at) > time.Minute {
 		diskCache.disks, diskCache.at = nil, time.Now()
-		sdrun := "/usr/bin/systemd-run"
+		sdrun, systemctl := "/usr/bin/systemd-run", "/usr/bin/systemctl"
 		if _, err := os.Stat(sdrun); err != nil {
 			sdrun = "/bin/systemd-run"
+		}
+		if _, err := os.Stat(systemctl); err != nil {
+			systemctl = "/bin/systemctl"
 		}
 		l, _ := install.LayoutFor("linux")
 		run := func(ctx context.Context, argv []string) (int, error) {
@@ -121,7 +124,7 @@ func helperDisks(ctx context.Context, mounts []string) []proto.Disk {
 			}
 			return 0, err
 		}
-		if s, err := snapshot.Refresh(ctx, run, sdrun, l.Binary, snapshot.Dir); err == nil {
+		if s, err := snapshot.Refresh(ctx, run, sdrun, systemctl, l.Binary, snapshot.Dir); err == nil {
 			diskCache.disks = s.Disks
 		}
 	}

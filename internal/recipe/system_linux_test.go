@@ -45,7 +45,7 @@ func TestRealOneshotFailures(t *testing.T) {
 		_, code, err := execRunner(ctx, argv)
 		return code, err
 	}
-	if snap, err := snapshot.Refresh(ctx, run, real.sdrun, falseBin, dir); err == nil || snap != nil {
+	if snap, err := snapshot.Refresh(ctx, run, real.sdrun, real.systemd, falseBin, dir); err == nil || snap != nil {
 		t.Fatalf("a failing helper: %v %v", snap, err)
 	}
 }
