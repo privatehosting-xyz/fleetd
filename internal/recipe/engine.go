@@ -113,6 +113,11 @@ const (
 	maxRecipes   = 64
 )
 
+// MaxSeqStep is how far one apply may raise the seq above the last one accepted. Fleet raises a
+// machine's seq by one for each apply it starts, so a gap is the applies that never reached the
+// daemon. At this step, a server would need about 2^43 accepted applies to reach the top.
+const MaxSeqStep = 1 << 20
+
 func refuse(word string) *proto.ResultError {
 	return &proto.ResultError{Code: proto.ErrCodeRefused, Message: word}
 }
@@ -163,17 +168,6 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		log.Warn("recipe state", "err", err)
 		return nil, refuse(proto.RecipeStateError)
 	}
-	// The seq is spent before anything else is looked at, so a command is used at most once even
-	// if it is refused below.
-	if req.Seq <= st.Seq {
-		return nil, refuse(proto.RecipeReplayed)
-	}
-	st.Seq = req.Seq
-	if err := e.save(st); err != nil {
-		log.Warn("recipe state", "err", err)
-		return nil, refuse(proto.RecipeStateError)
-	}
-
 	var args proto.RecipeApplyArgs
 	if len(req.Args) == 0 || proto.UnmarshalStrict(req.Args, &args) != nil ||
 		len(args.Recipe) == 0 || len(args.Recipe) > proto.MaxRecipeBytes ||
@@ -192,6 +186,24 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	}
 	if r.Class != e.cfg.Class {
 		return nil, refuse(proto.RecipeWrongClass)
+	}
+	// Only a recipe the owner signed for this class spends a seq, so a server without one cannot
+	// move the seq at all. The seq is then stored before anything else is looked at, so the
+	// command is used at most once even if it is refused below. A seq may rise by at most
+	// MaxSeqStep, so a server holding a signed recipe cannot push the seq to the top in one go and
+	// lock out every later apply: it would need more applies than it could ever run.
+	if req.Seq <= st.Seq {
+		return nil, refuse(proto.RecipeReplayed)
+	}
+	if req.Seq-st.Seq > MaxSeqStep {
+		log.Warn("recipe refused: its seq jumps too far", "seq", req.Seq, "last", st.Seq)
+		return nil, refuse(proto.RecipeBadArgs)
+	}
+	e.at("verified")
+	st.Seq = req.Seq
+	if err := e.save(st); err != nil {
+		log.Warn("recipe state", "err", err)
+		return nil, refuse(proto.RecipeStateError)
 	}
 	prev, had := st.Recipes[r.Name]
 	if had && r.Version < prev.Version {

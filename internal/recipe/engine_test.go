@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -644,6 +645,119 @@ func TestRollbackAndReplay(t *testing.T) {
 	_, rerr = e.Apply(context.Background(), Request{Seq: r.seq, Args: r.args(encode(t, webRecipe(1)), goodValues)}, nil)
 	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeRollback)
 	_, rerr = e.Apply(context.Background(), Request{Seq: r.seq, Args: args}, nil)
+	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeReplayed)
+}
+
+// Only a recipe the owner signed for this machine's class spends a seq: a server without one
+// cannot move the seq, however high the seq it sends.
+func TestSeqSpentOnlyWhenSigned(t *testing.T) {
+	r := newRig(t)
+	e := r.engine(nil)
+	other := webRecipe(1)
+	other.Class = "cpu"
+	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
+	rec := encode(t, webRecipe(1))
+	for name, tc := range map[string]struct {
+		args json.RawMessage
+		want string
+	}{
+		"unsigned":    {r.argsSig(rec, "", goodValues), proto.RecipeBadArgs},
+		"bad args":    {json.RawMessage(`{"recipe":"x"}`), proto.RecipeBadArgs},
+		"other key":   {r.argsSig(rec, string(sshsigtest.Sign(stranger, Namespace, rec)), goodValues), proto.RecipeBadSig},
+		"other bytes": {r.argsSig(rec, string(sshsigtest.Sign(r.key, Namespace, []byte("{}"))), goodValues), proto.RecipeBadSig},
+		"not recipe":  {r.args([]byte(`{"format":99}`), goodValues), proto.RecipeBadRecipe},
+		"other class": {r.args(encode(t, other), goodValues), proto.RecipeWrongClass},
+	} {
+		_, rerr := e.Apply(context.Background(), Request{Seq: math.MaxInt64, Args: tc.args}, nil)
+		refusedWith(t, rerr, proto.ErrCodeRefused, tc.want)
+		if b, _ := r.dir.ReadRecipeState(); b != nil {
+			t.Fatalf("%s: state written: %s", name, b)
+		}
+	}
+	r.untouched()
+	if _, rerr := e.Apply(context.Background(), Request{Seq: 1, Args: r.args(rec, goodValues)}, nil); rerr != nil {
+		t.Fatalf("after: %+v", rerr)
+	}
+}
+
+// A signed recipe may raise the seq by at most MaxSeqStep at a time, so even a server holding one
+// cannot push the seq to the top and lock every later apply out. The same command is still not
+// taken twice.
+func TestSeqStep(t *testing.T) {
+	r := newRig(t)
+	e := r.engine(nil)
+	args := r.args(encode(t, webRecipe(1)), goodValues)
+	seq := func() int64 {
+		b, err := r.dir.ReadRecipeState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct{ Seq int64 }
+		if b != nil {
+			json.Unmarshal(b, &st)
+		}
+		return st.Seq
+	}
+	apply := func(n int64) *proto.ResultError {
+		_, rerr := e.Apply(context.Background(), Request{Seq: n, Args: args}, nil)
+		return rerr
+	}
+	// A fresh machine: the first seq is counted from 0.
+	for _, n := range []int64{math.MaxInt64, MaxSeqStep + 1} {
+		refusedWith(t, apply(n), proto.ErrCodeRefused, proto.RecipeBadArgs)
+	}
+	if seq() != 0 {
+		t.Fatal("a refused jump spent its seq")
+	}
+	if rerr := apply(MaxSeqStep); rerr != nil {
+		t.Fatal(rerr)
+	}
+	refusedWith(t, apply(2*MaxSeqStep+1), proto.ErrCodeRefused, proto.RecipeBadArgs)
+	refusedWith(t, apply(math.MaxInt64), proto.ErrCodeRefused, proto.RecipeBadArgs)
+	if seq() != MaxSeqStep {
+		t.Fatalf("seq %d", seq())
+	}
+	if rerr := apply(2 * MaxSeqStep); rerr != nil {
+		t.Fatal(rerr)
+	}
+	refusedWith(t, apply(2*MaxSeqStep), proto.ErrCodeRefused, proto.RecipeReplayed)
+	if rerr := apply(2*MaxSeqStep + 1); rerr != nil {
+		t.Fatal(rerr)
+	}
+	// Near the top a step does not overflow: a seq at the top is refused only as a replay once
+	// it was reached by steps (state set directly here).
+	r.dir.WriteRecipeState([]byte(fmt.Sprintf(`{"version":1,"seq":%d,"recipes":{}}`, int64(math.MaxInt64-5))))
+	if rerr := apply(math.MaxInt64); rerr != nil {
+		t.Fatal(rerr)
+	}
+	refusedWith(t, apply(math.MaxInt64), proto.ErrCodeRefused, proto.RecipeReplayed)
+}
+
+// A daemon that stops after the signature checked but before the seq is stored has spent nothing
+// and changed nothing: the same command, if it came again, would be taken.
+func TestCrashBeforeSeqStored(t *testing.T) {
+	r := newRig(t)
+	args := r.args(encode(t, webRecipe(1)), goodValues)
+	func() {
+		defer func() {
+			if v := recover(); v == nil {
+				t.Fatal("no crash")
+			}
+		}()
+		r.engine(func(p string) {
+			if p == "verified" {
+				panic(crash{p})
+			}
+		}).Apply(context.Background(), Request{Seq: 7, Args: args}, nil)
+	}()
+	if b, _ := r.dir.ReadRecipeState(); b != nil {
+		t.Fatalf("state written: %s", b)
+	}
+	r.untouched()
+	if _, rerr := r.engine(nil).Apply(context.Background(), Request{Seq: 7, Args: args}, nil); rerr != nil {
+		t.Fatal(rerr)
+	}
+	_, rerr := r.engine(nil).Apply(context.Background(), Request{Seq: 7, Args: args}, nil)
 	refusedWith(t, rerr, proto.ErrCodeRefused, proto.RecipeReplayed)
 }
 

@@ -292,6 +292,10 @@ const (
 	NotFullProc         = "proc"         // /proc is not a procfs of its own with hidepid=ptraceable
 	NotFullSys          = "sys"          // /sys is sysfs, not the skeleton
 	NotFullProcesses    = "processes"    // /proc lists a process that is not the daemon's own
+	// The daemon's own word, not CheckSandbox's: the snapshot helper failed or could not count the
+	// root threads the daemon could reach (a /proc with hidepid, too many threads, an old or broken
+	// helper), so the daemon cannot tell whether NotFullProcesses holds.
+	NotFullHelper = "helper"
 )
 
 // Proc is a process /proc lists: its pid and its parent's.

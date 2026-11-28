@@ -116,8 +116,9 @@ snapshot helper counts no root thread the daemon could reach (see
 [Other processes](#other-processes)). Only then does it offer and accept `recipe.apply`; the facts
 report `sandbox: full`. Otherwise the facts have no `sandbox` key and their `errors` carry one
 word for the first check that failed: `sandbox_filter` (no_new_privs, seccomp or `/proc/self/status`
-unreadable), `sandbox_capabilities`, `sandbox_mounts`, `sandbox_proc`, `sandbox_sys` or
-`sandbox_processes`. The same checks run under the apply lock before each step.
+unreadable), `sandbox_capabilities`, `sandbox_mounts`, `sandbox_proc`, `sandbox_sys`,
+`sandbox_processes` or `sandbox_helper` (the snapshot helper failed or could not count root
+threads). The same checks run under the apply lock before each step.
 
 Two transient units the daemon starts with `systemd-run` have their own sandbox, set as unit
 properties and again as drop-ins: `fleetd-account-<name>.service` runs `useradd` with a fixed
@@ -130,7 +131,7 @@ out what the daemon cannot see:
 could reach (see [What the sandbox does not guarantee](#what-the-sandbox-does-not-guarantee)).
 systemd stops useradd after 55 seconds and the helper after 35, and kills either hard 5 seconds
 later. A helper the kernel cannot kill (stuck on a dead network mount) cannot be cleared: its
-unit stays under its fixed name and the machine reports the error (`sandbox_processes`, disks
+unit stays under its fixed name and the machine reports the error (`sandbox_helper`, disks
 not measured) until it ends.
 
 `fleetd install` writes the full sandbox. If systemd on a machine cannot set it up (the start
@@ -207,8 +208,9 @@ capabilities passes the check.
   snapshot helper, which sees the host's whole `/proc`, therefore reads the `status` of every
   thread (`/proc/<pid>/task/<tid>`) and counts those with uid 0 and no permitted capability but
   `CAP_CHOWN` outside the daemon's own cgroup; it hands the daemon a count only. While the count
-  is not 0, or the helper failed or could not count (its `/proc` mounted with `hidepid`, more
-  than 65536 threads), the machine reports `sandbox_processes` and recipes are refused. The
+  is not 0 the machine reports `sandbox_processes`; while the helper failed or could not count
+  (its `/proc` mounted with `hidepid`, more than 65536 threads, a helper of an older fleetd) it
+  reports `sandbox_helper`. Either way recipes are refused. The
   helper runs at most once a minute (about 10 milliseconds for the scan in the test VM), so a
   thread that drops its capabilities after a scan is in the daemon's reach until the next one.
   Still not caught: a root process that moves itself into the daemon's cgroup, which only root

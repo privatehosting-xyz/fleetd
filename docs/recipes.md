@@ -168,12 +168,16 @@ and each refusal is the error code `refused` with the fixed word shown.
 3. No other apply is running, in this process or another (`apply_running`, code `busy`). A mutex
    and a non-blocking `flock` on `recipes.lock` in the state directory guard this.
 4. The recipe state file reads (`state_error`).
-5. The command's seq is above every seq accepted before (`replayed`). The seq is then stored, so a
-   command is used at most once even if a later check refuses it.
-6. The args are well formed (`bad_args`).
-7. The signature checks against an owner key (`bad_signature`).
-8. The signed bytes are a valid recipe for this daemon (`bad_recipe`).
-9. The recipe's class is the machine's class (`wrong_class`).
+5. The args are well formed (`bad_args`).
+6. The signature checks against an owner key (`bad_signature`).
+7. The signed bytes are a valid recipe for this daemon (`bad_recipe`).
+8. The recipe's class is the machine's class (`wrong_class`).
+9. The command's seq is above every seq accepted before (`replayed`), and at most 2^20 above the
+   last one (`bad_args`). The seq is then stored, so a command is used at most once even if a
+   later check refuses it. Steps 5 to 8 spend no seq: only a recipe the owner signed for this
+   class can move it, so a server without one cannot lock applies out by sending a huge seq, and
+   the step limit means one that holds a signed recipe would need about 2^43 accepted applies to
+   reach the top. A daemon stopped before the seq is stored has changed nothing.
 10. The version is not below the highest version of this recipe tried before (`rollback`). The
     same version may be applied again.
 11. Every value matches its declaration and renders into its slots (`bad_values`).
@@ -299,7 +303,8 @@ and has an owner key.
 A `recipe.apply` command is signed by the server like every command and carries `seq` above 0. It
 is the only action that may: a read-only command has `seq` 0, and a command with any other action
 and a seq is refused. Fleet keeps one increasing counter per machine; the daemon accepts a seq
-only if it is above every seq it accepted before, on any session.
+only if it is above every seq it accepted before, on any session, and at most 2^20 above the last
+one, and stores it only once the recipe's signature and class have checked (see Rules).
 
 Args (`proto.RecipeApplyArgs`):
 
