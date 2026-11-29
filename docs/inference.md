@@ -185,9 +185,9 @@ request without the field, before anything was sent on; any other 400 is `upstre
 
 Some models reason even with reasoning turned off. The model server keeps that text apart from
 the answer, and the daemon never passes it on. When the chat ends with reasoning but no answer
-text (nothing but whitespace counts as none), the done's `stop` is `empty_answer`, when
-X than this word does not know it and rejects such
-a done, so update it before the daemon.
+text (nothing but whitespace counts as none), the done's `stop` is `empty_answer` (unless it was cut at
+the size limit or ended for another reason). A server older than this word does not know it and
+rejects such a done, so update it before the daemon.
 
 ## Done errors
 
@@ -197,7 +197,7 @@ a done, so update it before the daemon.
 | `length` | the model reached `max_tokens` |
 | `output_cap` | the daemon stopped the model at 256 KiB of text |
 | `other` | the model server gave another reason |
-| `empty_answer` | the model sent reasoning text but no answer (its `max_tokens` went to reasoning); the reasoning is not passed on, and `bytes` is 0 |
+| `empty_answer` | the model sent reasoning text but no answer (its `max_tokens` went to reasoning); the reasoning is not passed on, and `bytes` is 0 unless whitespace came back |
 
 | `error` | Why |
 |---|---|
