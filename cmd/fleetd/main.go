@@ -86,6 +86,22 @@ type env struct {
 	noDump func() error
 	// helperSnap runs the snapshot helper for the daemon; nil means helperSnapshot.
 	helperSnap func(context.Context) *snapshot.Snapshot
+	// development reads the development mode file; nil means policy.DevelopmentMode on the
+	// layout's DevelopmentFile. There is no flag or environment variable for it.
+	development func() (bool, error)
+}
+
+// developmentMode reports whether root's development mode file is in place and passes its checks,
+// read afresh on each call, and why a file that is there does not count.
+func (e *env) developmentMode() (bool, error) {
+	if e.development != nil {
+		return e.development()
+	}
+	l, err := e.layout()
+	if err != nil {
+		return false, err
+	}
+	return policy.DevelopmentMode(l.DevelopmentFile)
 }
 
 // facts gathers the facts. helper says the mounts are measured by the snapshot helper: the full
@@ -309,6 +325,16 @@ func (e *env) run(ctx context.Context, args []string) int {
 	}
 	req := facts.Request{Mounts: pol.Report.Mounts, Services: pol.Report.Services}
 	l, _ := e.layout()
+	// Development mode is read from root's file each time it matters: at each recipe, model list
+	// and facts report. A file that fails its checks counts as absent.
+	development := func() bool { on, _ := e.developmentMode(); return on }
+	devOn, devErr := e.developmentMode()
+	switch {
+	case devOn:
+		log.Warn("development mode is on: recipes and model lists are taken without a valid owner signature while this file stays", "file", l.DevelopmentFile)
+	case devErr != nil:
+		log.Warn("development mode is off: the file is there but not usable", "err", devErr)
+	}
 	sys, sysErr := recipe.NewSystem(l.Binary)
 	if sysErr != nil && !errors.Is(sysErr, recipe.ErrUnsupported) {
 		log.Warn("recipes disabled", "err", sysErr)
@@ -316,7 +342,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 	// The sandbox is read from /proc again for each report and each recipe: a mount that appears
 	// later where none may be ends recipes from then on.
 	sandboxed := func() bool { sb, _ := e.sandbox(context.Background()); return sb == proto.SandboxFull }
-	recipes := recipeEngine(log, dir, enr.Class, sys, sandboxed)
+	recipes := recipeEngine(log, dir, enr.Class, sys, sandboxed, development)
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
 		Facts: func(ctx context.Context) proto.Facts {
@@ -331,6 +357,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 			// The class Fleet gave at enrollment, as stored here; Fleet shows it next to its own
 			// record and never acts on it.
 			f.Class = enr.Class
+			f.DevelopmentMode = development()
 			if why != "" {
 				// Why the full sandbox is not in force, as a fixed word: sandbox_processes and so on.
 				f.Errors = append(f.Errors, "sandbox_"+why)
@@ -341,7 +368,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 		Logger:  log,
 		Recipes: recipes,
 		// Models are loaded where recipes are applied, from owner-signed model lists only.
-		Models: modelEngine(log, dir, enr.Class, recipes),
+		Models: modelEngine(log, dir, enr.Class, recipes, development),
 		// Chats go to the model server on this machine's loopback only.
 		Inference: inference.New(inference.Config{}),
 	}
@@ -352,7 +379,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 	if err != nil {
 		return configErr("%v", err)
 	}
-	log.Info("starting", "version", version, "machine", enr.Name, "server", enr.URL)
+	log.Info("starting", "version", version, "machine", enr.Name, "server", enr.URL, "development_mode", devOn)
 	err = a.Run(ctx)
 	switch {
 	case errors.Is(err, agent.ErrRemoved):
@@ -685,9 +712,10 @@ func (e *env) uninstall(ctx context.Context, args []string) int {
 }
 
 // recipeEngine returns the engine for recipe.apply. It fails closed: with no owner key built in,
-// or a malformed key file, it trusts no key and refuses every recipe; where recipes are not
-// applied (anything but Linux) it refuses every recipe as unsupported.
-func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.System, sandboxed func() bool) *recipe.Engine {
+// or a malformed key file, it trusts no key and refuses every recipe, in development mode too;
+// where recipes are not applied (anything but Linux) it refuses every recipe as unsupported.
+// development is root's file only (env.developmentMode).
+func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.System, sandboxed, development func() bool) *recipe.Engine {
 	keys, err := recipe.EmbeddedOwnerKeys()
 	if err != nil {
 		log.Error("owner keys built into this binary are malformed; refusing every recipe", "err", err)
@@ -695,7 +723,7 @@ func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.Syst
 	}
 	eng := recipe.NewEngine(recipe.Config{
 		OwnerKeys: keys, Class: class, Store: dir, System: sys, LockPath: dir.RecipeLockPath(), Logger: log,
-		Sandboxed: sandboxed,
+		Sandboxed: sandboxed, Development: development,
 	})
 	// Downloads and unpacked trees a crash left behind are removed before any command is taken.
 	eng.Cleanup()
@@ -705,14 +733,14 @@ func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.Syst
 // modelEngine returns the engine for model.fetch and model.remove. It trusts the same owner keys
 // as recipes, fails closed the same way, and loads models only where recipes are applied: on
 // Linux, as root, in the full sandbox. The daemon downloads blobs itself, with file.fetch's client.
-func modelEngine(log *slog.Logger, dir state.Dir, class string, recipes *recipe.Engine) *model.Engine {
+func modelEngine(log *slog.Logger, dir state.Dir, class string, recipes *recipe.Engine, development func() bool) *model.Engine {
 	keys, err := recipe.EmbeddedOwnerKeys()
 	if err != nil {
 		keys = nil // already logged by recipeEngine
 	}
 	eng := model.New(model.Config{
 		OwnerKeys: keys, Class: class, Store: dir, Supported: recipes.Supported,
-		Downloader: recipe.NewDownloader(recipe.DownloaderConfig{}), Logger: log,
+		Downloader: recipe.NewDownloader(recipe.DownloaderConfig{}), Logger: log, Development: development,
 	})
 	// Staged blobs a crash left that the held list does not pin are removed before any command.
 	eng.Cleanup()

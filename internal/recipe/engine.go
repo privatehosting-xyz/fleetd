@@ -33,6 +33,11 @@ type Store interface {
 type Config struct {
 	// OwnerKeys are the keys a recipe must be signed with. With none, every recipe is refused.
 	OwnerKeys []ed25519.PublicKey
+	// Development reports whether development mode is on; it is asked once for each apply. While
+	// it is, a recipe with no signature, or with one that does not verify against OwnerKeys, is
+	// taken as if the owner had signed it, and every other check stays. Nil means off. The daemon
+	// sets it from root's file only (see policy.DevelopmentMode).
+	Development func() bool
 	// Class is the machine class fixed at enrollment. A recipe for another class is refused.
 	Class string
 	Store Store
@@ -275,15 +280,21 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		log.Warn("recipe state", "err", err)
 		return nil, refuse(proto.RecipeStateError)
 	}
+	// Development mode is asked once, so one apply never sees it change half way.
+	dev := e.cfg.Development != nil && e.cfg.Development()
 	var args proto.RecipeApplyArgs
 	if len(req.Args) == 0 || proto.UnmarshalStrict(req.Args, &args) != nil ||
 		len(args.Recipe) == 0 || len(args.Recipe) > proto.MaxRecipeBytes ||
-		len(args.Signature) == 0 || len(args.Signature) > proto.MaxRecipeSignatureBytes ||
+		(len(args.Signature) == 0 && !dev) || len(args.Signature) > proto.MaxRecipeSignatureBytes ||
 		len(args.Values) > MaxValues {
 		return nil, refuse(proto.RecipeBadArgs)
 	}
+	unsigned := false
 	if _, err := sshsig.Verify([]byte(args.Signature), args.Recipe, Namespace, e.cfg.OwnerKeys); err != nil {
-		return nil, refuse(proto.RecipeBadSig)
+		if !dev {
+			return nil, refuse(proto.RecipeBadSig)
+		}
+		unsigned = true
 	}
 	r, err := Parse(args.Recipe)
 	if err != nil {
@@ -299,11 +310,16 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	if !r.ForPlatform(runtime.GOOS, runtime.GOARCH) {
 		return nil, refuse(proto.RecipeWrongPlatform)
 	}
+	if unsigned {
+		log.Warn("development mode: taking a recipe without a valid owner signature", "recipe", r.Name, "version", r.Version)
+	}
 	// Only a recipe the owner signed for this class and platform spends a seq, so a server without one cannot
 	// move the seq at all. The seq is then stored before anything else is looked at, so the
 	// command is used at most once even if it is refused below. A seq may rise by at most
 	// MaxSeqStep, so a server holding a signed recipe cannot push the seq to the top in one go and
-	// lock out every later apply: it would need more applies than it could ever run.
+	// lock out every later apply: it would need more applies than it could ever run. In
+	// development mode any recipe for this class and platform counts as signed here, so the server
+	// alone can spend seqs, still at most MaxSeqStep at a time.
 	if req.Seq <= st.Seq {
 		return nil, refuse(proto.RecipeReplayed)
 	}

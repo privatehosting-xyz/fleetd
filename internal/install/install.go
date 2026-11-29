@@ -42,6 +42,9 @@ type Layout struct {
 	// RecipeDirs are made, empty and root's, for recipes to write into (linux). The full sandbox
 	// can only let the daemon write to a directory that is there when it starts.
 	RecipeDirs []string
+	// DevelopmentFile, while root keeps it there, turns development mode on (see
+	// policy.DevelopmentMode). Install never writes it; uninstall removes it with PolicyDir.
+	DevelopmentFile string
 }
 
 // Linux is the layout on Linux. The daemon runs as root so recipes can change the machine; the
@@ -49,7 +52,7 @@ type Layout struct {
 var Linux = Layout{
 	OS: "linux", User: "root", OldUser: "fleetd",
 	Binary:    "/usr/lib/fleetd/fleetd",
-	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json",
+	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
 	StateDir: "/var/lib/fleetd",
 	Service:  "/etc/systemd/system/fleetd.service", Label: "fleetd.service",
 	Sysusers:   "/etc/sysusers.d/fleetd.conf",
@@ -60,7 +63,7 @@ var Linux = Layout{
 var Darwin = Layout{
 	OS: "darwin", User: "_fleetd",
 	Binary:    "/usr/local/libexec/fleetd/fleetd",
-	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json",
+	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
 	StateDir: "/var/db/fleetd",
 	LogDir:   "/var/log/fleetd",
 	Service:  "/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist", Label: "xyz.privatehosting.fleetd",
