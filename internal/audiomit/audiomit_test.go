@@ -44,9 +44,22 @@ func newFake() *fakeSystem {
 func (f *fakeSystem) add(pid int, start int64, path string, ppid int) *fakeProc {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p := &fakeProc{Proc: Proc{Identity: Identity{PID: pid, Start: start}, Path: path, PPID: ppid}}
+	// uid 202 is _coreaudiod, a system account.
+	p := &fakeProc{Proc: Proc{Identity: Identity{PID: pid, Start: start}, Path: path, UID: 202, PPID: ppid}}
 	f.procs[pid] = p
 	return p
+}
+
+func (f *fakeSystem) setUID(pid, uid int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.procs[pid].UID = uid
+}
+
+func (f *fakeSystem) setStopped(pid int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.procs[pid].Stopped = true
 }
 
 func (f *fakeSystem) burn(pid int, d time.Duration) {
@@ -362,7 +375,11 @@ func TestOnlyTheTargetIsEverSignalled(t *testing.T) {
 		r.sys.add(101, 1, "/tmp/audiomxd", 1),
 		r.sys.add(102, 1, Target, 555),
 		r.sys.add(1, 1, Target, 0),
+		r.sys.add(103, 1, Target, 1), // a person's own run of the real file: uid 501
+		r.sys.add(104, 1, Target, 1), // real, effective and saved uids that differ
 	}
+	r.sys.setUID(103, 501)
+	r.sys.setUID(104, -1)
 	for range 10 {
 		for _, p := range others {
 			r.sys.burn(p.PID, Interval)
@@ -381,6 +398,50 @@ func TestTwoTargetsStopNothing(t *testing.T) {
 	r.hot(10, 0.9)
 	r.wantSignals()
 	r.wantState(StateIdle, ReasonAmbiguous)
+}
+
+// A look-alike that a person starts, under launchd, running the real file or claiming its path,
+// is never signalled and does not make the real target ambiguous.
+func TestLookAlikesDoNotCountTowardAmbiguous(t *testing.T) {
+	r := newRig(t)
+	r.target()
+	r.sys.add(tPID+1, tStart, Target, 1)
+	r.sys.setUID(tPID+1, 501)
+	r.sys.add(tPID+2, tStart, "/Users/someone/audiomxd", 1)
+	r.sys.add(tPID+3, tStart, Target, 1)
+	r.sys.setUID(tPID+3, FirstLoginUID)
+	r.hot(Samples+1, 0.9)
+	r.wantSignals(stopSig(tPID))
+	r.wantState(StateStopped, ReasonCPUHigh)
+}
+
+func TestSystemUID(t *testing.T) {
+	for uid, want := range map[int]bool{-1: false, 0: true, 202: true, 499: true, 500: false, 501: false, 1 << 30: false} {
+		if got := systemUID(uid); got != want {
+			t.Errorf("systemUID(%d) = %v", uid, got)
+		}
+	}
+}
+
+func TestGUISession(t *testing.T) {
+	lw := func(path string, uid int) Proc { return Proc{Path: path, UID: uid} }
+	cases := []struct {
+		name  string
+		procs []Proc
+		want  bool
+	}{
+		{"none", nil, false},
+		{"login window only", []Proc{lw(LoginWindow, 0)}, false},
+		{"signed in", []Proc{lw(LoginWindow, 0), lw(LoginWindow, 501)}, true},
+		{"switched away", []Proc{lw(LoginWindow, 0), lw(LoginWindow, 502)}, true},
+		{"uid unreadable", []Proc{lw(LoginWindow, -1)}, true},
+		{"look-alike", []Proc{lw("/tmp/loginwindow", 501)}, false},
+	}
+	for _, c := range cases {
+		if got := guiSession(c.procs); got != c.want {
+			t.Errorf("%s: guiSession = %v", c.name, got)
+		}
+	}
 }
 
 func TestNotHeadlessStopsNothing(t *testing.T) {
@@ -689,6 +750,47 @@ func TestUnreadableRecordStopsNothing(t *testing.T) {
 	}
 }
 
+// With the record unreadable, every occasion that resumes sends SIGCONT to a stopped target (it
+// may be the daemon's stop), and to nothing else.
+func TestUnreadableRecordStillResumes(t *testing.T) {
+	occasions := map[string]func(r *rig){
+		ReasonStartup:  func(r *rig) { r.engine().Reconcile() },
+		ReasonGUIUser:  func(r *rig) { r.sys.setHeadless(false); r.engine(); r.hot(1, 0.9) },
+		ReasonDisabled: func(r *rig) { r.off = true; r.engine(); r.hot(1, 0.9) },
+		ReasonShutdown: func(r *rig) { r.engine().ResumeAll(ReasonShutdown) },
+	}
+	for name, occasion := range occasions {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.store.data = []byte("{not json")
+			r.target()
+			r.sys.setStopped(tPID)
+			// Stopped look-alikes stay stopped.
+			r.sys.add(tPID+1, tStart, Target, 1)
+			r.sys.setUID(tPID+1, 501)
+			r.sys.setStopped(tPID + 1)
+			r.sys.add(tPID+2, tStart, Target, 7)
+			r.sys.setStopped(tPID + 2)
+			occasion(r)
+			r.wantSignals(contSig(tPID))
+			if r.sys.stopped(tPID) || !r.sys.stopped(tPID+1) || !r.sys.stopped(tPID+2) {
+				t.Fatal("wrong processes resumed")
+			}
+			if string(r.store.data) != "{not json" {
+				t.Fatal("record overwritten")
+			}
+		})
+	}
+}
+
+func TestUnreadableRecordRunningTargetNotSignalled(t *testing.T) {
+	r := newRig(t)
+	r.store.data = []byte("{not json")
+	r.target()
+	r.engine().Reconcile()
+	r.wantSignals()
+}
+
 func TestLockedRecordStopsNothing(t *testing.T) {
 	r := newRig(t)
 	r.target()
@@ -778,10 +880,32 @@ func TestResumeByHandRefused(t *testing.T) {
 func TestResumeByHandUnreadable(t *testing.T) {
 	r := newRig(t)
 	r.store.data = []byte("[]")
-	if _, err := ResumeRecorded(r.sys, r.store, ReasonByHand, true, nil); err == nil {
-		t.Fatal("no error for an unreadable record")
+	if _, err := ResumeRecorded(r.sys, r.store, ReasonByHand, true, nil); err != nil {
+		t.Fatal(err)
 	}
 	r.wantSignals()
+	r.target()
+	r.sys.setStopped(tPID)
+	r.sys.add(tPID+1, tStart, Target, 1)
+	r.sys.setUID(tPID+1, 501)
+	r.sys.setStopped(tPID + 1)
+	out, err := ResumeRecorded(r.sys, r.store, ReasonByHand, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.wantSignals(contSig(tPID))
+	if len(out) != 2 || out[1] != fmt.Sprintf("resumed pid %d", tPID) {
+		t.Fatalf("out = %q", out)
+	}
+	if string(r.store.data) != "[]" {
+		t.Fatal("record overwritten")
+	}
+	// A refused SIGCONT is an error.
+	r.sys.setStopped(tPID)
+	r.sys.signalErr[tPID] = syscall.EPERM
+	if _, err := ResumeRecorded(r.sys, r.store, ReasonByHand, true, nil); err == nil {
+		t.Fatal("no error for a refused SIGCONT")
+	}
 }
 
 func TestParseRecordRejects(t *testing.T) {

@@ -45,7 +45,7 @@ func (f *audioFake) Signal(pid int, sig syscall.Signal) error {
 }
 
 func newAudioFake() *audioFake {
-	return &audioFake{proc: audiomit.Proc{Identity: audiomit.Identity{PID: 4242, Start: 77}, Path: audiomit.Target, PPID: 1, Stopped: true}}
+	return &audioFake{proc: audiomit.Proc{Identity: audiomit.Identity{PID: 4242, Start: 77}, Path: audiomit.Target, UID: 202, PPID: 1, Stopped: true}}
 }
 
 // recordStop writes a record of a stop of f's process into dir.
@@ -121,6 +121,21 @@ func TestAudioResume(t *testing.T) {
 	b, _ = os.ReadFile(filepath.Join(dir, state.AudioFile))
 	if rec, _ := audiomit.ParseRecord(b); len(rec.Stops) != 1 {
 		t.Fatalf("record dropped: %s", b)
+	}
+
+	// A record that cannot be read still resumes the stopped target, and is left as it is.
+	f = newAudioFake()
+	if err := os.WriteFile(filepath.Join(dir, state.AudioFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st := mk("darwin", 0, f).main(context.Background(), args); st != exitOK || !strings.Contains(out.String(), "cannot be read") || !strings.Contains(out.String(), "resumed pid 4242") {
+		t.Fatalf("unreadable: %d %q", st, out.String())
+	}
+	if len(f.sent) != 1 || f.sent[0] != syscall.SIGCONT {
+		t.Fatalf("unreadable: signals %v", f.sent)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, state.AudioFile)); string(b) != "{not json" {
+		t.Fatalf("unreadable record rewritten: %s", b)
 	}
 }
 

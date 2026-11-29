@@ -21,20 +21,42 @@ const Console = "/dev/console"
 const sstop = 4
 
 // NewSystem returns the real System. Every call reads the kernel's process table with sysctl,
-// or a process's CPU time with proc_info. No program is run: ps is set-user-id, and a sandboxed
+// or a process's executable path or CPU time with proc_info. No program is run: ps is set-user-id, and a sandboxed
 // process may not run one.
 func NewSystem() System { return darwinSystem{} }
 
 type darwinSystem struct{}
 
-// Headless reports whether /dev/console belongs to root, which it does while no one is signed
-// in at the screen.
+// Headless reports whether no one has a graphical session: /dev/console belongs to root, which
+// it does while the login window shows, and no loginwindow runs as anyone but root, which one
+// does for each session fast user switching keeps in the background.
 func (darwinSystem) Headless() (bool, error) {
 	var st unix.Stat_t
 	if err := unix.Stat(Console, &st); err != nil {
 		return false, err
 	}
-	return st.Uid == 0, nil
+	if st.Uid != 0 {
+		return false, nil
+	}
+	all, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return false, err
+	}
+	var users []Proc
+	for i := range all {
+		if comm(&all[i]) != "loginwindow" {
+			continue
+		}
+		p, err := darwinSystem{}.Lookup(int(all[i].Proc.P_pid))
+		if errors.Is(err, ErrGone) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		users = append(users, p)
+	}
+	return !guiSession(users), nil
 }
 
 func (s darwinSystem) Find() ([]Proc, error) {
@@ -82,9 +104,8 @@ func start(k *unix.KinfoProc) int64 {
 	return k.Proc.P_starttime.Sec*1_000_000 + int64(k.Proc.P_starttime.Usec)
 }
 
-// Lookup reads pid's entry, then the executable path the kernel recorded at exec
-// (kern.procargs2), then the entry again: a path read between two entries with the same start
-// time belongs to that instance.
+// Lookup reads pid's entry, then the path of its executable file, then the entry again: a path
+// read between two entries with the same start time belongs to that instance.
 func (darwinSystem) Lookup(pid int) (Proc, error) {
 	if pid <= 0 {
 		return Proc{}, ErrGone
@@ -104,25 +125,46 @@ func (darwinSystem) Lookup(pid int) (Proc, error) {
 	return Proc{
 		Identity: Identity{PID: pid, Start: start(k2)},
 		Path:     path,
+		UID:      uid(k2),
 		PPID:     int(k2.Eproc.Ppid),
 		Stopped:  k2.Proc.P_stat == sstop,
 	}, nil
 }
 
-// execPath returns the path from kern.procargs2, which is the argument count, then the
-// executable path ending in a NUL. It is "" when that cannot be read (a zombie, say), which no
-// check accepts.
+// uid is the process's user id when its real, effective and saved ids agree, else -1.
+func uid(k *unix.KinfoProc) int {
+	r, sv, e := k.Eproc.Pcred.P_ruid, k.Eproc.Pcred.P_svuid, k.Eproc.Ucred.Uid
+	if r != sv || r != e {
+		return -1
+	}
+	return int(r)
+}
+
+// proc_info's flavor for the path of a process's executable file, and the size of its buffer
+// (sys/proc_info.h: PROC_PIDPATHINFO, PROC_PIDPATHINFO_MAXSIZE).
+const (
+	procPIDPathInfo        = 11
+	procPIDPathInfoMaxSize = 4 * 1024
+)
+
+// execPath returns the path of pid's executable file, as libproc's proc_pidpath does: the kernel
+// builds it from the file's vnode, so the process cannot change it, unlike the path among its
+// arguments (kern.procargs2), which lives on its own stack. It is "" when that cannot be read (a
+// zombie, say), which no check accepts.
 func execPath(pid int) string {
-	b, err := unix.SysctlRaw("kern.procargs2", pid)
-	if err != nil || len(b) < 5 {
+	var buf [procPIDPathInfoMaxSize]byte
+	// The kernel copies out the path with its NUL; the count it returns is not the length (libproc
+	// takes strlen of the buffer), so the NUL is what ends it.
+	_, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDInfo, uintptr(pid), procPIDPathInfo, 0,
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if errno != 0 {
 		return ""
 	}
-	rest := b[4:]
-	i := bytes.IndexByte(rest, 0)
-	if i <= 0 || i > 1024 {
+	i := bytes.IndexByte(buf[:], 0)
+	if i <= 0 || buf[0] != '/' {
 		return ""
 	}
-	return string(rest[:i])
+	return string(buf[:i])
 }
 
 // proc_info's call and flavor for a process's task information (sys/proc_info.h).

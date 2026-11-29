@@ -7,13 +7,15 @@
 //   - It acts only when no one is signed in at the screen and audiomxd has used at least
 //     Threshold of one core in each of Samples consecutive intervals of Interval.
 //   - The target is the constant Target and nothing else: before every signal the pid is looked
-//     up again and must still run Target, be launchd's child, and have the start time it was
-//     sampled with.
+//     up again and must still run Target (by the path of its executable file, which the process
+//     cannot change, not by its arguments, which it can), run as a system account, be launchd's
+//     child, and have the start time it was sampled with.
 //   - Every stop is recorded (pid and start time) in the state directory before the signal is
 //     sent, so a daemon killed at any instant leaves a record that leads to a resume. Only
 //     recorded stops are resumed: when someone signs in, when the mitigation is switched off, at
 //     daemon shutdown, at daemon start (when the record is reconciled), by fleetd audio-resume,
-//     and by fleetd uninstall.
+//     and by fleetd uninstall. When the record cannot be read, those same occasions send SIGCONT
+//     to the target if it is stopped, which is harmless if the daemon did not stop it.
 //
 // See docs/audio.md.
 package audiomit
@@ -79,7 +81,7 @@ const (
 	ReasonPIDReused        = "pid_reused"        // the pid now names another process or start time
 	ReasonResumedElsewhere = "resumed_elsewhere" // the stopped process runs again, not by the daemon
 	ReasonRecordFailed     = "record_failed"     // the record could not be written: nothing signalled
-	ReasonRecordUnreadable = "record_unreadable" // the record cannot be read: nothing signalled
+	ReasonRecordUnreadable = "record_unreadable" // the record cannot be read: nothing stopped; a stopped target is resumed
 	ReasonLocked           = "locked"            // another fleetd holds the record's lock
 	ReasonSignalFailed     = "signal_failed"     // SIGSTOP was refused
 	ReasonResumeFailed     = "resume_failed"     // SIGCONT was refused: the stop stays recorded
@@ -98,10 +100,23 @@ type Identity struct {
 // Proc is one process as the kernel lists it.
 type Proc struct {
 	Identity
-	Path    string // the executable path the kernel recorded at exec
+	// Path is the path of the process's executable file, from the file itself (proc_pidpath), not
+	// from the arguments on the process's own stack, which the process may rewrite.
+	Path string
+	// UID is the process's user id when its real, effective and saved ids are all the same, and
+	// -1 when they are not (or cannot be read).
+	UID     int
 	PPID    int
 	Stopped bool // stopped by a signal (the kernel's SSTOP)
 }
+
+// FirstLoginUID is the lowest user id macOS gives a person's account; ids below it are system
+// accounts (root, and the underscore accounts such as _coreaudiod) that only root can run a
+// process as.
+const FirstLoginUID = 500
+
+// systemUID reports whether uid is a system account's.
+func systemUID(uid int) bool { return uid >= 0 && uid < FirstLoginUID }
 
 // ErrGone is returned by System.Lookup when no process has the pid.
 var ErrGone = errors.New("audiomit: no such process")
@@ -114,7 +129,8 @@ var ErrUnsupported = errors.New("audiomit: not supported on this system")
 type System interface {
 	// Headless reports whether no one is signed in at the screen.
 	Headless() (bool, error)
-	// Find returns the processes named TargetName, whatever their path; the caller checks it.
+	// Find returns the processes named TargetName, whatever their path and user; the caller
+	// checks them.
 	Find() ([]Proc, error)
 	// Lookup returns the process with pid, or ErrGone.
 	Lookup(pid int) (Proc, error)
@@ -227,9 +243,30 @@ func (r *Record) drop(id Identity) {
 // matches reports whether p is the instance id and runs Target.
 func matches(p Proc, id Identity) bool { return p.Identity == id && p.Path == Target }
 
-// isTarget reports whether p may be stopped at all: it runs Target, is launchd's child, and is
-// neither launchd nor the kernel.
-func isTarget(p Proc) bool { return p.Path == Target && p.PPID == 1 && p.PID > 1 }
+// isTarget reports whether p may be signalled at all: it runs the file Target, as a system
+// account, is launchd's child, and is neither launchd nor the kernel. A look-alike that fails any
+// of these is ignored: it is never signalled and does not count toward ReasonAmbiguous. A person
+// may start /usr/libexec/audiomxd itself, or a copy, under launchd, but only as their own user id,
+// which is never a system account's.
+func isTarget(p Proc) bool { return p.Path == Target && systemUID(p.UID) && p.PPID == 1 && p.PID > 1 }
+
+// LoginWindow is the program that runs, as its user, for each person signed in to a graphical
+// session, including one switched away from with fast user switching; at the login window
+// itself it runs as root.
+const LoginWindow = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+
+// guiSession reports whether procs, the processes named loginwindow, show a graphical session:
+// one runs the file LoginWindow as anyone but root. A user id that cannot be read counts as a
+// session, and so does a look-alike's only if it runs that very file: either way the mitigation
+// then does less, not more.
+func guiSession(procs []Proc) bool {
+	for _, p := range procs {
+		if p.Path == LoginWindow && p.UID != 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // Config is what an Engine needs.
 type Config struct {
@@ -325,7 +362,12 @@ const lockWait = 5 * time.Second
 
 // withRecord runs f with the record locked and read, and writes the record back when f says it
 // changed. It returns a failure reason, or "" when f ran.
-func (e *Engine) withRecord(f func(r *Record) bool) string {
+func (e *Engine) withRecord(f func(r *Record) bool) string { return e.withRecordOr(f, "") }
+
+// withRecordOr is withRecord for an occasion that resumes. When the record cannot be read and
+// resume is not "", the target is resumed if it is stopped (see resumeUnrecorded), with the lock
+// still held, since a stop the daemon made may be in the record that cannot be read.
+func (e *Engine) withRecordOr(f func(r *Record) bool, resume string) string {
 	unlock, err := e.cfg.Store.Lock(lockWait)
 	if err != nil {
 		e.log.Warn("audio mitigation: the record is locked or cannot be locked; nothing done this time", "event", "audio_mitigation", "reason", ReasonLocked, "err", err)
@@ -338,7 +380,10 @@ func (e *Engine) withRecord(f func(r *Record) bool) string {
 		r, err = ParseRecord(b)
 	}
 	if err != nil {
-		e.log.Error("audio mitigation: the record cannot be read; nothing is stopped or resumed until it is fixed", "event", "audio_mitigation", "reason", ReasonRecordUnreadable, "err", err)
+		e.log.Error("audio mitigation: the record cannot be read; nothing is stopped until it is fixed", "event", "audio_mitigation", "reason", ReasonRecordUnreadable, "err", err)
+		if resume != "" {
+			_, _ = resumeUnrecorded(e.cfg.System, e.log, resume)
+		}
 		return ReasonRecordUnreadable
 	}
 	fail := ""
@@ -451,11 +496,11 @@ func (e *Engine) ResumeAll(reason string) (left int, fail string) {
 }
 
 func (e *Engine) resumeAllAs(enabled bool, headless *bool, reason string) (left int, fail string) {
-	fail = e.withRecord(func(r *Record) bool {
+	fail = e.withRecordOr(func(r *Record) bool {
 		var changed bool
 		left, changed = e.resumeAll(r, reason)
 		return changed
-	})
+	}, reason)
 	switch {
 	case fail != "":
 		e.report(enabled, headless, "", fail)
@@ -472,12 +517,12 @@ func (e *Engine) resumeAllAs(enabled bool, headless *bool, reason string) (left 
 // whose process is gone are dropped. Sampling then starts again from nothing.
 func (e *Engine) Reconcile() {
 	var left int
-	fail := e.withRecord(func(r *Record) bool {
+	fail := e.withRecordOr(func(r *Record) bool {
 		changed := e.pruneSpared(r)
 		l, c := e.resumeAll(r, ReasonStartup)
 		left = l
 		return changed || c
-	})
+	}, ReasonStartup)
 	e.resetStreak()
 	enabled := !e.cfg.Disabled()
 	switch {
@@ -728,7 +773,10 @@ func ResumeRecorded(sys System, store Store, reason string, spare bool, log *slo
 		r, err = ParseRecord(b)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading the record: %w", err)
+		log.Error("audio mitigation: the record cannot be read; resuming the target if it is stopped", "event", "audio_mitigation", "reason", ReasonRecordUnreadable, "err", err)
+		out, rerr := resumeUnrecorded(sys, log, reason)
+		out = append([]string{fmt.Sprintf("the record cannot be read (%v); it is left as it is", err)}, out...)
+		return out, rerr
 	}
 	if len(r.Stops) == 0 {
 		return []string{"nothing to resume: no stop is recorded"}, nil
@@ -751,6 +799,45 @@ func ResumeRecorded(sys System, store Store, reason string, spare bool, log *slo
 	}
 	if err := store.Write(r.encode()); err != nil {
 		return out, fmt.Errorf("writing the record: %w", err)
+	}
+	return out, failed
+}
+
+// resumeUnrecorded sends SIGCONT to each stopped process that passes isTarget, looked up again
+// just before the signal. It is for when the record cannot be read, so a stop the daemon made
+// cannot be told from one made by someone else; SIGCONT is harmless either way, and nothing is
+// ever stopped without a record. It returns one line per process, and an error when the process
+// list cannot be read or a SIGCONT was refused.
+func resumeUnrecorded(sys System, log *slog.Logger, reason string) ([]string, error) {
+	procs, err := sys.Find()
+	if err != nil {
+		log.Error("audio mitigation: cannot list processes to resume the target", "event", "audio_mitigation", "reason", ReasonLookupFailed, "err", err)
+		return []string{"could not list processes"}, fmt.Errorf("listing processes: %w", err)
+	}
+	var out []string
+	var failed error
+	for _, p := range procs {
+		if !isTarget(p) || !p.Stopped {
+			continue
+		}
+		q, err := sys.Lookup(p.PID)
+		if err != nil || !matches(q, p.Identity) || !isTarget(q) || !q.Stopped {
+			continue
+		}
+		if err := sys.Signal(p.PID, syscall.SIGCONT); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			log.Error("audio mitigation: SIGCONT refused", "event", "audio_mitigation", "action", ActionResume, "reason", ReasonResumeFailed, "pid", p.PID, "err", err)
+			failed = errors.New("the stopped target could not be resumed")
+			out = append(out, fmt.Sprintf("could not resume pid %d", p.PID))
+			continue
+		}
+		log.Info("audio mitigation: resumed the stopped target, with no record to check it against", "event", "audio_mitigation", "action", ActionResume, "reason", reason, "pid", p.PID, "start_us", p.Start)
+		out = append(out, fmt.Sprintf("resumed pid %d", p.PID))
+	}
+	if len(out) == 0 {
+		out = append(out, "nothing to resume: the target is not stopped")
 	}
 	return out, failed
 }

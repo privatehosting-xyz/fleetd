@@ -46,6 +46,7 @@ func TestProfile(t *testing.T) {
 			"/private/etc/zshenv", "/private/etc/profile", "/private/etc/bashrc", "/private/etc/sudoers", "/private/etc/sudoers.d",
 			"/Library/Security/SecurityAgentPlugins", "/System/Volumes/Data/private/etc/sudoers.d",
 			"/private/etc/paths", "/private/etc/paths.d", "/usr/local/bin", "/System/Volumes/Data/usr/local/bin",
+			"/usr/local/sbin", "/opt/homebrew/bin", "/opt/homebrew/sbin",
 			"/private/var/db/auth.db", "/private/var/db/auth.db-wal", "/private/var/db/auth.db-shm"} {
 			if !strings.Contains(p, `(subpath "`+w+`")`) {
 				t.Errorf("%s: %s writable", name, w)

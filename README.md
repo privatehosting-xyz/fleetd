@@ -77,7 +77,7 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   `/usr/libexec/audiomxd` with `SIGSTOP` when it has taken 30% or more of a core over three
   10-second samples, and resumes it with `SIGCONT` when someone signs in, when the mitigation is
   switched off, and when the daemon exits. It signals that one process only, after checking its
-  pid, start time and path, and records each stop on disk before making it, so a daemon killed at
+  pid, start time, executable file and user, and records each stop on disk before making it, so a daemon killed at
   any point resumes it at its next start. It is on by default; root switches it off with
   `/etc/fleetd/audio-mitigation-off`, and `sudo fleetd audio-resume` resumes by hand. See
   [docs/audio.md](docs/audio.md).
@@ -330,14 +330,17 @@ It also denies writing, though not reading:
 - the authorization database, `/private/var/db/auth.db` and its SQLite journal files
   (`auth.db-wal`, `auth.db-shm`), whose rules decide who may do what the system asks an
   administrator's approval for;
-- the system `PATH`: its list, `/private/etc/paths` and `/private/etc/paths.d`, and
-  `/usr/local/bin`, the one directory on it outside the sealed system volume, whose programs a
-  person or a root shell would run by name.
+- the system `PATH`: its list, `/private/etc/paths` and `/private/etc/paths.d`, and the
+  directories outside the sealed system volume that a person's or root's `PATH` commonly holds,
+  `/usr/local/bin` and `/usr/local/sbin`, and Homebrew's `/opt/homebrew/bin` and
+  `/opt/homebrew/sbin`, whose programs a person or a root shell would run by name. The daemon
+  writes none of them (its program directory is `/usr/local/libexec/fleetd`, recipes write
+  under `/opt/fleet`).
 
 Each of these is named again under `/System/Volumes/Data`. A rule on a path holds only while the
 path keeps its name, so the directories above them, `/private`, `/private/etc`,
 `/private/etc/defaults`, `/private/var`, `/private/var/db`, `/Library`, `/Library/Security`,
-`/usr` and `/usr/local` (and their `/System/Volumes/Data` twins), may not themselves be written: not renamed, removed or replaced,
+`/usr`, `/usr/local`, `/opt` and `/opt/homebrew` (and their `/System/Volumes/Data` twins), may not themselves be written: not renamed, removed or replaced,
 though files may still be made in them.
 
 ```
@@ -351,10 +354,12 @@ though files may still be made in them.
 
 The macOS tests check, as root on the CI runner and under both profiles, that a file cannot be
 made in each of these directories (`/private/etc/fleetd`, the cron and at queues, the periodic
-scripts, `ssh`, `pam.d`, `sudoers.d`, the authorization plugins, `paths.d` and
-`/usr/local/bin`, at both paths where it has two) and that the startup files, `sudoers`,
+scripts, `ssh`, `pam.d`, `sudoers.d`, the authorization plugins, `paths.d`,
+`/usr/local/bin`, at both paths where it has two, `/usr/local/sbin`, `/opt/homebrew/bin` and
+`/opt/homebrew/sbin`; where one is not there, the first missing directory on the way cannot be
+made either) and that the startup files, `sudoers`,
 `/private/etc/paths` and, where it exists, `auth.db` cannot be touched, while root outside the
-profile can do both. The daemon's profile still writes in `/usr/local` itself. They also check that `/private/etc/defaults`, `/Library/Security` and the data
+profile can do both. The daemon's profile still writes in `/usr/local` and `/opt` themselves. They also check that `/private/etc/defaults`, `/Library/Security` and the data
 volume's `/private/etc/defaults` cannot be renamed, while root outside the profile can rename
 `/private/etc/defaults`. Renaming `/private`, `/private/etc` or `/private/var` is not tried, since
 a runner where one went through could not put it back. That those rules are in both profiles is
@@ -492,8 +497,8 @@ signed with that in mind:
   person to approve. Denying the files is not denying the services that write them: the daemon
   can still ask `authd` to change the authorization database (`security authorizationdb write`
   talks to it over XPC, and `authd` writes `auth.db` itself). Other directories a person's or
-  root's `PATH` may name stay writable: `/usr/local/sbin`, `/opt/homebrew/bin` and `sbin` on Apple
-  silicon, and anything a shell startup file in a home folder adds. So do the apps in
+  root's `PATH` may name stay writable: anything a shell startup file in a home folder adds, and
+  any other directory a file in `/private/etc/paths.d` names. So do the apps in
   `/Applications`. As on Linux, the control is the owner signature.
 - **Not yet proved on a real Mac.** The CI runner checks the profile rules above, but these
   are untested outside it: that launchd honours the loader's `StartInterval` and `RunAtLoad`

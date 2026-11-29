@@ -175,7 +175,8 @@ func TestDaemonCannotWriteSchedules(t *testing.T) {
 	for _, d := range []string{"/private/etc/fleetd", "/etc/fleetd", "/private/var/at", "/usr/lib/cron",
 		"/private/etc/periodic/daily", "/private/etc/ssh", "/private/etc/pam.d", "/private/etc/sudoers.d",
 		"/Library/Security/SecurityAgentPlugins", "/System/Volumes/Data/private/etc/sudoers.d",
-		"/private/etc/paths.d", "/usr/local/bin", "/System/Volumes/Data/usr/local/bin"} {
+		"/private/etc/paths.d", "/usr/local/bin", "/System/Volumes/Data/usr/local/bin", "/usr/local/sbin",
+		"/opt/homebrew/bin", "/opt/homebrew/sbin"} {
 		// A file is made in d; where d is not there (a runner may lack /etc/periodic/daily),
 		// the first missing directory on the way is made instead, whose parent is there.
 		cmd, target := []string{"/usr/bin/touch"}, filepath.Join(d, probe)
@@ -262,6 +263,14 @@ func TestDaemonCannotWriteSchedules(t *testing.T) {
 		f := filepath.Join("/usr/local", probe)
 		if out, err := sudo(SandboxExec, "-p", DaemonProfile, "/usr/bin/touch", f); err != nil {
 			t.Errorf("daemon: cannot write in /usr/local: %v %s", err, out)
+		}
+		sudo("/bin/rm", "-f", f)
+	}
+	// And in /opt, where install makes /opt/fleet for recipes, outside homebrew.
+	if _, err := os.Stat("/opt"); err == nil {
+		f := filepath.Join("/opt", probe)
+		if out, err := sudo(SandboxExec, "-p", DaemonProfile, "/usr/bin/touch", f); err != nil {
+			t.Errorf("daemon: cannot write in /opt: %v %s", err, out)
 		}
 		sudo("/bin/rm", "-f", f)
 	}

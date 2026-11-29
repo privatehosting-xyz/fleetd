@@ -71,9 +71,10 @@ var Queues = []string{
 // code or a rule take effect as soon as a person or a root process next signs in or starts a
 // shell: the SSH server's configuration, PAM's, the shells' system startup files, sudo's rules,
 // the authorization and security agent plugins and the authorization database (auth.db, with
-// its SQLite journal files), and the system PATH: its list (/etc/paths and paths.d) and
-// /usr/local/bin, the one directory on it outside the sealed system volume. Other routes stay
-// open; the README lists them.
+// its SQLite journal files), and the system PATH: its list (/etc/paths and paths.d), and the
+// directories outside the sealed system volume that a person's PATH commonly holds:
+// /usr/local/bin and sbin, and Homebrew's /opt/homebrew/bin and sbin. Other routes stay open;
+// the README lists them.
 var WriteDenied = twins(
 	"/private/etc/fleetd",
 	"/private/etc/crontab",
@@ -98,6 +99,9 @@ var WriteDenied = twins(
 	"/private/etc/paths",
 	"/private/etc/paths.d",
 	"/usr/local/bin",
+	"/usr/local/sbin",
+	"/opt/homebrew/bin",
+	"/opt/homebrew/sbin",
 )
 
 // Ancestors are the directories above the WriteDenied paths and the Queues. Both profiles deny
@@ -113,6 +117,8 @@ var Ancestors = twins(
 	"/Library/Security",
 	"/usr",
 	"/usr/local",
+	"/opt",
+	"/opt/homebrew",
 )
 
 // twins names each path under / and again under /System/Volumes/Data, the data volume's own

@@ -13,13 +13,30 @@ The daemon checks once every 10 seconds (`audiomit.Interval`). It stops the audi
 when all of these hold:
 
 - The mitigation is on (see [Switching it off](#switching-it-off)).
-- **The Mac is headless.** `/dev/console` belongs to root, which it does while the login window
-  shows and no one is signed in at the screen. When someone signs in, the console becomes theirs.
-  If the console cannot be read, the Mac is treated as not headless.
-- **There is exactly one target.** It is a process whose executable path, as the kernel recorded
-  it at exec, is `/usr/libexec/audiomxd`, whose parent is launchd (pid 1), and whose pid is not 1.
-  A process that is merely named `audiomxd`, one at another path, or one started by anything but
-  launchd is never a target. With two or more targets the daemon does nothing (`ambiguous`).
+- **The Mac is headless.** No one has a graphical session: `/dev/console` belongs to root, which
+  it does while the login window shows, and no `loginwindow` runs as anyone but root. macOS runs
+  one `loginwindow` as each signed-in person, including one that fast user switching keeps in
+  the background while the login window shows; at the login window itself it runs as root. Only
+  a process whose executable file is
+  `/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow` counts. If the
+  console or the process list cannot be read, the Mac is treated as not headless.
+- **There is exactly one target.** It is a process whose executable file is
+  `/usr/libexec/audiomxd`, that runs as a system account (see below), whose parent is launchd
+  (pid 1), and whose pid is not 1. Anything else is ignored: it is never signalled and does not
+  count toward `ambiguous`. With two or more targets the daemon does nothing (`ambiguous`).
+
+  The path is the path of the file the process runs, which the kernel builds from the file
+  itself (`proc_info` with `PROC_PIDPATHINFO`, what `proc_pidpath` uses), and which the process
+  cannot change. It is not the executable path among the process's arguments
+  (`kern.procargs2`): that lives on the process's own stack, and any process may write over it.
+  `/usr/libexec` is on the sealed system volume, so no other file has that path.
+
+  A person can still run that very file, or have launchd become the parent of a copy, but only
+  under their own user id. So the target must also run as a system account: its real, effective
+  and saved user ids must be the same and below 500 (`audiomit.FirstLoginUID`), the first id
+  macOS gives a person's account, and only root can start a process under such an id. Which
+  account the real audio daemon runs as (root, or `_coreaudiod`, 202) is not pinned, since only a
+  real Mac can show it; any system account is accepted.
 - **It is hot.** Its CPU time (user and system, read with the `proc_info` system call and
   converted from timebase ticks with `hw.tbfrequency`; no program is run) rose by at least 30% of one core
   (`audiomit.Threshold`) over each of 3 consecutive samples (`audiomit.Samples`). The first
@@ -42,8 +59,8 @@ changes them.
    (`signal_failed`).
 
 A process is identified by its pid and its start time (microseconds, from the kernel's process
-table). Every check before a signal compares both, plus the executable path, so a pid that has
-been reused by another process is never signalled.
+table). Every check before a signal compares both, plus the executable file's path, so a pid
+that has been reused by another process is never signalled.
 
 ## When it resumes
 
@@ -118,10 +135,17 @@ record holds every stop it may have made, and the next start resumes them:
 | after `SIGSTOP` | an entry, a stopped process | `SIGCONT`, entry removed |
 | after `SIGCONT`, before the entry is removed | an entry, a running process | `SIGCONT` again (no effect), entry removed |
 
-A record that cannot be read or parsed is not overwritten. The daemon then neither stops nor
-resumes anything, reports `record_unreadable`, and `fleetd audio-resume` fails with the error.
-Removing the file as root clears it; a process it named stays stopped until `kill -CONT <pid>`
-or a restart.
+A record that cannot be read or parsed is not overwritten, and the daemon stops nothing while it
+is so; it reports `record_unreadable`. A stop it made may be in that record, so each occasion
+that resumes (someone signs in, switching off, daemon shutdown and start, `fleetd audio-resume`
+and `fleetd uninstall`) still sends `SIGCONT` to the target if it is stopped: a process that
+passes every check above, looked up again just before the signal. Without the record a stop the
+daemon made cannot be told from one someone else made, but `SIGCONT` is harmless either way.
+While the record stays unreadable and someone is signed in or the mitigation is off, that
+repeats at every check, so a stop someone else makes of the audio daemon is undone within 10
+seconds. `fleetd audio-resume` prints that the record cannot be read, resumes the target, and
+exits 0 unless the process list cannot be read or `SIGCONT` is refused; the record is left as it
+is. Removing the file as root clears it.
 
 Rolling back to a build without this mitigation leaves the record unread. A process a newer
 build stopped then stays stopped until `fleetd audio-resume` from a newer build, `kill -CONT`,
@@ -149,16 +173,20 @@ The daemon runs under its Seatbelt profile, which allows signals and reading the
 added and the loader job is not used. `ps` is not used either: it is set-user-id, and the
 sandbox refuses to run it. The macOS tests run the process checks, the CPU time reading and both
 signals under the daemon's profile, on a `sleep` the test starts itself, and check the CPU time
-of the test's own process against `getrusage`.
+of the test's own process against `getrusage`. They also start a copy of the test binary named
+`audiomxd` that writes `/usr/libexec/audiomxd` over the executable path among its own arguments,
+check that `kern.procargs2` then shows the false path, and that the lookup still gives the
+copy's real path and user id and never takes it for the target, even with launchd as its parent.
 
 ## What only a real Mac can show
 
 The CI runner is not headless in the same way, and runs no looping audio daemon. These are
 untested outside a real Mac:
 
-- that the audio daemon is at `/usr/libexec/audiomxd` with launchd as its parent on every
-  supported macOS, and that it tolerates being stopped and resumed;
-- that `/dev/console` belongs to root at the login window and to the user once signed in. With
-  fast user switching, or with root signed in at the screen, the console's owner may not say who
-  is at the screen;
+- that the audio daemon is at `/usr/libexec/audiomxd` with launchd as its parent, running as a
+  system account, on every supported macOS, and that it tolerates being stopped and resumed;
+- that `/dev/console` belongs to root at the login window and to the user once signed in, and
+  that a session fast user switching keeps in the background has a `loginwindow` running as its
+  user. Root signed in at the screen has a console and a `loginwindow` that belong to root, so
+  that Mac counts as headless;
 - that the threshold catches the loop and not ordinary audio work.
