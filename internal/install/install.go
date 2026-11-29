@@ -170,6 +170,11 @@ type Options struct {
 	// resumes them as it stops, but one killed first leaves only the record. nil skips it.
 	ResumeAudio func() error
 
+	// Purge only. KeepModels keeps each recipe's model files (see ModelsDir). PurgeSelf is set
+	// when the purge runs in the macOS loader's job, which then goes last of all.
+	KeepModels bool
+	PurgeSelf  bool
+
 	// made are the directories this run made on the way to install's own (see parents).
 	made []string
 	// saving is set while saveDirs writes the list, whose own parents may be recorded meanwhile.
@@ -368,6 +373,11 @@ func (o *Options) removeNoFollow(p string) error {
 	if o.DryRun {
 		return nil
 	}
+	return o.removeNoFollowQuiet(p)
+}
+
+// removeNoFollowQuiet is removeNoFollow without the saying, in a dry run too.
+func (o *Options) removeNoFollowQuiet(p string) error {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
 		return fmt.Errorf("install: %s is not a clean absolute path", p)
 	}
@@ -512,6 +522,10 @@ func Install(ctx context.Context, o Options) error {
 	// again; otherwise it is made.
 	if err := o.migrateState(); err != nil {
 		return err
+	}
+	// What install owns goes in the ledger before more of it is made (see Purge).
+	if err := o.recordLedger(); err != nil {
+		return fmt.Errorf("install: recording the ledger: %w", err)
 	}
 	if err := o.makeExchange(); err != nil {
 		return err
@@ -749,6 +763,10 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 	}
 	if err := o.migrateState(); err != nil {
 		return err
+	}
+	// What install owns goes in the ledger before more of it is made (see Purge).
+	if err := o.recordLedger(); err != nil {
+		return fmt.Errorf("install: recording the ledger: %w", err)
 	}
 	if err := o.makeExchange(); err != nil {
 		return err

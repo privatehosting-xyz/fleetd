@@ -35,6 +35,8 @@ const (
 	unloadWait = 15 * time.Second
 	// opTimeout bounds one request; Client waits a little longer.
 	opTimeout = 75 * time.Second
+	// purgeTimeout bounds a purge, which removes every recipe's files and waits for each job.
+	purgeTimeout = 30 * time.Minute
 )
 
 // Server is the loader job. Its fields are the real paths and programs in the loader; tests point
@@ -52,6 +54,8 @@ type Server struct {
 	// Update runs the updater on the daemon's request (OpUpdate), and Check only moves a pending
 	// update on, each time the loader starts. nil refuses updates, and checks nothing.
 	Update, Check func(ctx context.Context) error
+	// Purge runs fleetd purge (OpPurge, OpPurgeKeepModels). nil refuses a purge.
+	Purge func(ctx context.Context, keepModels bool) error
 	// at is called at each point a kill could leave things half done. Tests only: one that
 	// panics there is a kill.
 	at func(string)
@@ -326,7 +330,11 @@ func (s *Server) handle(ctx context.Context, q *queue, name string) (kept bool, 
 			resp = Response{Refused: word}
 		} else {
 			s.point("read")
-			octx, cancel := context.WithTimeout(ctx, opTimeout)
+			timeout := opTimeout
+			if r.Op == OpPurge || r.Op == OpPurgeKeepModels {
+				timeout = purgeTimeout
+			}
+			octx, cancel := context.WithTimeout(ctx, timeout)
 			resp = s.do(octx, r.Op, label)
 			cancel()
 			s.Log.Info("loader", "op", r.Op, "unit", r.Unit, "ok", resp.OK, "refused", resp.Refused, "err", resp.Error)
@@ -436,6 +444,17 @@ func (s *Server) do(ctx context.Context, op, label string) Response {
 		// What became of the request (a refusal too) is in the result the updater writes for the
 		// daemon; an error here is one of the updater's own.
 		if err := s.Update(ctx); err != nil {
+			return failed(err)
+		}
+		return Response{OK: true}
+	case OpPurge, OpPurgeKeepModels:
+		if s.Purge == nil {
+			return Response{Refused: RefuseNoPurge}
+		}
+		// A purge that ends boots the loader out before it answers; one that does not, answers
+		// with what failed. The request stays until it is answered, so a loader killed on the way
+		// carries the purge on when launchd starts it again.
+		if err := s.Purge(ctx, op == OpPurgeKeepModels); err != nil {
 			return failed(err)
 		}
 		return Response{OK: true}

@@ -32,7 +32,7 @@ import (
 var stateNames = []string{state.KeyFile, state.PendingFile, state.StateFile}
 
 // rootNames are the files only the root daemon writes, which must be root's already.
-var rootNames = []string{state.RecipeFile, state.RecipeLock, state.ModelFile, state.ModelLock}
+var rootNames = []string{state.RecipeFile, state.RecipeLock, state.ModelFile, state.ModelLock, state.LedgerFile, state.LedgerLock}
 
 // rootDirs are the folders only the root daemon or install makes: the model staging folder and
 // the update job's exchange directory. Each must be a real directory (not a link), root's, mode
