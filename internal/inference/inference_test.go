@@ -725,11 +725,11 @@ func TestThinkRejectedThenRetried(t *testing.T) {
 	}
 }
 
-func TestBadRequestWithoutThinkIsAStatusError(t *testing.T) {
+func TestUnrelatedBadRequestIsNotRetried(t *testing.T) {
 	f := newFake(t)
 	f.chat.Store(handler(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadRequest) }))
 	_, out := f.run(t, args("llama3"))
-	if out.Error != proto.InferenceErrStatus || f.chatHits.Load() != 2 {
+	if out.Error != proto.InferenceErrStatus || f.chatHits.Load() != 1 {
 		t.Fatalf("%+v hits %d", out, f.chatHits.Load())
 	}
 }
@@ -750,6 +750,16 @@ func TestReasoningThenAnswerIsNormal(t *testing.T) {
 		`{"done":true,"done_reason":"length","eval_count":64,"eval_duration":500}`))
 	text, out := f.run(t, args("llama3"))
 	if text != "yes" || out.Stop != proto.InferenceStopLength {
+		t.Fatalf("got %q %+v", text, out)
+	}
+}
+
+func TestWhitespaceAfterReasoningIsEmpty(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("hmm"), piece("\n\n"),
+		`{"done":true,"done_reason":"length","eval_count":64,"eval_duration":500}`))
+	text, out := f.run(t, args("llama3"))
+	if text != "\n\n" || out.Stop != proto.InferenceStopEmptyAnswer {
 		t.Fatalf("got %q %+v", text, out)
 	}
 }

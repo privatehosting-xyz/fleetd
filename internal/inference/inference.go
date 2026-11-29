@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -373,7 +374,8 @@ type upstreamRequest struct {
 	KeepAlive string            `json:"keep_alive"`
 	Options   upstreamOptions   `json:"options"`
 	// Think is false to ask a reasoning model not to reason, so that the token limit goes to the
-	// answer. It is left out of the retry for a model the server rejects it for.
+	// answer. Ollama accepts it for every model; it is left out of the one retry made for another
+	// or older server that rejects the request with a 400 that names it.
 	Think *bool `json:"think,omitempty"`
 }
 
@@ -454,8 +456,8 @@ func (j *Job) Run(emit func(text string) error) Outcome {
 	ctx := j.ctx
 	stop, errCode := j.stream(ctx, emit, &out, true)
 	if errCode == errRetryWithoutThink {
-		// The model server refused the request with think set (a model without reasoning
-		// support may answer 400); nothing was emitted, so ask once more without it.
+		// Another or older server refused the request with a 400 that names think (Ollama itself
+		// accepts the field for every model); nothing was emitted, so ask once more without it.
 		stop, errCode = j.stream(ctx, emit, &out, false)
 	}
 	if errCode != "" {
@@ -481,7 +483,8 @@ func (j *Job) Run(emit func(text string) error) Outcome {
 	return out
 }
 
-// errRetryWithoutThink is stream's internal answer for a 400 to a request that set think.
+// errRetryWithoutThink is stream's internal answer for a 400, to a request that set think, whose
+// body mentions think.
 const errRetryWithoutThink = "retry_without_think"
 
 func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome, noThink bool) (stop, errCode string) {
@@ -500,7 +503,12 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusBadRequest && noThink {
-		return "", errRetryWithoutThink
+		// Only a 400 that names think is a reason to ask again; any other is the answer.
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		if strings.Contains(strings.ToLower(string(b)), "think") {
+			return "", errRetryWithoutThink
+		}
+		return "", proto.InferenceErrStatus
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", proto.InferenceErrStatus
@@ -508,7 +516,7 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 4096), MaxLineBytes)
 	var total int
-	thought := false
+	thought, answered := false, false
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -526,6 +534,9 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 		}
 		if c.Message != nil && c.Message.Content != "" {
 			piece := c.Message.Content
+			if strings.TrimSpace(piece) != "" {
+				answered = true
+			}
 			capped := false
 			if total+len(piece) > proto.MaxChatOutputBytes {
 				piece = cutUTF8(piece, proto.MaxChatOutputBytes-total)
@@ -549,7 +560,7 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 			}
 			out.PromptTokens, out.OutputTokens = c.PromptEvalCount, c.EvalCount
 			out.LoadNS, out.PromptNS, out.GenerateNS, out.TotalNS = c.LoadDuration, c.PromptEvalDuration, c.EvalDuration, c.TotalDuration
-			if total == 0 && thought && (c.DoneReason == "stop" || c.DoneReason == "length" || c.DoneReason == "") {
+			if !answered && thought && (c.DoneReason == "stop" || c.DoneReason == "length" || c.DoneReason == "") {
 				// Only reasoning came back; its text is not passed on.
 				return proto.InferenceStopEmptyAnswer, ""
 			}

@@ -179,12 +179,15 @@ A refusal is the command's result, with `ok` false, an error code and a fixed wo
 ## Reasoning models
 
 The daemon asks the model server not to reason (`"think": false` in the chat request), so a
-reasoning model spends `max_tokens` on the answer. If the server answers 400 to that request
-(a model that does not take the field), the daemon asks once more without it, before anything
-was sent on. A model that cannot turn reasoning off may still send reasoning text, which the
-model server keeps apart from the answer: the daemon never passes it on, and when it ends with
-no answer text but some reasoning the done's `stop` is `empty_answer`. A server older than this
-word does not know it and rejects such a done, so update it before the daemon.
+reasoning model spends `max_tokens` on the answer. Ollama accepts the field for every model.
+As a fallback for other or older servers, a 400 whose body mentions think is answered by one more
+request without the field, before anything was sent on; any other 400 is `upstream_status`.
+
+Some models reason even with reasoning turned off. The model server keeps that text apart from
+the answer, and the daemon never passes it on. When the chat ends with reasoning but no answer
+text (nothing but whitespace counts as none), the done's `stop` is `empty_answer` (unless it was cut at
+the size limit or ended for another reason). A server older than this word does not know it and
+rejects such a done, so update it before the daemon.
 
 ## Done errors
 
@@ -194,7 +197,7 @@ word does not know it and rejects such a done, so update it before the daemon.
 | `length` | the model reached `max_tokens` |
 | `output_cap` | the daemon stopped the model at 256 KiB of text |
 | `other` | the model server gave another reason |
-| `empty_answer` | the model sent reasoning text but no answer (its `max_tokens` went to reasoning); the reasoning is not passed on, and `bytes` is 0 |
+| `empty_answer` | the model sent reasoning text but no answer (its `max_tokens` went to reasoning); the reasoning is not passed on, and `bytes` is 0 unless whitespace came back |
 
 | `error` | Why |
 |---|---|
