@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -133,6 +134,9 @@ func TestListRefusals(t *testing.T) {
 		"name leading dot":   {r.args(good, Namespace, ".x", "8b"), proto.ModelBadArgs},
 		"name upper":         {r.args(good, Namespace, "Llama", "8b"), proto.ModelBadArgs},
 		"tag slash":          {r.args(good, Namespace, "llama", "8/b"), proto.ModelBadArgs},
+		"tag upper":          {r.args(good, Namespace, "llama", "8B"), proto.ModelBadArgs},
+		"list tag upper":     {r.args(mod(func(l *List) { l.Models[0].Tag = "8B" }), Namespace, "llama", "8b"), proto.ModelBadList},
+		"list name upper":    {r.args(mod(func(l *List) { l.Models[0].Name = "Llama" }), Namespace, "llama", "8b"), proto.ModelBadList},
 		"tag empty":          {r.args(good, Namespace, "llama", ""), proto.ModelBadArgs},
 		"unknown arg":        {json.RawMessage(`{"list":"e30=","signature":"x","name":"a","tag":"b","url":"https://x"}`), proto.ModelBadArgs},
 		"not in list":        {r.args(good, Namespace, "nope", "1"), proto.ModelNotInList},
@@ -237,12 +241,77 @@ func TestOverTotalAndNoSpace(t *testing.T) {
 	}
 }
 
+// TestNoSpaceBeforeUpload: the model layer downloads with room for one copy, but the staged copy
+// stays on disk while the model server writes its own, so the upload waits for room for a second.
+func TestNoSpaceBeforeUpload(t *testing.T) {
+	r := newRig(t)
+	var low atomic.Bool
+	r.free = func(int) (uint64, error) {
+		if low.Load() {
+			return 100 << 10, nil // enough for the small layers, not for the weights
+		}
+		return 1 << 30, nil
+	}
+	weights := hexSum(r.weight)
+	r.hook = func(p string) {
+		if p == "staged" && slices.Contains(r.staged(), weights) {
+			low.Store(true)
+		}
+	}
+	if _, rerr := r.fetch(r.engine(), r.list(1, "plain")); word(rerr) != "failed/"+proto.ModelNoSpace {
+		t.Fatal(word(rerr))
+	}
+	if len(r.srv.blobs) != 0 {
+		t.Fatalf("uploaded without room for a second copy: %d blobs", len(r.srv.blobs))
+	}
+	if !slices.Contains(r.staged(), weights) {
+		t.Fatal("staged weights dropped")
+	}
+	// With room again the rerun uploads the staged copy without downloading it again.
+	low.Store(false)
+	r.hook = nil
+	before := r.reg.total()
+	res, rerr := r.fetch(r.engine(), r.list(1, "plain"))
+	if rerr != nil || res.Fetched != 0 || res.Uploaded != 1 || r.reg.total() != before {
+		t.Fatalf("%s %+v", word(rerr), res)
+	}
+}
+
+// TestCleanupWaitsForFetch: the start-up sweep takes the model lock, so it never removes what a
+// running fetch has staged.
+func TestCleanupWaitsForFetch(t *testing.T) {
+	r := newRig(t)
+	e := r.engine()
+	e.Cleanup() // makes the staging folder
+	if err := os.WriteFile(filepath.Join(r.staging(), "junk"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job, rerr := e.Reserve()
+	if rerr != nil {
+		t.Fatal(word(rerr))
+	}
+	e.Cleanup()
+	if !slices.Contains(r.staged(), "junk") {
+		t.Fatal("swept while a model action held the lock")
+	}
+	// Another engine on the same state directory, as a second daemon would be, waits too.
+	r.engine().Cleanup()
+	if !slices.Contains(r.staged(), "junk") {
+		t.Fatal("swept while another process held the lock")
+	}
+	job.Release()
+	e.Cleanup()
+	if slices.Contains(r.staged(), "junk") {
+		t.Fatal("not swept once the lock was free")
+	}
+}
+
 type crash struct{ point string }
 
 // TestCrashConverges kills the fetch at each point and runs it again from a new engine, after the
 // start-up sweep, as a restarted daemon would.
 func TestCrashConverges(t *testing.T) {
-	for _, point := range []string{"list-saved", "download-open", "download-written", "staged", "uploaded", "blobs-done", "created", "saved"} {
+	for _, point := range []string{"list-saved", "download-open", "download-written", "staged", "upload-start", "uploaded", "blobs-done", "created", "saved"} {
 		t.Run(point, func(t *testing.T) {
 			r := newRig(t)
 			r.hook = func(p string) {

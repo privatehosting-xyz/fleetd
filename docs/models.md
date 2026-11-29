@@ -34,7 +34,7 @@ Each entry:
 
 | Field | Meaning |
 | --- | --- |
-| `name`, `tag` | The model is created as `name:tag`. A name is lower-case letters, digits, `.`, `_` and `-`, up to 64; a tag may also hold upper-case letters. Neither may hold `..`. Each `name:tag` once per list. |
+| `name`, `tag` | The model is created as `name:tag`. Each is lower-case letters, digits, `.`, `_` and `-`, up to 64, starting with a letter or digit, and may not hold `..`. Upper case is refused because the model server compares names without case. Each `name:tag` once per list. |
 | `source` | An `https://` base URL on an allowed host, with no user, query, fragment, `..` or trailing slash (a port may be given). A layer is downloaded from `source + "/blobs/" + digest`. |
 | `layers` | 1 to 5 layers, each `{digest, size, media_type}`. |
 
@@ -90,9 +90,10 @@ elapsed_ms}`. `removed` is false when the server did not hold the model. Remove 
 the owner: it can only take away, never add.
 
 Neither action takes a seq, and only one runs at a time on a machine; a second gets `busy` with
-`model_running`. They run beside recipes and chats, not in their place.
+`model_running`. That command is not remembered, so Fleet may send it again, with the same id or a
+new one, once the first has answered. They run beside recipes and chats, not in their place.
 
-A **refusal** (`refused`) changes nothing on the machine:
+A **refusal** (`refused`) changes nothing on the machine, except that `over_total` comes after a newer list has been stored (it needs the model server's answer); nothing is downloaded or uploaded in any case:
 
 | Word | Meaning |
 | --- | --- |
@@ -114,7 +115,7 @@ A **failure** (`failed`) may leave staged or uploaded blobs, which a rerun reuse
 | --- | --- |
 | `download` | A blob could not be downloaded: refused connection, bad status, a redirect off the allowed hosts, to HTTP or past 5 redirects. |
 | `size_mismatch`, `hash_mismatch` | A blob is not the one pinned. The partial download is deleted. |
-| `no_space` | Less than `min_free_bytes` plus the blob would be free. |
+| `no_space` | Less than `min_free_bytes` plus the blob would be free, checked before each download and again before the model layer's upload, since the staged copy stays on disk while the model server writes its own. |
 | `timeout` | A download stalled, ran slower than 1 MiB/s, or the whole fetch ran out of time. |
 | `io` | The staging folder could not be written or read. |
 | `server_down` | The model server did not answer as expected. |
@@ -134,7 +135,7 @@ A **failure** (`failed`) may leave staged or uploaded blobs, which a rerun reuse
    create call, at most 24 hours.
 5. Stage each small layer and read it in.
 6. For the model layer: skip it if the server already has the blob (`HEAD /api/blobs/...`);
-   otherwise stage it, upload it while hashing it again, confirm with `HEAD`, and delete the staged
+   otherwise stage it, check the free space again, upload it while hashing it again, confirm with `HEAD`, and delete the staged
    copy.
 7. Read the held list again; if it changed, fail with `list_changed`.
 8. `POST /api/create` with the blob digests and the small layers' text (never `from`, so the server
@@ -185,7 +186,7 @@ does not, but it cannot stop a local process changing the server between fetches
 The daemon keeps `models.json` in its state directory (mode 0600, written atomically): the held
 list and its signature, its version and hash, and for each loaded model the hash of the entry it
 was loaded from and the digest the server gave it. `models.lock` keeps two daemons from running a
-fetch at once. On every start the daemon sweeps the staging folder: it deletes `.part` files and
+fetch at once. On every start the daemon sweeps the staging folder, holding the same lock: it deletes `.part` files and
 every name that is not a blob of the held list, and leaves a directory there with a warning.
 
 The daemon may be killed at any instant. These are the states a kill can leave, and how the next

@@ -97,7 +97,7 @@ const (
 
 var (
 	modelListNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	modelListTagRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	modelListTagRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 )
 
 // ValidModelListName reports whether s may name a model in a model list: lower-case letters,
@@ -105,8 +105,10 @@ var (
 // has no '/' and no host part, so the model server can file it only under its own namespace.
 func ValidModelListName(s string) bool { return modelListNameRe.MatchString(s) && !hasDotDot(s) }
 
-// ValidModelListTag reports whether s may be a model's tag in a model list: letters, digits, '.',
-// '_' and '-', starting with a letter or digit, at most 64 bytes, with no "..".
+// ValidModelListTag reports whether s may be a model's tag in a model list: lower-case letters,
+// digits, '.', '_' and '-', starting with a letter or digit, at most 64 bytes, with no "..". The
+// model server compares names and tags without case, so a list may not hold two refs that differ
+// only in case.
 func ValidModelListTag(s string) bool { return modelListTagRe.MatchString(s) && !hasDotDot(s) }
 
 func hasDotDot(s string) bool {

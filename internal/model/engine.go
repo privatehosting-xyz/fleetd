@@ -272,7 +272,9 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	if list.Class != e.cfg.Class {
 		return nil, refuse(proto.ModelWrongClass)
 	}
-	// Every refusal comes before the list is taken, so a refused fetch changes nothing.
+	// Every refusal but over_total comes before the list is taken, so such a refused fetch changes
+	// nothing. over_total is refused after a newer list is stored: it needs the model server's
+	// answer, and the stored list is the one the owner signed in any case.
 	entry := list.find(args.Name, args.Tag)
 	if entry == nil {
 		return nil, refuse(proto.ModelNotInList)
@@ -389,6 +391,12 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 			res.Fetched++
 			res.Bytes += m.Size
 		}
+		// The staged copy stays on disk while the model server writes its own, so the floor must
+		// hold for a second copy before the upload starts.
+		if rerr := e.checkFree(sg, list, m.Size); rerr != nil {
+			return nil, rerr
+		}
+		e.at("upload-start")
 		if rerr := e.upload(ctx, sg, m); rerr != nil {
 			return nil, rerr
 		}
@@ -670,6 +678,18 @@ func (e *Engine) Cleanup() {
 		return
 	}
 	log := e.cfg.Logger
+	// The same locks as a fetch, so a sweep never removes a blob a running fetch has staged.
+	if !e.mu.TryLock() {
+		log.Warn("model cleanup: a model action is running; skipped")
+		return
+	}
+	defer e.mu.Unlock()
+	unlock, err := recipe.LockFile(e.cfg.Store.ModelLockPath())
+	if err != nil {
+		log.Warn("model cleanup: lock", "err", err)
+		return
+	}
+	defer unlock()
 	keep := map[string]bool{}
 	if st, err := e.load(); err == nil {
 		if l, err := e.held(st); err == nil && l != nil {
