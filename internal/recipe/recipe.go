@@ -690,6 +690,11 @@ func (u *UnitSpec) check(goos, recipe string, accounts map[string]bool) error {
 		if !envNameRe.MatchString(e.Name) || seen[e.Name] || !unitText(e.Value, maxLiteralLen) {
 			return errors.New("bad environment entry")
 		}
+		// dyld reads these to load other code into the program, and launchd passes them on as
+		// they are: a recipe could have the signed binary run a library it did not sign.
+		if goos == "darwin" && strings.HasPrefix(e.Name, "DYLD_") {
+			return errors.New("on darwin, DYLD_ environment names are refused")
+		}
 		seen[e.Name] = true
 	}
 	return nil

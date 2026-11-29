@@ -11,7 +11,7 @@ import (
 //
 //   - Label: xyz.privatehosting.<unit name without .service>
 //   - UserName and GroupName: the unit's account, never root (unit.put refuses root)
-//   - ProgramArguments: sandbox-exec with the seatbelt profile, then the unit's exec
+//   - ProgramArguments: sandbox-exec with seatbelt.ServiceProfile, then the unit's exec
 //   - EnvironmentVariables: the unit's environment entries only
 //   - RunAtLoad: true, so the job runs when it is loaded at boot; unit.put leaves a new job
 //     disabled, and launchd loads no disabled job, until unit.enable
@@ -37,7 +37,7 @@ func renderPlist(recipe string, u *UnitSpec) []byte {
 	str("\t", u.User)
 	key("ProgramArguments")
 	b.WriteString("\t<array>\n")
-	for _, a := range append([]string{seatbelt.SandboxExec, "-p", seatbelt.Profile}, u.Exec...) {
+	for _, a := range append([]string{seatbelt.SandboxExec, "-p", seatbelt.ServiceProfile}, u.Exec...) {
 		str("\t\t", a)
 	}
 	b.WriteString("\t</array>\n")

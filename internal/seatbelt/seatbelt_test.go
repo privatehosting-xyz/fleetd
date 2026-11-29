@@ -9,16 +9,36 @@ import (
 )
 
 func TestProfile(t *testing.T) {
-	if !strings.HasPrefix(Profile, "(version 1)(allow default)(deny file-read-data file-read-xattr file-write* ") {
-		t.Fatalf("profile: %s", Profile)
-	}
-	for _, d := range Denied {
-		if !strings.Contains(Profile, `(subpath "`+d+`")`) {
-			t.Errorf("%s not denied", d)
+	for name, p := range map[string]string{"daemon": DaemonProfile, "service": ServiceProfile} {
+		if !strings.HasPrefix(p, "(version 1)(allow default)(deny file-read-data file-read-xattr file-write* ") {
+			t.Fatalf("%s profile: %s", name, p)
+		}
+		for _, d := range Denied {
+			if !strings.Contains(p, `(subpath "`+d+`")`) {
+				t.Errorf("%s: %s not denied", name, d)
+			}
+		}
+		if !strings.Contains(p, `(regex #"^/dev/r?disk[0-9]")`) {
+			t.Errorf("%s: raw disks not denied", name)
+		}
+		if strings.Count(p, "(") != strings.Count(p, ")") || strings.Count(p, `"`)%2 != 0 {
+			t.Fatalf("%s: unbalanced", name)
 		}
 	}
-	if strings.Count(Profile, "(") != strings.Count(Profile, ")") {
-		t.Fatal("unbalanced")
+	// The daemon runs launchctl itself; only services are kept from it and from launchd jobs.
+	if strings.Contains(DaemonProfile, "job-creation") || strings.Contains(DaemonProfile, "process-exec") {
+		t.Fatal("daemon profile keeps the daemon from launchctl")
+	}
+	if !strings.HasPrefix(ServiceProfile, DaemonProfile) || !strings.Contains(ServiceProfile, "(deny job-creation)") {
+		t.Fatalf("service profile: %s", ServiceProfile)
+	}
+	for _, p := range append([]string{"/bin/launchctl", "/usr/bin/crontab", "/usr/bin/at", "/usr/bin/batch", "/usr/bin/osascript", "/usr/bin/open"}, Spawners...) {
+		if !strings.Contains(ServiceProfile, `(literal "`+p+`")`) {
+			t.Errorf("service profile runs %s", p)
+		}
+	}
+	if !strings.Contains(ServiceProfile, `(deny file-write* (subpath "/private/var/at")`) {
+		t.Error("service profile writes the cron and at queues")
 	}
 	for _, p := range Probed {
 		found := false

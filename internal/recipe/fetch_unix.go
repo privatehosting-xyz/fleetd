@@ -281,7 +281,7 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, pace pace, dir 
 		return "", errIO
 	}
 	ok = true
-	if unix.Fsync(dir) != nil {
+	if syncDir(dir) != nil {
 		return "", errIO
 	}
 	var st unix.Stat_t

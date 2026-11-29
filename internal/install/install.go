@@ -542,7 +542,10 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 }
 
 // makeLog makes the macOS log directory and file, both root's: the directory 0755, the file 0640.
-// A log file an older install gave to its daemon user is given back to root.
+// A log file an older install gave to its daemon user is given back to root and kept. What is in it
+// from before was written by that user, and so by anything that ran as it: those lines are not
+// evidence. Its ACL, which that user could have set, is not stripped as the state's is; the
+// directory is root's and not writable by others, and the daemon only appends to the file.
 func (o *Options) makeLog() error {
 	l := o.Layout
 	if l.LogDir == "" {
@@ -913,7 +916,7 @@ func LaunchdPlist(l Layout) string {
 	</dict>
 </dict>
 </plist>
-`, l.Label, l.Binary, l.LogDir, seatbelt.SandboxExec, xmlEscape(seatbelt.Profile))
+`, l.Label, l.Binary, l.LogDir, seatbelt.SandboxExec, xmlEscape(seatbelt.DaemonProfile))
 }
 
 // xmlEscape escapes the five characters XML gives meaning to.

@@ -192,7 +192,7 @@ these differences, all checked when the recipe is read (`bad_recipe`) unless sai
   holds these keys and no others:
   - `Label`: `xyz.privatehosting.` and the unit name without `.service`;
   - `UserName`, `GroupName`: the unit's `user` and its group, never root;
-  - `ProgramArguments`: `/usr/bin/sandbox-exec -p <the daemon's profile>`, then `exec`;
+  - `ProgramArguments`: `/usr/bin/sandbox-exec -p <the service profile>`, then `exec`;
   - `EnvironmentVariables`: the unit's `environment`, nothing else;
   - `RunAtLoad`: true;
   - `KeepAlive`: false for `restart: no`, `{SuccessfulExit: false}` for `on-failure`, true for
@@ -392,7 +392,8 @@ and systemd is not asked.
 - `user`: an account an earlier step makes; never root. The group is the account's own.
 - `exec`: an absolute path under `/opt/fleet/<recipe>/`, then at most 31 arguments. Each word is
   quoted, with `%` and `$` doubled so systemd expands no specifier or variable.
-- `environment`: at most 32 entries, names `[A-Z_][A-Z0-9_]*`, quoted, `%` doubled.
+- `environment`: at most 32 entries, names `[A-Z_][A-Z0-9_]*` (and on macOS not `DYLD_*`),
+  quoted, `%` doubled.
 - `restart`: `no`, `on-failure` or `always`.
 - `data_dir`: `true` or omitted. With `true`, the unit gets
   `ReadWritePaths=/opt/fleet/<recipe>/data`, the one path it may write, and the step makes that

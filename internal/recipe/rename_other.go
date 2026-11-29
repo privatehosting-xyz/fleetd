@@ -12,3 +12,9 @@ func renameExchange(int, string, string) error { return unix.ENOSYS }
 
 // syncTree is not available here; recipes are applied on Linux and macOS only.
 func syncTree(int) error { return unix.ENOSYS }
+
+// syncFile is not available here; recipes are applied on Linux and macOS only.
+func syncFile(int) error { return unix.ENOSYS }
+
+// syncDir is not available here; recipes are applied on Linux and macOS only.
+func syncDir(int) error { return unix.ENOSYS }

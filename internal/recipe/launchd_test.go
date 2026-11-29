@@ -479,6 +479,12 @@ func TestDarwinParse(t *testing.T) {
 		},
 		"exec outside opt": func(r *Recipe) { r.Steps[3].Unit.Exec[0] = "/usr/bin/true" },
 		"exec in data":     func(r *Recipe) { r.Steps[3].Unit.Exec[0] = "/opt/fleet/web/data/x" },
+		"dyld library": func(r *Recipe) {
+			r.Steps[3].Unit.Environment = append(r.Steps[3].Unit.Environment, EnvVar{Name: "DYLD_INSERT_LIBRARIES", Value: "/opt/fleet/web/data/x.dylib"})
+		},
+		"dyld path": func(r *Recipe) {
+			r.Steps[3].Unit.Environment = append(r.Steps[3].Unit.Environment, EnvVar{Name: "DYLD_LIBRARY_PATH", Value: "/opt/fleet/web/data"})
+		},
 	} {
 		r := macRecipe(1)
 		change(r)
@@ -492,6 +498,7 @@ func TestDarwinParse(t *testing.T) {
 	r.Steps[0].Account.Home = "/var/lib/fleet/web"
 	r.Steps[1].File.Path = "/etc/fleet/web/web.conf"
 	r.Steps[3].Unit.Network = NetworkLoopback
+	r.Steps[3].Unit.Environment = append(r.Steps[3].Unit.Environment, EnvVar{Name: "DYLD_LIBRARY_PATH", Value: "/x"})
 	if _, err := Parse(encode(t, r)); err != nil {
 		t.Fatal(err)
 	}

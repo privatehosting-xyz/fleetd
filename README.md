@@ -276,44 +276,96 @@ capabilities passes the check.
 ### The macOS sandbox
 
 macOS has no systemd and no mount namespaces, so the Linux sandbox has no counterpart there. The
-daemon, and every service a recipe starts, runs under `sandbox-exec(1)` with one fixed Seatbelt
-profile (`internal/seatbelt`):
+daemon runs under `sandbox-exec(1)` with a fixed Seatbelt profile, and every service a recipe
+starts runs under a stricter one (both in `internal/seatbelt`).
+
+**The daemon profile** allows everything but reading the contents or extended attributes of, or
+writing anything in:
+
+- home folders, `/Users`;
+- mounted volumes, `/Volumes` (external disks, disk images, network shares, Time Machine
+  snapshots);
+- root's home, `/private/var/root`;
+- the swap files, `/private/var/vm` and `/System/Volumes/VM`;
+- the file versions and Spotlight index, `/.DocumentRevisions-V100` and `/.Spotlight-V100`,
+  which hold copies of people's files;
+- the disk devices, `/dev/disk*` and `/dev/rdisk*`.
+
+The same directories are named again under `/System/Volumes/Data`, where the data volume's
+firmlinks may name them:
 
 ```
 (version 1)(allow default)(deny file-read-data file-read-xattr file-write*
-  (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/root") ...)
+  (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/root") ...
+  (regex #"^/dev/r?disk[0-9]"))
 ```
 
-with the same three directories again under `/System/Volumes/Data`, where the data volume's
-firmlinks may name them. That keeps the daemon and its children out of home folders, mounted
-volumes (external disks, disk images, network shares) and root's own home. The daemon checks it
-is in force by listing `/Users`, `/Volumes` and `/private/var/root`: each must fail with `EPERM`,
-which root gets only from the sandbox. The check runs at start, at each facts report, for every
-apply, once the apply lock is held and before each step; while it fails the facts carry a
-`sandbox_` error word, the daemon does not offer `recipe.apply`, and an apply stops with
-`unsupported`. The daemon itself never names a path under `/Users`, `/Volumes` or a home folder,
-and recipe paths outside `/opt/fleet/<recipe>/` and the recipe's own plists in
-`/Library/LaunchDaemons` are refused when the recipe is checked.
+**The service profile** is the daemon profile with three more rules, against a service having
+something else start a program for it outside any profile:
 
-This is much weaker than Linux, and recipes for macOS should be signed with that in mind:
+```
+(deny job-creation)
+(deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/crontab") (literal "/usr/bin/at")
+  (literal "/usr/bin/atq") (literal "/usr/bin/atrm") (literal "/usr/bin/batch")
+  (literal "/usr/bin/osascript") (literal "/usr/bin/open"))
+(deny file-write* (subpath "/private/var/at") (subpath "/System/Volumes/Data/private/var/at"))
+```
 
-- It is a denylist, not an allowlist. Everything but those directories is readable and, as far
-  as file modes allow root, writable: all of `/etc`, `/Library`, `/private/var`, other daemons'
-  state and keychains in `/Library/Keychains`. There is no `ProtectSystem`; System Integrity
-  Protection still keeps the sealed system volume read-only.
-- No privilege is dropped: no capability bounding set, no `NoNewPrivileges`, no seccomp filter,
-  no private `/tmp` or devices. The daemon is full root apart from the profile.
-- The network is not limited at all; a recipe unit's `network` must be omitted or empty on macOS,
-  since there is no `loopback` limit to give it.
-- The check proves only that reads of those three directories are refused, not every rule of the
-  profile.
-- Code execution in the daemon is root on the machine: it can write a plist to
-  `/Library/LaunchDaemons` and load it with `launchctl`, and that job runs outside the profile.
-  As on Linux, the control is the owner signature.
-- Apple marks `sandbox-exec` deprecated. It ships with every supported macOS today; if a release
-  drops it, the daemon does not start and applies nothing.
-- Each recipe service starts under the same profile, as its own hidden account, so it cannot read
-  people's files either; what else it may touch is set by file modes alone.
+- `job-creation` has launchd refuse a job submitted from inside the profile (`launchctl submit`,
+  `load` or `bootstrap`, into any domain). This is what stops a service that talks to launchd
+  itself, or runs a copy of `launchctl` the exec rule does not name.
+- The exec rule stops `crontab`, `at` and `batch`, and `osascript` and `open`, which reach the
+  apps of a signed-in user. `crontab` and `at` are set-user-id root, so a copy of them could not
+  write the queues; the queues in `/private/var/at` are denied as well.
+- The daemon profile has none of these three rules, since the daemon runs `launchctl` itself.
+- The macOS tests run `launchctl submit` (through a copy), `crontab` and `at` under the service
+  profile on the CI runner and check that each is refused and that no job appears.
+
+**The check.** The daemon checks that its profile is in force by listing `/Users`, `/Volumes` and
+`/private/var/root`. Each must fail with `EPERM`, which root gets only from the sandbox.
+
+- The check runs at start, at each facts report, and for every apply, once the apply lock is held
+  and before each step.
+- While it fails, the facts carry a `sandbox_` error word, the daemon does not offer
+  `recipe.apply`, and an apply stops with `unsupported`.
+- The daemon itself never names a path under `/Users`, `/Volumes` or a home folder.
+- When a recipe is checked, paths outside `/opt/fleet/<recipe>/` and the recipe's own plists in
+  `/Library/LaunchDaemons` are refused. So are `DYLD_*` environment names, which would have dyld
+  load code the recipe did not sign into the service.
+
+**Weaker than Linux.** This is much weaker than the Linux sandbox, and recipes for macOS should be
+signed with that in mind:
+
+- **It is a denylist, not an allowlist.** Everything else is readable, and writable as far as file
+  modes allow: all of `/etc`, `/Library`, `/Applications` and `/private/var`, files other users
+  leave in `/private/tmp`, and, for the root daemon, other daemons' state and the keychains in
+  `/Library/Keychains`. There is no `ProtectSystem`; System Integrity Protection still keeps the
+  sealed system volume read-only.
+- **Metadata is not denied.** `file-read-metadata` is allowed, so a process can still learn
+  whether a path it guesses under the denied directories exists, and its size, times and owner.
+  It cannot list those directories or read anything in them.
+- **`/private/var/folders` is not denied.** Each user's temporary and cache folders are there; the
+  system tools the daemon runs and the frameworks a service links use their own, and each user's
+  is mode 0700, so a service account cannot read another's.
+- **No privilege is dropped.** There is no capability bounding set, no `NoNewPrivileges`, no
+  seccomp filter and no private `/tmp` or devices. The daemon is full root apart from its profile.
+- **The network is not limited at all.** A service can reach network shares, other machines and
+  anything listening on the machine directly, without `/Volumes`. A recipe unit's `network` must
+  be omitted or empty on macOS, since there is no `loopback` limit to give it.
+- **Local services are reachable.** Other daemons' XPC services and local sockets are not limited,
+  so a daemon on the machine that runs work on request, or serves people's files, is reachable
+  from a service, as it would be from any local account.
+- **The check is partial.** It proves only that reads of `/Users`, `/Volumes` and
+  `/private/var/root` are refused, not every rule of either profile. The service profile's extra
+  rules are proved by the tests, not checked at run time.
+- **The daemon can still escape.** Code execution in the daemon is root on the machine: it can
+  write a plist to `/Library/LaunchDaemons` and load it with `launchctl`, and that job runs
+  outside any profile. As on Linux, the control is the owner signature.
+- **`sandbox-exec` is deprecated.** Apple marks it deprecated, though it ships with every
+  supported macOS today. If a release drops it, the daemon does not start and applies nothing.
+- **Durability is a full sync.** On macOS `fsync` does not empty the drive's cache, so recipe file
+  writes use `F_FULLFSYNC` (Go's `File.Sync`, and the directory syncs after each rename) to last
+  through a power cut.
 
 ## Install
 

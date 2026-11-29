@@ -24,8 +24,9 @@ const (
 const macFalse = "/usr/bin/false"
 
 // The ids macSystem gives the accounts it makes. macOS keeps ids below 500 for system accounts
-// and hides them from the login window; its own use the range below 400 and above it from 200
-// down, so these are taken from the top.
+// and hides them from the login window. Apple's own accounts are spread through that range, some
+// of them in the 400s, and a new macOS release can add one at any id: freeID takes the highest id
+// nothing has, and LookupAccount refuses an account whose id anything else also has.
 const (
 	macMinID = 400
 	macMaxID = 499
@@ -293,6 +294,12 @@ func (s *macSystem) LookupAccount(name string) (Account, bool, error) {
 	shell, _ := r.one("UserShell")
 	if !ok1 || !ok2 || uid < 0 || gid < 0 {
 		return Account{}, false, errors.New("recipe: bad user record")
+	}
+	// An id another user or group also has would give this account their files, or them its own:
+	// say an Apple account an update added at the id an earlier apply took. root is left out, as
+	// it shares group 0 with wheel.
+	if uid != 0 && (s.idTaken(uid, name) || s.idTaken(gid, name)) {
+		return Account{}, false, errAccountMismatch
 	}
 	a := Account{Name: name, UID: uid, GID: gid, Home: home, Shell: shell}
 	primary := 0

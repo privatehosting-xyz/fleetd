@@ -204,6 +204,24 @@ func TestMacCreateAccount(t *testing.T) {
 	if s.NologinShell("/bin/sh") || s.NologinShell("/bin/zsh") {
 		t.Fatal("shell")
 	}
+	// An id anything else also has is refused, as a user's id or as a group's.
+	for name, add := range map[string]func(){
+		"user id":       func() { ds.users["_new"] = map[string][]string{"UniqueID": {"497"}, "PrimaryGroupID": {"1"}} },
+		"user group id": func() { ds.users["_new"] = map[string][]string{"UniqueID": {"300"}, "PrimaryGroupID": {"497"}} },
+		"group id":      func() { ds.groups["_new"] = map[string][]string{"PrimaryGroupID": {"497"}} },
+	} {
+		add()
+		s.Refresh(ctx)
+		if _, _, err := s.LookupAccount("fleet-web"); !errors.Is(err, errAccountMismatch) {
+			t.Errorf("%s shared: %v", name, err)
+		}
+		delete(ds.users, "_new")
+		delete(ds.groups, "_new")
+	}
+	s.Refresh(ctx)
+	if _, ok, err := s.LookupAccount("fleet-web"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
 }
 
 // A crash after any dscl call is finished by the next CreateAccount, with the same id.
