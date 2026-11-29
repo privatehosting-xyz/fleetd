@@ -35,6 +35,10 @@ const (
 	// while it or a fleetd command reads and writes it.
 	AudioFile = "audio-stops.json"
 	AudioLock = "audio-stops.lock"
+	// LedgerFile is the install ledger (see internal/ledger), and LedgerLock is locked while it
+	// is written.
+	LedgerFile = "ledger.json"
+	LedgerLock = "ledger.lock"
 )
 
 const maxFileBytes = 16 << 10
@@ -258,6 +262,10 @@ func (d Dir) WriteAudioState(b []byte) error { return d.write(AudioFile, b, 0o60
 
 // AudioLockPath is the file locked while the audio mitigation record is read and written.
 func (d Dir) AudioLockPath() string { return filepath.Join(d.Path, AudioLock) }
+
+// LedgerPath and LedgerLockPath are the install ledger and its lock (see internal/ledger).
+func (d Dir) LedgerPath() string     { return filepath.Join(d.Path, LedgerFile) }
+func (d Dir) LedgerLockPath() string { return filepath.Join(d.Path, LedgerLock) }
 
 func (d Dir) writeState(e *Enrollment) error {
 	b, err := proto.Canonical(e)

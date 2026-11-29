@@ -3,6 +3,7 @@
 //
 //	fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
 //	fleetd uninstall [--dry-run]
+//	fleetd purge [--dry-run] [--keep-models] [--yes]
 //	fleetd run [--policy FILE] [--state DIR] [--launchd]
 //	fleetd enroll [--policy FILE] [--state DIR] < code
 //	fleetd fingerprint [--state DIR]
@@ -43,6 +44,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/inference"
 	"github.com/privatehosting-xyz/fleetd/internal/install"
+	"github.com/privatehosting-xyz/fleetd/internal/ledger"
 	"github.com/privatehosting-xyz/fleetd/internal/model"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
@@ -241,6 +243,8 @@ func (e *env) main(ctx context.Context, args []string) int {
 		return e.install(ctx, args[1:])
 	case "uninstall":
 		return e.uninstall(ctx, args[1:])
+	case "purge":
+		return e.purge(ctx, args[1:])
 	case "fingerprint":
 		return e.fingerprint(args[1:])
 	case "snapshot":
@@ -282,6 +286,7 @@ func (e *env) usage() {
 	fmt.Fprint(e.stderr, `usage:
   fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
   fleetd uninstall [--dry-run]
+  fleetd purge [--dry-run] [--keep-models] [--yes]  (root: remove fleetd and all it installed)
   fleetd run [--policy FILE] [--state DIR] [--launchd]
   fleetd loader --launchd          (macOS: started by launchd, not by hand)
   fleetd apply-update              (Linux: the update job, started by systemd, not by hand)
@@ -444,6 +449,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 		Inference: inference.New(inference.Config{}),
 		// Reaching Fleet is what confirms a new build to the update job.
 		OnSession: func(string) { updates.confirm(e.confirmDone) },
+		Purge:     e.purgeConfig(enr.Name),
 	}
 	if e.agentConfig != nil {
 		e.agentConfig(&cfg)
@@ -563,7 +569,7 @@ func (e *env) loader(ctx context.Context, args []string) int {
 	if e.geteuid() != 0 {
 		return e.fail(exitFail, "loader: must run as root")
 	}
-	if err := serveLoader(ctx, slog.New(slog.NewTextHandler(e.stderr, nil))); err != nil {
+	if err := serveLoader(ctx, slog.New(slog.NewTextHandler(e.stderr, nil)), e.loaderPurge); err != nil {
 		return e.fail(exitFail, "loader: %v", err)
 	}
 	return exitOK
@@ -841,6 +847,8 @@ func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.Syst
 	eng := recipe.NewEngine(recipe.Config{
 		OwnerKeys: keys, Class: class, Store: dir, System: sys, LockPath: dir.RecipeLockPath(), Logger: log,
 		Sandboxed: sandboxed, Development: development,
+		// What each step makes is written down first, for fleetd purge.
+		Ledger: ledger.File{Path: dir.LedgerPath(), Lock: dir.LedgerLockPath()}.Add,
 	})
 	// Downloads and unpacked trees a crash left behind are removed before any command is taken.
 	eng.Cleanup()

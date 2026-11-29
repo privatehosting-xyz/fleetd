@@ -117,6 +117,29 @@ func (c *Client) Do(ctx context.Context, op, unit string) error {
 	}
 }
 
+// Post writes a request for op on unit and returns once it is in the queue, without waiting for
+// an answer: for a purge, which stops the daemon. It sweeps the queue first, as Do does, and the
+// request is left for the loader. It returns nil, ErrMissing, or an error writing the request.
+func (c *Client) Post(op, unit string) error {
+	if !c.Present() {
+		return ErrMissing
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, err := os.OpenRoot(c.Queue)
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	c.sweep(q)
+	b, err := json.Marshal(Request{Op: op, Unit: unit})
+	if err != nil {
+		return err
+	}
+	id := randomID()
+	return writeAtomic(q, tmpDir+"/"+id, reqDir+"/"+id, b, 0o600)
+}
+
 func readResponse(q *os.Root, p string) (Response, error) {
 	var r Response
 	f, err := q.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)

@@ -77,6 +77,9 @@ type Config struct {
 	// until the server has read it. Nil means the daemon does not know the action.
 	Updates *selfupdate.Engine
 
+	// Purge runs daemon.purge commands. Nil means the daemon does not know the action.
+	Purge *Purge
+
 	// Writer timings; tests shorten them. Zero means BackpressureTimeout and MinDeltaInterval.
 	backpressure  time.Duration
 	deltaInterval time.Duration
@@ -157,6 +160,7 @@ var (
 	refModelFetch     = proto.ActionRef(proto.ActionModelFetch, 1)
 	refModelRemove    = proto.ActionRef(proto.ActionModelRemove, 1)
 	refDaemonUpdate   = proto.ActionRef(proto.ActionDaemonUpdate, 1)
+	refDaemonPurge    = proto.ActionRef(proto.ActionDaemonPurge, 1)
 )
 
 // actions lists Actions, recipe.apply@1 when this daemon applies recipes (as root under its
@@ -179,6 +183,9 @@ func (c *Config) actions() []string {
 	if c.Updates.Advertise() {
 		out = append(out, refDaemonUpdate)
 	}
+	if c.Purge.advertise() {
+		out = append(out, refDaemonPurge)
+	}
 	return out
 }
 
@@ -193,17 +200,23 @@ type Agent struct {
 	gate      sync.Mutex
 	applying  int
 	modelling int
+	// purging is set once a purge has started: nothing more begins that changes the machine.
+	purging bool
 }
 
-// enter counts in a recipe apply or model action, unless an update is in progress.
-func (a *Agent) enter(n *int) bool {
+// enter counts in a recipe apply or model action, unless an update or a purge is in progress:
+// then it returns the refusal to answer with.
+func (a *Agent) enter(n *int) *proto.ResultError {
 	a.gate.Lock()
 	defer a.gate.Unlock()
-	if a.cfg.Updates.Active() {
-		return false
+	switch {
+	case a.purging:
+		return errPurging
+	case a.cfg.Updates.Active():
+		return errUpdateRunning
 	}
 	*n++
-	return true
+	return nil
 }
 
 func (a *Agent) leave(n *int) {
@@ -212,7 +225,10 @@ func (a *Agent) leave(n *int) {
 	a.gate.Unlock()
 }
 
-var errUpdateRunning = &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.UpdateRunning}
+var (
+	errUpdateRunning = &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.UpdateRunning}
+	errPurging       = &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.PurgeRunning}
+)
 
 // New returns an Agent. The config is checked here.
 func New(cfg Config) (*Agent, error) {
@@ -626,6 +642,9 @@ func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<
 	if proto.ActionRef(cmd.Action, cmd.Version) == refDaemonUpdate && s.a.cfg.Updates != nil {
 		return s.acceptUpdate(ctx, cmd)
 	}
+	if proto.ActionRef(cmd.Action, cmd.Version) == refDaemonPurge && s.a.cfg.Purge.advertise() {
+		return s.acceptPurge(ctx, cmd)
+	}
 	s.mu.Lock()
 	s.remember(cmd.ID, nil)
 	s.mu.Unlock()
@@ -676,8 +695,8 @@ func (s *session) runCommand(ctx context.Context, cmd proto.Command) {
 		// The engine bounds the apply itself: ApplyTimeout, plus what the recipe's file.fetch
 		// steps need for the sizes the owner signed. No chat runs while it does, and it does not
 		// run while an update is in progress.
-		if !s.a.enter(&s.a.applying) {
-			rerr = errUpdateRunning
+		if e := s.a.enter(&s.a.applying); e != nil {
+			rerr = e
 		} else if s.a.cfg.Inference != nil {
 			end := s.a.cfg.Inference.BeginApply()
 			data, rerr = s.applyRecipe(ctx, cmd)
@@ -899,8 +918,8 @@ func (s *session) runChat(ctx context.Context, cmd proto.Command, job *inference
 // action is bound to the session: when the session ends it is cancelled, and the same command
 // sent again resumes from what the staging folder and the model server hold.
 func (s *session) acceptModel(ctx context.Context, cmd proto.Command) error {
-	if !s.a.enter(&s.a.modelling) {
-		return s.reply(ctx, cmd.ID, nil, errUpdateRunning)
+	if e := s.a.enter(&s.a.modelling); e != nil {
+		return s.reply(ctx, cmd.ID, nil, e)
 	}
 	job, rerr := s.a.cfg.Models.Reserve()
 	if rerr != nil {
@@ -949,6 +968,8 @@ func (s *session) acceptUpdate(ctx context.Context, cmd proto.Command) error {
 	var job *selfupdate.Job
 	var rerr *proto.ResultError
 	switch {
+	case a.purging:
+		rerr = errPurging
 	case a.applying > 0:
 		rerr = &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.UpdateApplyRunning}
 	case a.modelling > 0:

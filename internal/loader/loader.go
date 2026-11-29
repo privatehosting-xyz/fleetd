@@ -111,6 +111,11 @@ const (
 	OpReload = "reload" // unload, then load
 	// OpUpdate runs the updater on the daemon's request in Exchange; it takes no unit.
 	OpUpdate = "update"
+	// OpPurge and OpPurgeKeepModels run fleetd purge, for a daemon.purge the daemon accepted, and
+	// OpPurgeKeepModels keeps the recipes' model files; they take no unit. The purge boots the
+	// daemon out first, and the loader itself last: nobody waits for its answer.
+	OpPurge           = "purge"
+	OpPurgeKeepModels = "purge-keep-models"
 )
 
 // The words the loader refuses a request with.
@@ -132,6 +137,7 @@ const (
 	RefuseUser         = "plist_user"
 	RefuseEnv          = "plist_env"
 	RefuseNoUpdater    = "no_updater"
+	RefuseNoPurge      = "no_purge"
 	maxRequest         = 512
 	maxResponse        = 16 << 10
 	maxPlist           = 64 << 10
@@ -243,8 +249,8 @@ func UnitLabel(unit string) (string, bool) {
 }
 
 // parseRequest reads one request: an object with exactly op and unit, and nothing after it. It
-// returns the job's label, or the word it is refused with. An update takes no unit: it has none,
-// or an empty one.
+// returns the job's label, or the word it is refused with. An update or a purge takes no unit: it
+// has none, or an empty one.
 func parseRequest(b []byte) (Request, string, string) {
 	var r Request
 	if len(b) > maxRequest {
@@ -257,7 +263,7 @@ func parseRequest(b []byte) (Request, string, string) {
 	}
 	switch r.Op {
 	case OpLoad, OpUnload, OpReload:
-	case OpUpdate:
+	case OpUpdate, OpPurge, OpPurgeKeepModels:
 		if r.Unit != "" {
 			return r, "", RefuseRequest
 		}

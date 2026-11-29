@@ -619,6 +619,7 @@ unit and policy come from the same code that the tests check.
 ```
 fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
 fleetd uninstall [--dry-run]
+fleetd purge [--dry-run] [--keep-models] [--yes]   # as root: remove fleetd and everything its recipes made
 fleetd fingerprint        # this machine's name and key fingerprint, to compare in Fleet
 fleetd audio-resume       # macOS, as root: resume the audio daemon the daemon stopped
 fleetd version
@@ -631,6 +632,12 @@ directories listed in `created-dirs` that are empty by then (the recipe roots on
 left files there), and on macOS the loader job (unloaded after the daemon), its queue and
 `/private/var/root/.fleetd-loader` with its binary and checked copies, and the user `_fleetd` if an older install created it. On macOS it first resumes the audio daemon if the daemon left it stopped
 (see [docs/audio.md](docs/audio.md)). The machine stays listed in Fleet until it is removed there.
+
+`purge` goes further than `uninstall`: it also stops and removes every recipe's units, files and
+accounts, so the machine is left as it was before fleetd. It prints its plan, asks for the
+machine's name unless `--yes` is given, never removes anything outside fleetd's own paths and the
+recipe names, and leaves an Ollama it did not install. Fleet can ask for it with
+`daemon.purge@1`. See [docs/purge.md](docs/purge.md).
 
 | | Linux | macOS |
 |---|---|---|

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/cmdrun"
+	"github.com/privatehosting-xyz/fleetd/internal/ledger"
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -56,6 +57,10 @@ type Config struct {
 	Root string
 	// LockPath is the file locked while an apply runs.
 	LockPath string
+	// Ledger records what a step is about to make (see internal/ledger): the recipe's own
+	// directories, an account before account.ensure makes it, a unit before unit.put writes it.
+	// A step whose entries cannot be recorded is not run. Nil records nothing.
+	Ledger func(entries ...ledger.Entry) error
 	// StepTimeout bounds one step; default 2 minutes. A file.fetch step gets more, from the sizes
 	// it declares (see stepTimeout).
 	StepTimeout time.Duration
@@ -405,6 +410,12 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeInterrupted}
 		}
 		e.at("step")
+		if e.cfg.Ledger != nil {
+			if err := e.cfg.Ledger(ledgerEntries(r.OS, r.Name, s)...); err != nil {
+				log.Warn("recipe stopped: the install ledger could not be written", "recipe", r.Name, "step", s.ID, "err", err)
+				return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeStateError}
+			}
+		}
 		if !e.supported() {
 			log.Warn("recipe stopped: the daemon is no longer in its sandbox", "recipe", r.Name, "step", s.ID)
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeUnsupported}

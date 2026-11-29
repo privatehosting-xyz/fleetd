@@ -105,6 +105,9 @@ milliseconds and milliseconds.
 elapsed_ms}`. `removed` is false when the server did not hold the model. Remove is not signed by
 the owner: it can only take away, never add.
 
+To take the models off a machine along with fleetd and everything else its recipes made, see
+`daemon.purge@1` in [purge.md](purge.md) (`keep_models` keeps the model files).
+
 Neither action takes a seq, and only one runs at a time on a machine; a second gets `busy` with
 `model_running`. That command is not remembered, so Fleet may send it again, with the same id or a
 new one, once the first has answered. They run beside recipes and chats, not in their place.
