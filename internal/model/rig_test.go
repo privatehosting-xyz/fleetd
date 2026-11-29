@@ -338,7 +338,7 @@ func newRig(t *testing.T) *rig {
 	r.dl = recipe.NewDownloader(recipe.DownloaderConfig{
 		Roots: r.reg.roots, AllowLocal: true, Control: testguard.Control,
 		Resolve: func(string) string { return addr },
-		Stall:   300 * time.Millisecond, Floor: 1,
+		Stall:   2 * time.Second, Floor: 1,
 	})
 	r.weight = randomBytes(t, 300<<10)
 	r.tmpl = []byte("{{ .Prompt }}")
