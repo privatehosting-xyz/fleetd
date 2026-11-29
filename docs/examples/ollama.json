@@ -1,0 +1,34 @@
+{
+  "format": 1,
+  "name": "ollama",
+  "class": "inference",
+  "os": "linux",
+  "arch": ["amd64"],
+  "version": 1,
+  "values": [],
+  "steps": [
+    {"id": "account", "action": "account.ensure",
+     "account": {"name": "fleet-ollama", "home": "/opt/fleet/ollama/data"}},
+    {"id": "fetch", "action": "file.fetch",
+     "fetch": {"url": "https://github.com/ollama/ollama/releases/download/v0.40.19/ollama-linux-amd64.tar.zst",
+               "sha256": "8eb99f9dd91c82f4c51a2c891415bfbdf07bd43f627d82514c47dfd613d2070f",
+               "size": 1649689331,
+               "path": "/opt/fleet/ollama/dl/ollama-linux-amd64.tar.zst",
+               "mode": "0644", "owner": "root",
+               "unpack": {"format": "tar.zst", "dir": "/opt/fleet/ollama/app",
+                          "max_entries": 100, "max_bytes": 2684354560}}},
+    {"id": "unit", "action": "unit.put",
+     "unit": {"name": "fleet-ollama.service", "description": "Ollama model server",
+              "user": "fleet-ollama",
+              "exec": ["/opt/fleet/ollama/app/bin/ollama", "serve"],
+              "environment": [
+                {"name": "OLLAMA_HOST", "value": "127.0.0.1:11434"},
+                {"name": "OLLAMA_MODELS", "value": "/opt/fleet/ollama/data/models"},
+                {"name": "HOME", "value": "/opt/fleet/ollama/data"}
+              ],
+              "restart": "on-failure", "credentials": [],
+              "data_dir": true, "network": "loopback"}},
+    {"id": "enable", "action": "unit.enable", "name": "fleet-ollama.service"},
+    {"id": "restart", "action": "unit.restart", "name": "fleet-ollama.service"}
+  ]
+}
