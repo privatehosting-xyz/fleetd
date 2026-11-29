@@ -32,7 +32,13 @@ import (
 var stateNames = []string{state.KeyFile, state.PendingFile, state.StateFile}
 
 // rootNames are the files only the root daemon writes, which must be root's already.
-var rootNames = []string{state.RecipeFile, state.RecipeLock}
+var rootNames = []string{state.RecipeFile, state.RecipeLock, state.ModelFile, state.ModelLock}
+
+// rootDirs are the folders only the root daemon makes: the model staging folder. Each must be a
+// real directory (not a link), root's, mode 0700. Its contents are left as they are: staged blobs
+// are checked again by the daemon before use (it opens them without following links), and a crash's
+// leftovers are removed at its start, so install neither reads nor changes anything inside it.
+var rootDirs = []string{state.ModelStaging}
 
 // maxStateFile caps a file migrateState copies; the daemon reads none larger.
 const maxStateFile = 16 << 10
@@ -133,11 +139,19 @@ func (o *Options) stateEntries(old int) ([]stateEntry, error) {
 		refuse := func(why string) error {
 			return fmt.Errorf("install: %s/%s %s; fleetd will not move a state directory it cannot account for, so move that away and run install again", p, name, why)
 		}
-		if !slices.Contains(stateNames, base) && !slices.Contains(rootNames, base) {
+		if !slices.Contains(stateNames, base) && !slices.Contains(rootNames, base) && !slices.Contains(rootDirs, base) {
 			return nil, refuse("is not a file fleetd writes")
 		}
 		if e.fi, err = os.Lstat(filepath.Join(full, name)); err != nil {
 			return nil, err
+		}
+		if slices.Contains(rootDirs, base) {
+			uid, _ := owner(e.fi)
+			if e.temp || e.fi.Mode()&fs.ModeSymlink != 0 || !e.fi.IsDir() || uid != o.trustedUID() || e.fi.Mode().Perm() != 0o700 {
+				return nil, refuse("is not a real directory owned by root with mode 0700, which only the root daemon makes")
+			}
+			out = append(out, e)
+			continue
 		}
 		if !e.fi.Mode().IsRegular() {
 			return nil, refuse("is not a regular file")
@@ -261,6 +275,13 @@ func (o *Options) migrateState() error {
 	}
 	for _, e := range entries {
 		if e.temp {
+			continue
+		}
+		if e.fi.IsDir() {
+			// Root's already (checked above); only its ACL is removed, nothing inside is touched.
+			if err := o.stripFileACL(full, e); err != nil {
+				return fmt.Errorf("install: removing the ACL of %s/%s: %w", l.StateDir, e.name, err)
+			}
 			continue
 		}
 		if uid, _ := owner(e.fi); uid == o.trustedUID() && e.fi.Mode().Perm() == 0o600 && linkCount(e.fi) == 1 {

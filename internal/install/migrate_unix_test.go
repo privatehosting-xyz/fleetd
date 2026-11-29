@@ -201,6 +201,27 @@ func TestUpgradeRefused(t *testing.T) {
 		"a directory": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			os.Mkdir(filepath.Join(dir, state.PendingFile), 0o700)
 		}, "not a regular file"},
+		"models as a link": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			os.Symlink("/etc", filepath.Join(dir, state.ModelStaging))
+		}, "not a real directory"},
+		"models as a file": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			os.WriteFile(filepath.Join(dir, state.ModelStaging), nil, 0o600)
+		}, "not a real directory"},
+		"models of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, state.ModelStaging)
+			os.Mkdir(p, 0o700)
+			w.give(t, p)
+		}, "not a real directory"},
+		"models of a wrong mode": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, state.ModelStaging)
+			os.Mkdir(p, 0o700)
+			os.Chmod(p, 0o755)
+		}, "not a real directory"},
+		"models list of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, state.ModelFile)
+			os.WriteFile(p, []byte("{}"), 0o600)
+			w.give(t, p)
+		}, "only the root daemon writes it"},
 		"recipe state of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			p := filepath.Join(dir, state.RecipeFile)
 			os.WriteFile(p, []byte("{}"), 0o600)
@@ -267,6 +288,42 @@ func TestUpgradeRefused(t *testing.T) {
 	}
 	if !w.owned(elsewhere) || len(h.ran) != 0 {
 		t.Fatalf("link followed: %q", h.commands())
+	}
+}
+
+// TestUpgradeKeepsModelState: the files and the staging folder the model engine makes at every
+// daemon start are accounted for: install upgrades, leaves the folder and what is staged in it as
+// they are, and can run again.
+func TestUpgradeKeepsModelState(t *testing.T) {
+	for _, l := range []Layout{Linux, Darwin} {
+		t.Run(l.OS, func(t *testing.T) {
+			_, o, out, w := oldInstall(t, l)
+			dir := filepath.Join(o.Root, l.StateDir)
+			os.WriteFile(filepath.Join(dir, state.ModelFile), []byte("{}"), 0o600)
+			os.WriteFile(filepath.Join(dir, state.ModelLock), nil, 0o600)
+			stg := filepath.Join(dir, state.ModelStaging)
+			if err := os.Mkdir(stg, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(filepath.Join(stg, "blob"), []byte("staged"), 0o600)
+			if err := Install(context.Background(), o); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if readFile(t, o.Root, filepath.Join(l.StateDir, state.ModelStaging, "blob")) != "staged" ||
+				readFile(t, o.Root, filepath.Join(l.StateDir, state.ModelFile)) != "{}" {
+				t.Fatal("model state changed")
+			}
+			if fi, err := os.Lstat(stg); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 || w.owned(stg) {
+				t.Fatalf("staging folder: %v", err)
+			}
+			if w.owned(dir) || w.owned(filepath.Join(dir, state.KeyFile)) {
+				t.Fatal("state not moved to root")
+			}
+			o.Source = bytes.NewReader([]byte("binary3"))
+			if err := Install(context.Background(), o); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
