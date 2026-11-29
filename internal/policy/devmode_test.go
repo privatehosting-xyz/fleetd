@@ -15,7 +15,12 @@ import (
 // no one else, with the file path in it.
 func devDir(t *testing.T) (top, path string) {
 	t.Helper()
-	top = t.TempDir()
+	// Resolved, since the working directory a relative path is taken against is (macOS keeps
+	// temporary files behind a /var symbolic link).
+	top, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(top, 0o755); err != nil {
 		t.Fatal(err)
 	}
