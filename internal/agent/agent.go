@@ -153,7 +153,7 @@ var (
 
 // actions lists Actions, recipe.apply@1 when this daemon applies recipes (as root under its
 // sandbox on Linux or macOS, with an owner key built in), inference.chat@1 when it runs chats and
-// model.fetch@1 and model.remove@1 when it loads models (on Linux, where it applies recipes). The server sends only what the
+// model.fetch@1 and model.remove@1 when it loads models (on Linux or macOS, where it applies recipes). The server sends only what the
 // hello lists, so an older daemon is never sent an action it does not know.
 func (c *Config) actions() []string {
 	out := append([]string(nil), Actions...)

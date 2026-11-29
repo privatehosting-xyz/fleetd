@@ -11,9 +11,11 @@ Two actions use the list:
   server over loopback and creates the model there.
 - `model.remove@1` deletes one model from the model server.
 
-Both need Linux with the full sandbox and an owner key built into the binary, the same as
-`recipe.apply` (see [recipes.md](recipes.md)). Elsewhere the daemon does not offer them and refuses
-them as `unsupported`.
+Both need Linux with the full sandbox, or macOS under its seatbelt sandbox, and an owner key built
+into the binary, the same as `recipe.apply` (see [recipes.md](recipes.md)). The macOS sandbox is
+weaker than the Linux one (see the README). On Linux the model server listens on loopback only; on macOS it does so when the recipe that
+installs it binds it there, which nothing enforces. On both it has no sign-in, so any local process can reach it. Elsewhere the daemon does not offer the actions and
+refuses them as `unsupported`. A list's `class` must be the machine's own class, `macos` on a Mac.
 
 ## Format
 
@@ -111,7 +113,7 @@ A **refusal** (`refused`) changes nothing on the machine, except that `over_tota
 
 | Word | Meaning |
 | --- | --- |
-| `unsupported` | This daemon does not load models (not Linux, or not the full sandbox). |
+| `unsupported` | This daemon does not load models (not Linux or macOS, or not the sandbox the platform needs). |
 | `no_owner_key` | The build has no owner key. |
 | `bad_args` | The args are malformed or too large, or the name or tag is not allowed. |
 | `bad_signature` | The signature does not check against an owner key in the `fleet-model-list` namespace. |
@@ -175,12 +177,20 @@ never to HTTP, the overall deadline above, and one fetch at a time. `Authorizati
 never sent on.
 
 So a flaw in the TLS or HTTP code that a hostile server could exploit runs as root in the daemon's
-sandbox, which holds the capability `CAP_CHOWN` and no other, `NoNewPrivileges`, the
+sandbox. On Linux that sandbox holds the capability `CAP_CHOWN` and no other, `NoNewPrivileges`, the
 `@system-service` system calls without `@privileged` and `@resources`, the address families
 `AF_INET`, `AF_INET6` and `AF_UNIX`, a read-only root file system with only the state directory,
 `/etc/fleet` and `/opt/fleet` writable, and systemd's private socket. From there it could read the
 machine key, change recipe files, drive systemd units and reach the network; it could not load a
-kernel module or write the rest of the file system. A separate unprivileged download account,
+kernel module or write the rest of the file system.
+
+**On macOS the sandbox is far weaker** (see "Weaker than Linux" in the README): a denylist of a few
+directories and no dropped privilege. A flaw there gives close to full root on the machine. It can
+write anywhere outside the denied directories, `/Library/LaunchDaemons` among them, so it can plant
+a job that launchd loads at the next boot outside any profile, and it can read other daemons'
+state and the keychains. The model list's signature, the host list and the pinned sizes and
+digests limit what a hostile server can ask for, but they do not contain a flaw in the download
+code. A separate unprivileged download account,
 which would hold none of that, is a planned follow-up: the download sits behind one small interface
 for it.
 
@@ -194,13 +204,18 @@ there fails with `io`.
 
 The blob upload, the create call, `/api/tags` and `/api/delete` go to `127.0.0.1:11434` only: the
 address is a constant, the transport refuses to dial anything else, no proxy is used and redirects
-are not followed. The model server itself never reaches the internet (its unit is loopback only),
-and the create call never names a model to pull.
+are not followed. The model server itself never reaches the internet on Linux, where its unit is loopback only. On
+macOS the unit a recipe makes gets no network limit (see the README), so nothing but the recipe's
+own content keeps the model server off the network there. The create call never names a model to
+pull.
 
 **Accepted risk:** the model server's API has no sign-in. Any process on the machine that can reach
 loopback can upload, create or delete models there, as it already can for chats. The daemon checks
 on each fetch that the model the server lists has the digest it recorded, and loads again when it
 does not, but it cannot stop a local process changing the server between fetches.
+
+On a Mac a local user could also take port 11434 before the model server starts, and then answer
+the daemon's uploads and calls in its place; the daemon cannot tell which process holds the port.
 
 ## State and crash safety
 
