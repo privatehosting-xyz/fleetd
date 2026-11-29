@@ -2,12 +2,13 @@
 //
 // launchd refuses to load a job for a caller in a sandbox, and the daemon runs under
 // seatbelt.DaemonProfile. The loader is a second launchd job, the same fleetd binary run as
-// "fleetd loader --launchd", as root and with no sandbox. It does one thing: for a unit a recipe
-// wrote, it loads, unloads or reloads the job in the system domain. It uses no network.
+// "fleetd loader --launchd", as root and with no sandbox. For a unit a recipe wrote, it loads,
+// unloads or reloads the job in the system domain; it is also the macOS update job (below). It
+// uses no network.
 //
 // Requests go through a queue directory only root can write (Queue, root's and mode 0700). The daemon writes a request to tmp/ and renames it into req/;
 // launchd starts the loader when req/ is not empty (QueueDirectories), and the loader exits once
-// it is empty, so nothing runs or polls while there is no work. For each request the loader
+// it is empty; launchd also starts it at load and every StartInterval seconds, for updates. For each request the loader
 // writes its answer to tmp/ and renames it into res/<id>, then removes req/<id>. A request is
 // an operation from a fixed set and a unit name, never a path or a command. Every operation can
 // be run again with the same result, so a loader killed at any point is started again by launchd
@@ -22,6 +23,15 @@
 // again from what it parsed, into a directory of root's (CopyDir) the daemon's profile denies it,
 // and loads that file. launchd so reads exactly what was checked, however the daemon changes the
 // file in /Library/LaunchDaemons meanwhile.
+//
+// The loader is also the macOS update job. An update request names no path and no unit: it runs
+// the updater (internal/updater) on the request the daemon left in the exchange directory, with
+// the same checks as on Linux, and with every directory opened without following a link at any
+// name of its path. The pending update and the installed sequence are kept in UpdateDir, in
+// root's home folder, so the daemon cannot forge them. Each time launchd starts the loader, at
+// least once a minute (StartInterval), it first commits or rolls back a pending update (Check).
+// The loader's own copy of fleetd is replaced with the new build only once the daemon running it
+// confirmed.
 package loader
 
 import (
@@ -53,8 +63,28 @@ const (
 	CopyDir = "/private/var/root/.fleetd-loader"
 	// Binary is the loader's own copy of fleetd, which the installer writes into CopyDir: the
 	// daemon can replace its own binary, but not this one, so it cannot change what the loader
-	// runs. The loader leaves it alone.
+	// runs. The updater replaces it with a build once that build is committed.
 	Binary = CopyDir + "/fleetd"
+	// BinaryMode is its mode.
+	BinaryMode = 0o500
+)
+
+// Where the loader runs the updater on macOS: install.Darwin agrees (its tests check). Every path
+// is the real one, without a link in it: /var and /etc are links on macOS, to /private/var and
+// /private/etc.
+const (
+	// ProgramDir holds the builds and current, which the daemon's job runs.
+	ProgramDir = "/usr/local/libexec/fleetd"
+	// UpdateDir holds the pending update, the installed sequence and the lock. It is in root's
+	// home folder, which seatbelt.DaemonProfile keeps the daemon out of.
+	UpdateDir = "/private/var/root/.fleetd-update"
+	// Exchange is the directory the daemon and the updater share, in the daemon's state directory.
+	Exchange = "/private/var/db/fleetd/update"
+	// DevelopmentFile is the development mode file, the daemon's.
+	DevelopmentFile = "/private/etc/fleetd/development-mode"
+	// StartInterval is how often, in seconds, launchd starts the loader with no request, to commit
+	// or roll back a pending update.
+	StartInterval = 60
 )
 
 // The rules the recipe package checks a macOS unit by (internal/recipe), checked again here, since
@@ -79,6 +109,8 @@ const (
 	OpLoad   = "load"   // load the job unless launchd has it
 	OpUnload = "unload" // unload the job and wait until launchd no longer has it
 	OpReload = "reload" // unload, then load
+	// OpUpdate runs the updater on the daemon's request in Exchange; it takes no unit.
+	OpUpdate = "update"
 )
 
 // The words the loader refuses a request with.
@@ -99,6 +131,7 @@ const (
 	RefuseProfile      = "plist_profile"
 	RefuseUser         = "plist_user"
 	RefuseEnv          = "plist_env"
+	RefuseNoUpdater    = "no_updater"
 	maxRequest         = 512
 	maxResponse        = 16 << 10
 	maxPlist           = 64 << 10
@@ -210,7 +243,8 @@ func UnitLabel(unit string) (string, bool) {
 }
 
 // parseRequest reads one request: an object with exactly op and unit, and nothing after it. It
-// returns the job's label, or the word it is refused with.
+// returns the job's label, or the word it is refused with. An update takes no unit: it has none,
+// or an empty one.
 func parseRequest(b []byte) (Request, string, string) {
 	var r Request
 	if len(b) > maxRequest {
@@ -223,6 +257,11 @@ func parseRequest(b []byte) (Request, string, string) {
 	}
 	switch r.Op {
 	case OpLoad, OpUnload, OpReload:
+	case OpUpdate:
+		if r.Unit != "" {
+			return r, "", RefuseRequest
+		}
+		return r, "", ""
 	default:
 		return r, "", RefuseRequest
 	}

@@ -21,11 +21,22 @@ func TestProfile(t *testing.T) {
 		if !strings.Contains(p, `(regex #"^/dev/r?disk[0-9]")`) {
 			t.Errorf("%s: raw disks not denied", name)
 		}
+		// Written by neither: the policy directory, and what cron, at and periodic run as root.
+		for _, w := range append(append([]string{}, WriteDenied...), Queues...) {
+			if !strings.Contains(p, `(subpath "`+w+`")`) {
+				t.Errorf("%s: %s writable", name, w)
+			}
+		}
 		if strings.Count(p, "(") != strings.Count(p, ")") || strings.Count(p, `"`)%2 != 0 {
 			t.Fatalf("%s: unbalanced", name)
 		}
 	}
 	// The daemon runs launchctl itself; only services are kept from it and from launchd jobs.
+	// Only written, never read, is denied there: the daemon reads its policy and the development
+	// mode file.
+	if !strings.Contains(DaemonProfile, `(deny file-write* (subpath "/private/etc/fleetd")`) {
+		t.Fatalf("daemon profile: %s", DaemonProfile)
+	}
 	if strings.Contains(DaemonProfile, "job-creation") || strings.Contains(DaemonProfile, "process-exec") {
 		t.Fatal("daemon profile keeps the daemon from launchctl")
 	}

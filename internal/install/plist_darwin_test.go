@@ -62,6 +62,8 @@ func TestLoaderPlistLints(t *testing.T) {
 		"ProgramArguments.0": Darwin.LoaderBinary,
 		"ProgramArguments.1": "loader",
 		"QueueDirectories.0": Darwin.LoaderQueue + "/req",
+		"StartInterval":      "60",
+		"RunAtLoad":          "true",
 	} {
 		out, err := exec.Command(plutilPath, "-extract", key, "raw", "-o", "-", p).Output()
 		if got := strings.TrimSuffix(string(out), "\n"); err != nil || got != want {

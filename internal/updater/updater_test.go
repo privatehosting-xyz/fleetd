@@ -10,11 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/privatehosting-xyz/fleetd/internal/policy"
 )
 
 const testPlatform = "linux/amd64"
@@ -41,14 +44,27 @@ type rig struct {
 	onStep func(step string)
 	// restartErr is what restarting the daemon returns.
 	restartErr error
-	// devFile, when set, is the development mode file the updater reads itself, checked as the
-	// update job checks it (owned by this user, in directories up to dir), instead of dev.
+	// devFile, when set, is the development mode file the updater reads itself, through
+	// policy.DevelopmentMode as the update job does, instead of dev.
 	devFile string
+	// fault, when set, fails a step for real (see Updater.fault).
+	fault func(step string) error
+	// loaderSelf keeps the self copy in its own directory, mode 0500, as the macOS loader does.
+	loaderSelf bool
+	// noFollow opens the directories by walking their paths (Config.NoFollow).
+	noFollow bool
+	// signedOnly is Config.SelfSignedOnly; signed makes the signature check pass, as a manifest
+	// signed by the owner will.
+	signedOnly, signed bool
 }
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	dir := t.TempDir()
+	// Without links in it, for NoFollow: on macOS the temporary directory is under /var, a link.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := &rig{t: t, dir: dir, now: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC), dev: true}
 	r.paths = Paths{
 		Programs: filepath.Join(dir, "programs"),
@@ -65,11 +81,19 @@ func newRig(t *testing.T) *rig {
 }
 
 func (r *rig) updater() *Updater {
+	paths := r.paths
+	var selfMode fs.FileMode
+	if r.loaderSelf {
+		paths.Self, selfMode = r.loaderDir(), 0o500
+	}
 	u, err := New(Config{
-		Paths:    r.paths,
-		Platform: testPlatform,
-		UID:      os.Getuid(),
-		SelfCopy: true,
+		Paths:          paths,
+		SelfMode:       selfMode,
+		NoFollow:       r.noFollow,
+		SelfSignedOnly: r.signedOnly,
+		Platform:       testPlatform,
+		UID:            os.Getuid(),
+		SelfCopy:       true,
 		Restart: func(context.Context) error {
 			if r.restartErr != nil {
 				return r.restartErr
@@ -84,11 +108,19 @@ func (r *rig) updater() *Updater {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	u.development = func() bool { return r.dev }
+	u.devCheck = func(string) (bool, error) { return r.dev, nil }
+	u.cfg.DevelopmentFile = "development-mode"
 	if r.devFile != "" {
 		u.cfg.DevelopmentFile = r.devFile
-		u.development, u.developmentTop = nil, r.dir
+		u.devCheck = policy.DevelopmentMode
 	}
+	u.sigCheck = func(Manifest) error {
+		if r.signed {
+			return nil
+		}
+		return Unsigned
+	}
+	u.fault = r.fault
 	u.at = func(step string) error {
 		r.steps = append(r.steps, step)
 		if r.onStep != nil {
@@ -208,8 +240,21 @@ func (r *rig) record() record {
 	return rec
 }
 
+// loaderDir is the loader's own directory, made the first time.
+func (r *rig) loaderDir() string {
+	d := filepath.Join(r.dir, "loader")
+	if err := os.Mkdir(d, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		r.t.Fatal(err)
+	}
+	return d
+}
+
 func (r *rig) self() string {
-	b, err := os.ReadFile(filepath.Join(r.paths.Programs, SelfDir, Program))
+	p := filepath.Join(r.paths.Programs, SelfDir, Program)
+	if r.loaderSelf {
+		p = filepath.Join(r.loaderDir(), Program)
+	}
+	b, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return ""
 	}
@@ -959,40 +1004,52 @@ func TestForceKeepsSequence(t *testing.T) {
 	}
 }
 
-// TestDevelopmentFile reads the development mode file as the update job does, through the
-// updater's own check, not an override: only a regular file of the trusted owner, writable by no
-// one else, with one link and not a link itself, turns unsigned requests on.
+// TestDevelopmentFile: the updater reads the development mode file itself, at the path it was
+// configured with, through policy.DevelopmentMode (whose tests check the file itself); a check
+// that fails is off, and no path is off without a check.
 func TestDevelopmentFile(t *testing.T) {
 	for _, c := range []struct {
 		name string
-		make func(path string)
+		path string
 		on   bool
+		err  error
+		want bool
 	}{
-		{"absent", func(string) {}, false},
-		{"present", func(p string) { os.WriteFile(p, nil, 0o600) }, true},
-		{"writable by others", func(p string) { os.WriteFile(p, nil, 0o600); os.Chmod(p, 0o666) }, false},
-		{"a link", func(p string) { os.WriteFile(p+".real", nil, 0o600); os.Symlink(p+".real", p) }, false},
-		{"a hard link", func(p string) { os.WriteFile(p, nil, 0o600); os.Link(p, p+".other") }, false},
-		{"a directory", func(p string) { os.Mkdir(p, 0o700) }, false},
+		{"on", "/etc/fleetd/development-mode", true, nil, true},
+		{"off", "/etc/fleetd/development-mode", false, nil, false},
+		{"fails a check", "/etc/fleetd/development-mode", true, errors.New("not root's"), false},
+		{"no path", "", true, nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			r := newRig(t)
-			r.dev = false
-			r.devFile = filepath.Join(r.dir, "development-mode")
-			c.make(r.devFile)
-			r.install(buildA)
-			r.ask(buildB, 2)
-			r.mustRun()
-			res := r.result()
-			if c.on != (res.Outcome == OutcomePending) || (!c.on && res.Reason != string(Unsigned)) {
-				t.Fatalf("result %+v", res)
+			u, err := New(Config{Paths: Paths{Programs: "p", Update: "u", DevelopmentFile: c.path}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var asked []string
+			u.devCheck = func(p string) (bool, error) { asked = append(asked, p); return c.on, c.err }
+			if got := u.developmentMode(); got != c.want {
+				t.Fatalf("development mode %v", got)
+			}
+			if c.path == "" && len(asked) != 0 || c.path != "" && !slices.Equal(asked, []string{c.path}) {
+				t.Fatalf("checked %q", asked)
 			}
 		})
 	}
-	if os.Getuid() != 0 {
-		// The owner check itself is policy's (see its tests): a file of this user stands for
-		// root's here, and no other user's file can be made without root.
-		t.Log("a file of another owner is not tried: not root")
+	// By default the check is the daemon's own.
+	u, _ := New(Config{Paths: Paths{Programs: "p", Update: "u"}})
+	if reflect.ValueOf(u.devCheck).Pointer() != reflect.ValueOf(policy.DevelopmentMode).Pointer() {
+		t.Fatal("the default check is not policy.DevelopmentMode")
+	}
+	// A file of this user, not root, is off through the real check.
+	r := newRig(t)
+	r.dev = false
+	r.devFile = filepath.Join(r.dir, "development-mode")
+	os.WriteFile(r.devFile, nil, 0o600)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	if res := r.result(); os.Getuid() != 0 && (res.Outcome != OutcomeRefused || res.Reason != string(Unsigned)) {
+		t.Fatalf("result %+v", res)
 	}
 }
 
@@ -1094,5 +1151,268 @@ func TestRestartFailsAfterSwitch(t *testing.T) {
 	r.mustRun()
 	if r.result().Outcome != OutcomeCommitted {
 		t.Fatalf("result %+v", r.result())
+	}
+}
+
+// TestSwitchFails: when current cannot be changed after the marker is written, the result says
+// so truthfully: current still names the old build and nothing is pending. A failure after
+// current was changed leaves the update pending, for the next run to finish.
+func TestSwitchFails(t *testing.T) {
+	broken := errors.New("disk on fire")
+	t.Run("before the rename", func(t *testing.T) {
+		r := newRig(t)
+		r.install(buildA)
+		r.ask(buildB, 2)
+		r.fault = func(step string) error {
+			if step == "apply: link made" {
+				return broken
+			}
+			return nil
+		}
+		if err := r.run(); !errors.Is(err, broken) {
+			t.Fatalf("run: %v", err)
+		}
+		r.fault = nil
+		res := r.result()
+		if res.Outcome != OutcomeInterrupted || res.From != SHA256(buildA) || res.To != SHA256(buildB) {
+			t.Fatalf("result %+v", res)
+		}
+		if _, ok := r.pending(); ok || r.current() != SHA256(buildA) || r.restarts != 0 {
+			t.Fatalf("pending or switched: current %s, restarts %d", r.current(), r.restarts)
+		}
+		// The link left is swept, and the build may be asked for again.
+		r.ask(buildB, 2)
+		r.mustRun()
+		if res := r.result(); res.Outcome != OutcomePending || r.current() != SHA256(buildB) {
+			t.Fatalf("result %+v", res)
+		}
+		r.noTemps()
+	})
+	t.Run("after the rename", func(t *testing.T) {
+		r := newRig(t)
+		r.install(buildA)
+		r.ask(buildB, 2)
+		r.fault = func(step string) error {
+			if step == "apply: renamed" {
+				return broken
+			}
+			return nil
+		}
+		if err := r.run(); !errors.Is(err, broken) {
+			t.Fatalf("run: %v", err)
+		}
+		r.fault = nil
+		if res := r.result(); res.Outcome != OutcomePending || res.Reason != "unfinished" {
+			t.Fatalf("result %+v", res)
+		}
+		if p, ok := r.pending(); !ok || p.Phase != phaseSwitching || r.current() != SHA256(buildB) {
+			t.Fatalf("marker %+v %v", p, ok)
+		}
+		r.mustRun()
+		if p, ok := r.pending(); !ok || p.Phase != phaseStarted || r.restarts != 1 {
+			t.Fatalf("not restarted: %+v", p)
+		}
+	})
+}
+
+// TestCheck: Check moves a pending update on as Run does, but never takes a request.
+func TestCheck(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	if err := r.updater().Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.current() != SHA256(buildA) || !r.exists(filepath.Join(r.paths.Exchange, RequestFile)) {
+		t.Fatal("Check took the request")
+	}
+	r.mustRun()
+	r.confirm(buildB)
+	if err := r.updater().Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.result().Outcome != OutcomeCommitted || r.self() != SHA256(buildB) {
+		t.Fatalf("not committed: %+v", r.result())
+	}
+	r.ask(buildC, 3)
+	r.mustRun()
+	r.now = r.now.Add(time.Hour)
+	if err := r.updater().Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.result().Outcome != OutcomeRolledBack || r.current() != SHA256(buildB) {
+		t.Fatalf("not rolled back: %+v", r.result())
+	}
+}
+
+// TestLoaderSelfCopy: with the self copy in its own directory, as the macOS loader keeps it, the
+// copy is replaced only when the new build confirms, with its own mode, and never by a build that
+// does not; the directory's other files are left alone.
+func TestLoaderSelfCopy(t *testing.T) {
+	r := newRig(t)
+	r.loaderSelf, r.noFollow, r.signedOnly, r.signed = true, true, true, true
+	other := filepath.Join(r.loaderDir(), ".xyz.privatehosting.fleet-x.tmp-1")
+	os.WriteFile(other, nil, 0o600)
+	r.install(buildA)
+	fi, err := os.Stat(filepath.Join(r.loaderDir(), Program))
+	if err != nil || fi.Mode().Perm() != 0o500 || r.self() != SHA256(buildA) {
+		t.Fatalf("the copy: %v %v", fi, err)
+	}
+	r.ask(buildB, 2)
+	r.mustRun()
+	if r.self() != SHA256(buildA) {
+		t.Fatal("replaced before the confirmation")
+	}
+	r.now = r.now.Add(time.Hour)
+	r.mustRun()
+	if r.self() != SHA256(buildA) || r.current() != SHA256(buildA) {
+		t.Fatal("a build rolled back replaced the copy")
+	}
+	r.ask(buildC, 3)
+	r.mustRun()
+	r.confirm(buildC)
+	r.mustRun()
+	if r.self() != SHA256(buildC) {
+		t.Fatal("not replaced at the commit")
+	}
+	if !r.exists(other) {
+		t.Fatal("removed a file that is not the updater's")
+	}
+}
+
+// TestLoaderSelfUnsigned: with SelfSignedOnly, a build taken unsigned in development mode is
+// committed and runs as the daemon, but the update job keeps the copy install wrote; so does a
+// marker from before markers said whether the build was signed. A signed build, outside
+// development mode too, replaces the copy.
+func TestLoaderSelfUnsigned(t *testing.T) {
+	r := newRig(t)
+	r.loaderSelf, r.noFollow, r.signedOnly = true, true, true
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	if p, ok := r.pending(); !ok || p.Signed {
+		t.Fatalf("marker %+v %v", p, ok)
+	}
+	r.confirm(buildB)
+	r.mustRun()
+	if res := r.result(); res.Outcome != OutcomeCommitted || r.current() != SHA256(buildB) || r.self() != SHA256(buildA) {
+		t.Fatalf("%+v, current %s, self %s", res, r.current(), r.self())
+	}
+	// A signed request whose marker lost the field, as an older updater wrote it.
+	r.signed = true
+	r.ask(buildC, 3)
+	r.mustRun()
+	b, _ := os.ReadFile(filepath.Join(r.paths.Update, pendingFile))
+	old := strings.Replace(string(b), `"signed":true,`, "", 1)
+	old = strings.Replace(old, `,"signed":true`, "", 1)
+	if old == string(b) {
+		t.Fatalf("marker %s has no signed field", b)
+	}
+	os.WriteFile(filepath.Join(r.paths.Update, pendingFile), []byte(old), 0o600)
+	r.confirm(buildC)
+	r.mustRun()
+	if r.current() != SHA256(buildC) || r.self() != SHA256(buildA) {
+		t.Fatal("an old marker replaced the copy")
+	}
+	// Signed, and development mode off: taken, and the copy follows at the commit.
+	r.dev = false
+	r.ask(buildB, 4)
+	r.mustRun()
+	r.confirm(buildB)
+	r.mustRun()
+	if r.current() != SHA256(buildB) || r.self() != SHA256(buildB) {
+		t.Fatalf("current %s, self %s", r.current(), r.self())
+	}
+	// Unsigned with development mode off is refused, as before.
+	r.signed = false
+	r.ask(buildC, 5)
+	r.mustRun()
+	if res := r.result(); res.Outcome != OutcomeRefused || res.Reason != string(Unsigned) {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// TestSelfUnsignedLinux: without SelfSignedOnly (Linux) an unsigned commit replaces the copy, as
+// before.
+func TestSelfUnsignedLinux(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	r.confirm(buildB)
+	r.mustRun()
+	if r.self() != SHA256(buildB) {
+		t.Fatal("not replaced")
+	}
+}
+
+func TestKillDuringLoaderUnsignedCommit(t *testing.T) {
+	mac := func(r *rig) { r.loaderSelf, r.noFollow, r.signedOnly = true, true, true }
+	killAt(t,
+		func(r *rig) { mac(r); r.install(buildA); r.ask(buildB, 3); r.mustRun(); r.confirm(buildB) },
+		func(r *rig) error { return r.run() },
+		func(r *rig) {
+			r.mustRun()
+			if r.current() != SHA256(buildB) || r.self() != SHA256(buildA) {
+				r.t.Fatal("not committed to B with the copy kept")
+			}
+		},
+		buildA, buildB)
+}
+
+func TestKillDuringLoaderCommit(t *testing.T) {
+	mac := func(r *rig) { r.loaderSelf, r.noFollow, r.signedOnly, r.signed = true, true, true, true }
+	killAt(t,
+		func(r *rig) { mac(r); r.install(buildA); r.ask(buildB, 3); r.mustRun(); r.confirm(buildB) },
+		func(r *rig) error { return r.run() },
+		func(r *rig) {
+			r.mustRun()
+			if r.current() != SHA256(buildB) || r.self() != SHA256(buildB) {
+				r.t.Fatal("not committed to B")
+			}
+		},
+		buildA, buildB)
+}
+
+// TestNoFollow: with NoFollow, a link anywhere in a directory's path is refused, not only at its
+// last name; without it a link above the last name is followed, as on Linux.
+func TestNoFollow(t *testing.T) {
+	r := newRig(t)
+	r.noFollow = true
+	r.install(buildA)
+	// The update directory, reached through a link in a name above it.
+	os.Mkdir(filepath.Join(r.dir, "up.real"), 0o755)
+	if err := os.Rename(r.paths.Update, filepath.Join(r.dir, "up.real", "dir")); err != nil {
+		t.Fatal(err)
+	}
+	os.Symlink(filepath.Join(r.dir, "up.real"), filepath.Join(r.dir, "up"))
+	r.paths.Update = filepath.Join(r.dir, "up", "dir")
+	if err := r.run(); err == nil || !strings.Contains(err.Error(), "link") {
+		t.Fatalf("a link above the update directory was followed: %v", err)
+	}
+	r.noFollow = false
+	r.mustRun()
+	for _, p := range []string{"relative", "/a/../b", "/"} {
+		if _, err := openDirNoFollow(p, os.Getuid(), false); err == nil {
+			t.Errorf("%q opened", p)
+		}
+	}
+}
+
+// TestNoFollowLast: a link at the last name is refused too, where it points to a directory that
+// would pass every other check.
+func TestNoFollowLast(t *testing.T) {
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	a := filepath.Join(dir, "a")
+	os.Mkdir(filepath.Join(dir, "b"), 0o700)
+	os.Chmod(filepath.Join(dir, "b"), 0o700)
+	if r, err := openDirNoFollow(filepath.Join(dir, "b"), os.Getuid(), true); err != nil {
+		t.Fatal(err)
+	} else {
+		r.Close()
+	}
+	os.Symlink(filepath.Join(dir, "b"), a)
+	if _, err := openDirNoFollow(a, os.Getuid(), true); err == nil {
+		t.Fatal("a link opened")
 	}
 }

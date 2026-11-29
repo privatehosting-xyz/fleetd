@@ -40,15 +40,19 @@ type Layout struct {
 	// OldBinary is where older installs put the binary, removed once the service manager runs Binary.
 	OldBinary string
 	// UpdateDir is the updater's own: the pending update, the installed sequence and the refused
-	// builds. Root's and 0700, and outside the daemon's sandbox on Linux.
-	UpdateDir  string
-	PolicyDir  string
-	PolicyFile string
-	StateDir   string
-	LogDir     string // macOS only
-	Service    string // unit file or plist
-	Label      string // systemd unit name or launchd label
-	NewsysConf string // macOS log rotation
+	// builds. Root's and 0700, and outside the daemon's sandbox: on macOS it is in root's home
+	// folder, which the daemon's profile denies it. OldUpdateDir is where older macOS installs
+	// kept it, where the daemon could write; install removes it without following a link (see
+	// removeNoFollow), so it is the real path, without the link /var.
+	UpdateDir    string
+	OldUpdateDir string
+	PolicyDir    string
+	PolicyFile   string
+	StateDir     string
+	LogDir       string // macOS only
+	Service      string // unit file or plist
+	Label        string // systemd unit name or launchd label
+	NewsysConf   string // macOS log rotation
 	// The macOS loader job (see internal/loader and LoaderPlist): its label and property list,
 	// its request queue, where it keeps the copies it loads, and its own copy of the binary,
 	// which is in that directory too.
@@ -87,7 +91,7 @@ var Darwin = Layout{
 	OS: "darwin", User: "root", OldUser: "_fleetd",
 	ProgramDir: "/usr/local/libexec/fleetd", Binary: "/usr/local/libexec/fleetd/current/fleetd",
 	OldBinary: "/usr/local/libexec/fleetd/fleetd",
-	UpdateDir: "/var/db/fleetd-update",
+	UpdateDir: loader.UpdateDir, OldUpdateDir: "/private/var/db/fleetd-update",
 	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
 	StateDir: "/var/db/fleetd",
 	LogDir:   "/var/log/fleetd",
@@ -346,6 +350,56 @@ func (o *Options) remove(p string) error {
 	return nil
 }
 
+// removeNoFollow removes p, and all in it, in a directory the daemon may be able to write: each
+// directory on the way is opened from / one name at a time, and a link at any of them stops it
+// with an error, so it never removes what a link points to. A link at p itself is removed as a
+// link. p is a clean absolute path; nothing there is fine.
+func (o *Options) removeNoFollow(p string) error {
+	o.say("  rm    %s", p)
+	if o.DryRun {
+		return nil
+	}
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+		return fmt.Errorf("install: %s is not a clean absolute path", p)
+	}
+	r, err := os.OpenRoot(o.path("/"))
+	if err != nil {
+		return err
+	}
+	names := strings.Split(p[1:], "/")
+	for _, n := range names[:len(names)-1] {
+		fi, err := r.Lstat(n)
+		if errors.Is(err, fs.ErrNotExist) {
+			r.Close()
+			return nil
+		}
+		if err != nil {
+			r.Close()
+			return err
+		}
+		if !fi.IsDir() {
+			r.Close()
+			return fmt.Errorf("install: not removing %s: %s on the way is a link or not a directory", p, n)
+		}
+		next, err := r.OpenRoot(n)
+		r.Close()
+		if err != nil {
+			return err
+		}
+		nfi, err := next.Stat(".")
+		if err != nil || !os.SameFile(fi, nfi) {
+			next.Close()
+			return fmt.Errorf("install: not removing %s: %s changed while it was opened", p, n)
+		}
+		r = next
+	}
+	defer r.Close()
+	if err := r.RemoveAll(names[len(names)-1]); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // PolicyJSON builds the policy file for these options.
 func PolicyJSON(code proto.Code, mounts, services []string) ([]byte, error) {
 	if mounts == nil {
@@ -506,13 +560,18 @@ func (o *Options) writeBinary(ctx context.Context, src []byte) error {
 	if err := o.mkdir(o.Layout.ProgramDir, 0o755, "root"); err != nil {
 		return err
 	}
-	if err := o.mkdir(o.Layout.UpdateDir, 0o700, "root"); err != nil {
+	if err := o.mkdirUpdate(); err != nil {
 		return err
 	}
 	if err := o.installBuild(ctx, src); err != nil {
 		return err
 	}
 	if o.Layout.OS == "darwin" {
+		// What older installs kept where the daemon could write is not carried over: the build
+		// just installed is the one that runs, and its sequence starts the record again.
+		if err := o.removeNoFollow(o.Layout.OldUpdateDir); err != nil {
+			return err
+		}
 		return o.writeLoaderBinary(src)
 	}
 	if o.Layout.OS != "linux" {
@@ -530,6 +589,22 @@ func (o *Options) writeBinary(ctx context.Context, src []byte) error {
 		}
 	}
 	return nil
+}
+
+// mkdirUpdate makes UpdateDir, root's and 0700: on macOS in root's home folder (see
+// mkdirRootHome), checked not to be a link.
+func (o *Options) mkdirUpdate() error {
+	l := o.Layout
+	if l.OS != "darwin" {
+		return o.mkdir(l.UpdateDir, 0o700, "root")
+	}
+	if err := o.mkdirRootHome(l.UpdateDir); err != nil {
+		return err
+	}
+	if o.DryRun {
+		return nil
+	}
+	return o.checkPrivate(l.UpdateDir)
 }
 
 // writeLoaderBinary writes the loader's own copy of the binary into LoaderCopies, root's and
@@ -780,7 +855,7 @@ func Uninstall(ctx context.Context, o Options) error {
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.Label}, MayFail: true})
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.LoaderLabel}, MayFail: true})
 		errs = append(errs, o.remove(l.Service), o.remove(l.LoaderService), o.remove(l.LoaderQueue), o.remove(l.LoaderCopies),
-			o.remove(l.ProgramDir), o.remove(l.UpdateDir), o.remove(l.LogDir), o.remove(l.NewsysConf))
+			o.remove(l.ProgramDir), o.remove(l.UpdateDir), o.removeNoFollow(l.OldUpdateDir), o.remove(l.LogDir), o.remove(l.NewsysConf))
 	}
 	errs = append(errs, o.remove(l.StateDir), o.remove(l.PolicyDir))
 	// Then the directories install made above those, only if nothing else is in them now.
@@ -1009,7 +1084,8 @@ func ParseSystemctlShow(out []byte) map[string]string {
 }
 
 // startLoader writes the loader job and its queue and loads it, before the daemon that uses it.
-// launchd starts it only when a request is in the queue. bootout first so an install that stopped
+// launchd starts it when a request is in the queue, and at load and every StartInterval seconds
+// to finish a pending update. bootout first so an install that stopped
 // part way, or an upgrade, loads the new plist; it fails when nothing is loaded.
 func (o *Options) startLoader(ctx context.Context) error {
 	l := o.Layout
@@ -1124,9 +1200,10 @@ func LaunchdPlist(l Layout) string {
 }
 
 // LoaderPlist returns the loader job's property list. It runs its own copy of the binary
-// (LoaderBinary, where the daemon cannot write) as root (no UserName) with no sandbox, since launchd loads no job for a caller in one, and only while its
+// (LoaderBinary, where the daemon cannot write) as root (no UserName) with no sandbox, since launchd loads no job for a caller in one, while its
 // request queue is not empty (QueueDirectories): it exits once the queue is empty, and launchd
-// starts it again for the next request.
+// starts it again for the next request. launchd also starts it when it is loaded (RunAtLoad, at
+// boot too) and every StartInterval seconds, to commit or roll back a pending update.
 func LoaderPlist(l Layout) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1144,6 +1221,10 @@ func LoaderPlist(l Layout) string {
 	<array>
 		<string>%[3]s/req</string>
 	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>%[5]d</integer>
 	<key>ThrottleInterval</key>
 	<integer>1</integer>
 	<key>Umask</key>
@@ -1161,7 +1242,7 @@ func LoaderPlist(l Layout) string {
 	</dict>
 </dict>
 </plist>
-`, l.LoaderLabel, l.LoaderBinary, l.LoaderQueue, l.LogDir)
+`, l.LoaderLabel, l.LoaderBinary, l.LoaderQueue, l.LogDir, loader.StartInterval)
 }
 
 // xmlEscape escapes the five characters XML gives meaning to.

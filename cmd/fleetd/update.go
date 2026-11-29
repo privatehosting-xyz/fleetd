@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -86,7 +87,8 @@ func runTool(ctx context.Context, argv ...string) error {
 
 // updateHooks are the daemon's side of updates: at start it logs the update job's last result,
 // and once it has reached Fleet it confirms the build it runs, so a pending update of it is
-// committed. Only Linux has the update job; elsewhere they do nothing.
+// committed. The update job is fleetd-update.service on Linux and the loader on macOS; elsewhere
+// the hooks do nothing.
 type updateHooks struct {
 	log      *slog.Logger
 	exchange string
@@ -96,7 +98,7 @@ type updateHooks struct {
 }
 
 func (e *env) updateHooks(log *slog.Logger) *updateHooks {
-	if e.goos != "linux" {
+	if e.goos != "linux" && e.goos != "darwin" {
 		return nil
 	}
 	l, err := e.layout()
@@ -104,6 +106,13 @@ func (e *env) updateHooks(log *slog.Logger) *updateHooks {
 		return nil
 	}
 	h := &updateHooks{log: log, exchange: l.Exchange(), self: func() (string, error) { return "/proc/self/exe", nil }}
+	if e.goos == "darwin" {
+		// macOS has no /proc. The path the daemon was started by goes through the link current,
+		// which an update may point elsewhere while it runs; it is resolved now, at start, to the
+		// build this daemon runs.
+		p, err := executable()
+		h.self = func() (string, error) { return p, err }
+	}
 	if e.updateExchange != "" {
 		h.exchange = e.updateExchange
 	}
@@ -111,6 +120,15 @@ func (e *env) updateHooks(log *slog.Logger) *updateHooks {
 		h.self = e.selfPath
 	}
 	return h
+}
+
+// executable returns the running binary's path with every link in it resolved.
+func executable() (string, error) {
+	p, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(p)
 }
 
 // logLast logs the update job's last result, if there is one.

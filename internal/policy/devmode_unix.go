@@ -17,13 +17,6 @@ import (
 // the fixed path in install.Layout, never from a flag, the environment or the server.
 func DevelopmentMode(path string) (bool, error) { return developmentMode(path, 0, "/") }
 
-// DevelopmentModeOwnedBy is DevelopmentMode with the owner it requires and the highest directory
-// it checks, for a caller that is given its trusted owner (the updater, whose tests do not run as
-// root). With owner 0 and top "/" it is DevelopmentMode.
-func DevelopmentModeOwnedBy(path string, owner uint32, top string) (bool, error) {
-	return developmentMode(path, owner, top)
-}
-
 // developmentMode is DevelopmentMode with the owner it requires and the highest directory it
 // checks, so tests can use their own files.
 func developmentMode(path string, owner uint32, top string) (bool, error) {

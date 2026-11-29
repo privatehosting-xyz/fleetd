@@ -461,6 +461,12 @@ func TestInstallDarwin(t *testing.T) {
 		perm(t, o.Root, Darwin.LoaderCopies) != 0o700 || perm(t, o.Root, filepath.Dir(Darwin.LoaderCopies)) != 0o750 {
 		t.Fatal("loader binary")
 	}
+	// The updater's own directory is in root's home folder too, and the exchange the daemon and
+	// the loader share is in the state directory; both root's alone.
+	if perm(t, o.Root, Darwin.UpdateDir) != 0o700 || perm(t, o.Root, Darwin.Exchange()) != 0o700 ||
+		filepath.Dir(Darwin.UpdateDir) != filepath.Dir(Darwin.LoaderCopies) {
+		t.Fatal("update directories")
+	}
 	// The loader's queue: root's, 0700, all the way down.
 	for _, d := range []string{"", "/req", "/res", "/tmp"} {
 		if fi, err := os.Lstat(filepath.Join(o.Root, Darwin.LoaderQueue+d)); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
@@ -869,8 +875,8 @@ func TestLaunchdPlist(t *testing.T) {
 }
 
 // TestLoaderPlist: the loader runs the installed binary as root, with no sandbox (launchd loads no
-// job for a sandboxed caller), only while its queue has a request, and the daemon's plist stays
-// sandboxed.
+// job for a sandboxed caller), while its queue has a request and once a minute for the pending
+// update, and the daemon's plist stays sandboxed.
 func TestLoaderPlist(t *testing.T) {
 	p := LoaderPlist(Darwin)
 	d := xml.NewDecoder(strings.NewReader(p))
@@ -887,12 +893,13 @@ func TestLoaderPlist(t *testing.T) {
 	for _, want := range []string{"<string>xyz.privatehosting.fleetd-loader</string>",
 		"<string>/private/var/root/.fleetd-loader/fleetd</string>\n\t\t<string>loader</string>\n\t\t<string>--launchd</string>",
 		"<key>QueueDirectories</key>\n\t<array>\n\t\t<string>/var/db/fleetd-loader/req</string>", "/var/log/fleetd/loader.log",
-		"<key>Umask</key>\n\t<integer>63</integer>"} {
+		"<key>Umask</key>\n\t<integer>63</integer>", "<key>RunAtLoad</key>\n\t<true/>",
+		"<key>StartInterval</key>\n\t<integer>60</integer>"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("loader plist lacks %q", want)
 		}
 	}
-	for _, no := range []string{"UserName", "GroupName", "sandbox-exec", "RunAtLoad", "KeepAlive", "Sockets"} {
+	for _, no := range []string{"UserName", "GroupName", "sandbox-exec", "KeepAlive", "Sockets"} {
 		if strings.Contains(p, no) {
 			t.Errorf("loader plist has %q", no)
 		}
@@ -905,6 +912,12 @@ func TestLoaderPlist(t *testing.T) {
 		Darwin.LoaderCopies != loader.CopyDir || Darwin.Label != loader.DaemonLabel || filepath.Dir(Darwin.Service) != loader.JobDir {
 		t.Errorf("layout %+v and loader disagree", Darwin)
 	}
+	// And on where the loader runs the updater: the same paths, but without the links /var and
+	// /etc are on macOS.
+	if Darwin.ProgramDir != loader.ProgramDir || Darwin.UpdateDir != loader.UpdateDir ||
+		"/private"+Darwin.Exchange() != loader.Exchange || "/private"+Darwin.DevelopmentFile != loader.DevelopmentFile {
+		t.Errorf("layout %+v and the loader's updater disagree", Darwin)
+	}
 }
 
 func TestLayoutFor(t *testing.T) {
@@ -914,7 +927,8 @@ func TestLayoutFor(t *testing.T) {
 	for _, l := range []Layout{Linux, Darwin} {
 		if l.PolicyFile != filepath.Join(l.PolicyDir, "policy.json") || !filepath.IsAbs(l.Binary) || filepath.Base(l.ProgramDir) != "fleetd" ||
 			l.Binary != filepath.Join(l.ProgramDir, "current", "fleetd") || l.OldBinary != filepath.Join(l.ProgramDir, "fleetd") ||
-			filepath.Dir(l.UpdateDir) != filepath.Dir(l.StateDir) || l.UpdateDir == l.StateDir {
+			l.UpdateDir == l.StateDir || (l.OS == "linux" && filepath.Dir(l.UpdateDir) != filepath.Dir(l.StateDir)) ||
+			(l.OS == "darwin" && filepath.Dir(l.UpdateDir) != filepath.Dir(l.LoaderCopies)) {
 			t.Fatalf("%+v", l)
 		}
 	}

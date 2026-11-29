@@ -29,8 +29,23 @@ func TestUpgradeDarwin(t *testing.T) {
 		return h.run(ctx, c)
 	}
 	before := readFile(t, o.Root, filepath.Join(Darwin.StateDir, state.StateFile))
+	// Where older installs kept the updater's record, which the daemon could write.
+	old := filepath.Join(o.Root, Darwin.OldUpdateDir)
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(old, "installed.json"), []byte(`{"sequence":99}`), 0o600)
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := os.Lstat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the old update directory is left: %v", err)
+	}
+	if perm(t, o.Root, Darwin.UpdateDir) != 0o700 || perm(t, o.Root, Darwin.Exchange()) != 0o700 {
+		t.Fatal("update directories")
+	}
+	if !strings.HasPrefix(Darwin.OldUpdateDir, "/private/") {
+		t.Fatal("the old update directory goes through the link /var")
 	}
 	// The old install has no loader: it is written and loaded before the daemon.
 	want := []string{launchctl + " bootout system/" + Darwin.Label,
@@ -154,5 +169,50 @@ func TestUpgradeDarwinDryRun(t *testing.T) {
 		if !strings.Contains(out.String(), line) {
 			t.Fatalf("no %q in plan:\n%s", line, out)
 		}
+	}
+}
+
+// TestRemoveOldUpdateDirNoFollow: the old update directory is in a directory the daemon could
+// write. A link put in place of a directory on the way stops the removal, and what it points to
+// is left; a link in its place is removed as a link.
+func TestRemoveOldUpdateDirNoFollow(t *testing.T) {
+	_, o, _ := setup(t, Darwin)
+	parent := filepath.Join(o.Root, filepath.Dir(Darwin.OldUpdateDir))
+	os.RemoveAll(parent)
+	elsewhere := filepath.Join(o.Root, "elsewhere")
+	keep := filepath.Join(elsewhere, filepath.Base(Darwin.OldUpdateDir), "keep")
+	if err := os.MkdirAll(keep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Dir(parent), 0o755)
+	if err := os.Symlink(elsewhere, parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.removeNoFollow(Darwin.OldUpdateDir); err == nil || !strings.Contains(err.Error(), "link") {
+		t.Fatalf("removed through a link: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal("what the link points to was removed")
+	}
+	// The directory itself a link: the link goes, what it names stays.
+	os.Remove(parent)
+	os.MkdirAll(parent, 0o755)
+	os.Symlink(elsewhere, filepath.Join(o.Root, Darwin.OldUpdateDir))
+	if err := o.removeNoFollow(Darwin.OldUpdateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(o.Root, Darwin.OldUpdateDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the link is left")
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal("what the link points to was removed")
+	}
+	// Nothing there, or nothing on the way: fine.
+	os.RemoveAll(filepath.Join(o.Root, "private"))
+	if err := o.removeNoFollow(Darwin.OldUpdateDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.removeNoFollow("relative/x"); err == nil {
+		t.Fatal("a relative path taken")
 	}
 }

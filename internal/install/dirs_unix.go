@@ -149,10 +149,13 @@ func (o *Options) planParents(dir, entry string) ([]dirStep, error) {
 // qualify stops the install before anything at all is made.
 func (o *Options) checkAllParents() error {
 	l := o.Layout
-	paths := append([]string{l.PolicyDir, l.ProgramDir, l.UpdateDir, l.StateDir, l.Service}, l.RecipeDirs...)
+	paths := append([]string{l.PolicyDir, l.ProgramDir, l.StateDir, l.Service}, l.RecipeDirs...)
 	if l.OS == "darwin" {
-		// LoaderCopies is in root's home folder, which is checked by mkdirRootHome, not here.
+		// UpdateDir and LoaderCopies are in root's home folder, which is checked by mkdirRootHome,
+		// not here.
 		paths = append(paths, l.LogDir, l.NewsysConf, l.LoaderService, l.LoaderQueue, filepath.Dir(l.LoaderCopies))
+	} else {
+		paths = append(paths, l.UpdateDir)
 	}
 	for _, p := range paths {
 		if _, err := o.planParents(filepath.Dir(p), filepath.Base(p)); err != nil {
