@@ -24,11 +24,16 @@ type oldOwners struct {
 	other map[uint64]bool // owned by a third user, neither root nor the old one
 }
 
+// trueOwner is the real owner. Each fake wraps it, not the fake before it: an earlier rig's
+// inodes, freed and used again by a later rig, must not keep their fake owner.
+var trueOwner = owner
+
 func fakeOwners(t *testing.T) *oldOwners {
 	t.Helper()
 	w := &oldOwners{old: map[uint64]bool{}, other: map[uint64]bool{}}
-	realOwner, realChowned := owner, chowned
-	t.Cleanup(func() { owner, chowned = realOwner, realChowned })
+	prevOwner, prevChowned := owner, chowned
+	t.Cleanup(func() { owner, chowned = prevOwner, prevChowned })
+	realOwner := trueOwner
 	owner = func(fi fs.FileInfo) (int, int) {
 		u, g := realOwner(fi)
 		switch n := ino(fi); {
@@ -62,6 +67,11 @@ func (w *oldOwners) give(t *testing.T, p string) {
 		t.Fatal(err)
 	}
 	w.old[ino(fi)] = true
+	// Held open until the test ends, so a file install removes without a chown keeps its inode and
+	// no file made later takes it, with its fake owner.
+	if f, err := os.Open(p); err == nil {
+		t.Cleanup(func() { f.Close() })
+	}
 }
 
 func (w *oldOwners) owned(p string) bool {
@@ -134,7 +144,8 @@ func TestUpgradeKeepsTheEnrollment(t *testing.T) {
 	if unit := readFile(t, o.Root, Linux.Service); !strings.Contains(unit, "User=root\n") || strings.Contains(unit, "InaccessiblePaths=-/srv\n") {
 		t.Fatal("unit not rewritten for the policy's mounts")
 	}
-	want := []string{systemctl + " stop", systemctl + " daemon-reload", systemctl + " enable", systemctl + " reset-failed", systemctl + " restart", systemctl + " show"}
+	want := []string{systemctl + " stop", systemctl + " daemon-reload", systemctl + " enable " + Linux.Label,
+		systemctl + " enable --now " + UpdatePathUnit, systemctl + " reset-failed", systemctl + " restart", systemctl + " show"}
 	cmds := h.commands()
 	if len(cmds) != len(want) {
 		t.Fatalf("ran %q", cmds)
@@ -218,6 +229,47 @@ func TestUpgradeRefused(t *testing.T) {
 		}, "not a real directory"},
 		"models of a wrong mode": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			p := filepath.Join(dir, state.ModelStaging)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a real directory"},
+		"the update exchange as a link": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.Symlink("/usr/lib/fleetd", p); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a real directory"},
+		"the update exchange as a file": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a real directory"},
+		"the update exchange of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			w.give(t, p)
+		}, "not a real directory"},
+		"the update exchange of a third user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fi, _ := os.Lstat(p)
+			w.other[ino(fi)] = true
+		}, "not a real directory"},
+		"the update exchange open to others": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
 			if err := os.Mkdir(p, 0o700); err != nil {
 				t.Fatal(err)
 			}

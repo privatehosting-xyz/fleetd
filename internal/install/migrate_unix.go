@@ -34,11 +34,12 @@ var stateNames = []string{state.KeyFile, state.PendingFile, state.StateFile}
 // rootNames are the files only the root daemon writes, which must be root's already.
 var rootNames = []string{state.RecipeFile, state.RecipeLock, state.ModelFile, state.ModelLock}
 
-// rootDirs are the folders only the root daemon makes: the model staging folder. Each must be a
-// real directory (not a link), root's, mode 0700. Its contents are left as they are: staged blobs
-// are checked again by the daemon before use (it opens them without following links), and a crash's
-// leftovers are removed at its start, so install neither reads nor changes anything inside it.
-var rootDirs = []string{state.ModelStaging}
+// rootDirs are the folders only the root daemon or install makes: the model staging folder and
+// the update job's exchange directory. Each must be a real directory (not a link), root's, mode
+// 0700. Its contents are left as they are: staged blobs and update files are checked again before
+// use (opened without following links), and a crash's leftovers are removed by whoever made them,
+// so install neither reads nor changes anything inside it.
+var rootDirs = []string{state.ModelStaging, ExchangeName}
 
 // maxStateFile caps a file migrateState copies; the daemon reads none larger.
 const maxStateFile = 16 << 10

@@ -7,10 +7,12 @@
 //	fleetd enroll [--policy FILE] [--state DIR] < code
 //	fleetd fingerprint [--state DIR]
 //	fleetd snapshot
+//	fleetd apply-update
 //	fleetd version
 //
 // fleetd snapshot is run by the daemon itself, in a transient unit (see internal/snapshot); it
-// takes no argument.
+// takes no argument. fleetd apply-update is the update job on Linux, run by systemd as
+// fleetd-update.service from its own copy of fleetd (see internal/updater); it takes no argument.
 package main
 
 import (
@@ -95,6 +97,13 @@ type env struct {
 	readDir func(string) ([]fs.DirEntry, error)
 	// hasLoader reports whether the macOS loader job is installed; nil means the real check.
 	hasLoader func() bool
+	// runTool runs systemctl for the update job; nil means runTool.
+	runTool func(ctx context.Context, argv ...string) error
+	// updateExchange replaces the exchange directory the daemon confirms its build in, and selfPath
+	// the running binary it hashes; confirmDone is called once the confirmation is written. For tests.
+	updateExchange string
+	selfPath       func() (string, error)
+	confirmDone    func(error)
 }
 
 // loaderMissing is the facts error of a Mac whose install has no loader job.
@@ -231,6 +240,8 @@ func (e *env) main(ctx context.Context, args []string) int {
 		return e.snapshot(args[1:])
 	case "loader":
 		return e.loader(ctx, args[1:])
+	case "apply-update":
+		return e.applyUpdate(ctx, args[1:])
 	case "version", "--version", "-v":
 		fmt.Fprintln(e.stdout, versionLine())
 		return exitOK
@@ -264,6 +275,7 @@ func (e *env) usage() {
   fleetd uninstall [--dry-run]
   fleetd run [--policy FILE] [--state DIR] [--launchd]
   fleetd loader --launchd          (macOS: started by launchd, not by hand)
+  fleetd apply-update              (Linux: the update job, started by systemd, not by hand)
   fleetd enroll [--policy FILE] [--state DIR] < code
   fleetd fingerprint [--state DIR]
   fleetd version
@@ -381,6 +393,8 @@ func (e *env) run(ctx context.Context, args []string) int {
 		return sb == recipeSandbox(e.goos)
 	}
 	recipes := recipeEngine(log, dir, enr.Class, sys, sandboxed, development)
+	updates := e.updateHooks(log)
+	updates.logLast()
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
 		Facts: func(ctx context.Context) proto.Facts {
@@ -410,6 +424,8 @@ func (e *env) run(ctx context.Context, args []string) int {
 		Models: modelEngine(log, dir, enr.Class, e.goos, recipes, development),
 		// Chats go to the model server on this machine's loopback only.
 		Inference: inference.New(inference.Config{}),
+		// Reaching Fleet is what confirms a new build to the update job.
+		OnSession: func(string) { updates.confirm(e.confirmDone) },
 	}
 	if e.agentConfig != nil {
 		e.agentConfig(&cfg)
