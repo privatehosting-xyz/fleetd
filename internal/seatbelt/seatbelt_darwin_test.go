@@ -174,7 +174,9 @@ func TestDaemonCannotWriteSchedules(t *testing.T) {
 	// Directories get a new file in them.
 	for _, d := range []string{"/private/etc/fleetd", "/etc/fleetd", "/private/var/at", "/usr/lib/cron",
 		"/private/etc/periodic/daily", "/private/etc/ssh", "/private/etc/pam.d", "/private/etc/sudoers.d",
-		"/Library/Security/SecurityAgentPlugins", "/System/Volumes/Data/private/etc/sudoers.d"} {
+		"/Library/Security/SecurityAgentPlugins", "/System/Volumes/Data/private/etc/sudoers.d",
+		"/private/etc/paths.d", "/usr/local/bin", "/System/Volumes/Data/usr/local/bin", "/usr/local/sbin",
+		"/opt/homebrew/bin", "/opt/homebrew/sbin"} {
 		// A file is made in d; where d is not there (a runner may lack /etc/periodic/daily),
 		// the first missing directory on the way is made instead, whose parent is there.
 		cmd, target := []string{"/usr/bin/touch"}, filepath.Join(d, probe)
@@ -205,8 +207,13 @@ func TestDaemonCannotWriteSchedules(t *testing.T) {
 	// Files are touched, which changes only their times; one that is not there would be made,
 	// so it is removed after only then.
 	for _, f := range []string{"/private/etc/zshrc", "/private/etc/zprofile", "/private/etc/zshenv", "/private/etc/profile",
-		"/private/etc/bashrc", "/private/etc/sudoers", "/etc/sudoers", "/System/Volumes/Data/private/etc/zshrc"} {
+		"/private/etc/bashrc", "/private/etc/sudoers", "/etc/sudoers", "/System/Volumes/Data/private/etc/zshrc",
+		"/private/etc/paths", "/private/var/db/auth.db"} {
 		_, err := os.Lstat(f)
+		if os.IsNotExist(err) && f == "/private/var/db/auth.db" {
+			// Never made: authd would find an empty database there.
+			continue
+		}
 		made := os.IsNotExist(err)
 		undo := func() {
 			if made {
@@ -250,6 +257,22 @@ func TestDaemonCannotWriteSchedules(t *testing.T) {
 		t.Errorf("renaming without the sandbox: %v %s", err, out)
 	} else if out, err := sudo("/bin/mv", "/private/etc/defaults."+probe, "/private/etc/defaults"); err != nil {
 		t.Fatalf("putting /private/etc/defaults back: %v %s", err, out)
+	}
+	// The daemon still writes in /usr/local, where its program directory is, outside bin.
+	if _, err := os.Stat("/usr/local"); err == nil {
+		f := filepath.Join("/usr/local", probe)
+		if out, err := sudo(SandboxExec, "-p", DaemonProfile, "/usr/bin/touch", f); err != nil {
+			t.Errorf("daemon: cannot write in /usr/local: %v %s", err, out)
+		}
+		sudo("/bin/rm", "-f", f)
+	}
+	// And in /opt, where install makes /opt/fleet for recipes, outside homebrew.
+	if _, err := os.Stat("/opt"); err == nil {
+		f := filepath.Join("/opt", probe)
+		if out, err := sudo(SandboxExec, "-p", DaemonProfile, "/usr/bin/touch", f); err != nil {
+			t.Errorf("daemon: cannot write in /opt: %v %s", err, out)
+		}
+		sudo("/bin/rm", "-f", f)
 	}
 	for _, p := range []string{DaemonProfile, ServiceProfile} {
 		if out, err := sudo(SandboxExec, "-p", p, "/bin/ls", "/private/etc/fleetd"); err != nil {

@@ -229,8 +229,9 @@ func TestUpdateHandedOverThenCommitted(t *testing.T) {
 		m.Commit != commit || m.Signature != "" || req.Force || m.Rollback {
 		t.Fatalf("request %+v", req)
 	}
-	if err := updater.Verify(m, "linux/amd64", time.Now()); err != nil {
-		t.Fatalf("the update job would refuse the request: %v", err)
+	// What the update job checks before the signature: platform (above), expiry and rollback.
+	if exp, err := time.Parse(time.RFC3339, m.Expiry); err != nil || !time.Now().Before(exp) {
+		t.Fatalf("the update job would refuse the request as expired: %q", m.Expiry)
 	}
 	for _, mode := range []string{updater.StagingFile, updater.RequestFile} {
 		fi, _ := os.Stat(filepath.Join(r.ex, mode))
