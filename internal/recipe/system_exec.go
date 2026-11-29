@@ -3,33 +3,23 @@
 package recipe
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"os/exec"
 	"time"
+
+	"github.com/privatehosting-xyz/fleetd/internal/cmdrun"
 )
 
-// execRunner runs argv with a fixed environment in "/", its output kept from the caller except
-// for standard output, which is read only by the lookups that need it.
+// execEnv is the whole environment of every command the daemon runs. The daemon's root is a
+// sandbox of its own, which systemctl would take for a chroot and then refuse to ask systemd
+// anything; SYSTEMD_IN_CHROOT=0 tells it otherwise.
+var execEnv = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0",
+	"SYSTEMD_IN_CHROOT=0"}
+
+// execRunner runs argv with a fixed environment in "/". Standard output is read only by the
+// lookups that need it; a command that exits other than 0 returns a *cmdrun.ExitError with a
+// short, cleaned copy of its standard error, for the local log only.
 func execRunner(ctx context.Context, argv []string) ([]byte, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	// The daemon's root is a sandbox of its own, which systemctl would take for a chroot and then
-	// refuse to ask systemd anything; SYSTEMD_IN_CHROOT=0 tells it otherwise.
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0",
-		"SYSTEMD_IN_CHROOT=0"}
-	cmd.Dir = "/"
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	err := cmd.Run()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) && ee.Exited() {
-		return out.Bytes(), ee.ExitCode(), nil
-	}
-	if err != nil {
-		return nil, -1, err
-	}
-	return out.Bytes(), 0, nil
+	return cmdrun.Run(ctx, argv, execEnv, "/")
 }

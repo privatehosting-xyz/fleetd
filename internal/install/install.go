@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/internal/seatbelt"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
@@ -40,7 +41,15 @@ type Layout struct {
 	Service    string // unit file or plist
 	Label      string // systemd unit name or launchd label
 	NewsysConf string // macOS log rotation
-	Sysusers   string // linux: the systemd-sysusers entry older installs wrote for OldUser
+	// The macOS loader job (see internal/loader and LoaderPlist): its label and property list,
+	// its request queue, where it keeps the copies it loads, and its own copy of the binary,
+	// which is in that directory too.
+	LoaderLabel   string
+	LoaderService string
+	LoaderQueue   string
+	LoaderCopies  string
+	LoaderBinary  string
+	Sysusers      string // linux: the systemd-sysusers entry older installs wrote for OldUser
 	// RecipeDirs are made, empty and root's, for recipes to write into. The full Linux sandbox
 	// can only let the daemon write to a directory that is there when it starts.
 	RecipeDirs []string
@@ -72,8 +81,10 @@ var Darwin = Layout{
 	StateDir: "/var/db/fleetd",
 	LogDir:   "/var/log/fleetd",
 	Service:  "/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist", Label: "xyz.privatehosting.fleetd",
-	NewsysConf: "/etc/newsyslog.d/fleetd.conf",
-	RecipeDirs: []string{"/opt/fleet"},
+	NewsysConf:  "/etc/newsyslog.d/fleetd.conf",
+	RecipeDirs:  []string{"/opt/fleet"},
+	LoaderLabel: loader.Label, LoaderService: loader.Plist, LoaderQueue: loader.Queue, LoaderCopies: loader.CopyDir,
+	LoaderBinary: loader.Binary,
 }
 
 // LayoutFor returns the layout for goos.
@@ -230,6 +241,40 @@ func (o *Options) mkdir(p string, mode fs.FileMode, owner string) error {
 	return o.chown(full, owner)
 }
 
+// mkdirPrivate makes p, a directory inside parent, mode 0700 and root's. parent is root's and 0700,
+// made by mkdir, so no one else can reach p; it is checked again here, and p is refused if it is
+// a link or not a directory.
+func (o *Options) mkdirPrivate(parent, p string) error {
+	o.say("  dir   %s 700 root", p)
+	if o.DryRun {
+		return nil
+	}
+	fi, err := os.Lstat(o.path(parent))
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		return fmt.Errorf("install: %s is not a directory of mode 700", parent)
+	}
+	if err := o.checkOwned(parent, fi); err != nil {
+		return err
+	}
+	full := o.path(p)
+	if err := os.Mkdir(full, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if fi, err = os.Lstat(full); err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("install: %s is not a directory", p)
+	}
+	if err := os.Chmod(full, 0o700); err != nil {
+		return err
+	}
+	return o.chown(full, "root")
+}
+
 // write puts data at p atomically.
 func (o *Options) write(p string, data []byte, mode fs.FileMode, owner string) error {
 	if err := o.parents(filepath.Dir(p), filepath.Base(p)); err != nil {
@@ -239,6 +284,11 @@ func (o *Options) write(p string, data []byte, mode fs.FileMode, owner string) e
 	if o.DryRun {
 		return nil
 	}
+	return o.writeFile(p, data, mode, owner)
+}
+
+// writeFile is write without its checks of p's parents, for a directory the caller checked.
+func (o *Options) writeFile(p string, data []byte, mode fs.FileMode, owner string) error {
 	full := o.path(p)
 	tmp, err := os.CreateTemp(filepath.Dir(full), "."+filepath.Base(full)+".tmp-*")
 	if err != nil {
@@ -436,6 +486,9 @@ func (o *Options) writeBinary(src []byte) error {
 	if err := o.write(o.Layout.Binary, src, 0o755, "root"); err != nil {
 		return err
 	}
+	if o.Layout.OS == "darwin" {
+		return o.writeLoaderBinary(src)
+	}
 	if o.Layout.OS != "linux" {
 		return nil
 	}
@@ -451,6 +504,75 @@ func (o *Options) writeBinary(src []byte) error {
 		}
 	}
 	return nil
+}
+
+// writeLoaderBinary writes the loader's own copy of the binary into LoaderCopies, root's and
+// 0700, in root's home folder, which the daemon's profile denies it: the daemon can replace its
+// own binary, but not the one the loader runs as root with no sandbox. The copy is replaced
+// atomically, so a loader started meanwhile runs the old binary or the new one.
+func (o *Options) writeLoaderBinary(src []byte) error {
+	l := o.Layout
+	if err := o.mkdirRootHome(l.LoaderCopies); err != nil {
+		return err
+	}
+	o.say("  file  %s 500 root", l.LoaderBinary)
+	if o.DryRun {
+		return nil
+	}
+	if err := o.checkPrivate(l.LoaderCopies); err != nil {
+		return err
+	}
+	return o.writeFile(l.LoaderBinary, src, 0o500, "root")
+}
+
+// mkdirRootHome makes p, a directory in root's home folder, 0700 and root's. Root's home folder
+// (/private/var/root, 0750 on macOS) is not one every user can pass through, so it is not checked
+// as parents checks a directory, only to be root's and writable by root alone, and never made.
+func (o *Options) mkdirRootHome(p string) error {
+	home := filepath.Dir(p)
+	if err := o.parents(filepath.Dir(home), filepath.Base(home)); err != nil {
+		return err
+	}
+	o.say("  dir   %s 700 root", p)
+	if o.DryRun {
+		return nil
+	}
+	fi, err := os.Lstat(o.path(home))
+	if err != nil {
+		return fmt.Errorf("install: root's home folder %s: %w", home, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("install: %s is not a directory", home)
+	}
+	if err := o.checkOwned(home, fi); err != nil {
+		return err
+	}
+	full := o.path(p)
+	if err := os.Mkdir(full, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if fi, err = os.Lstat(full); err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("install: %s is not a directory", p)
+	}
+	if err := os.Chmod(full, 0o700); err != nil {
+		return err
+	}
+	return o.chown(full, "root")
+}
+
+// checkPrivate checks that p is a directory, not a link, root's and mode 0700.
+func (o *Options) checkPrivate(p string) error {
+	fi, err := os.Lstat(o.path(p))
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		return fmt.Errorf("install: %s is not a directory of mode 700", p)
+	}
+	return o.checkOwned(p, fi)
 }
 
 // makeRecipeDirs makes the directories recipes write into, 0755 root, recording each one it
@@ -623,8 +745,12 @@ func Uninstall(ctx context.Context, o Options) error {
 		}
 		errs = append(errs, o.remove(filepath.Dir(l.Binary)), o.remove(l.Sysusers))
 	case "darwin":
+		// The daemon first, which asks the loader, then the loader. The jobs recipes made stay
+		// loaded until the next boot, and their files stay; the loader's copies of them go.
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.Label}, MayFail: true})
-		errs = append(errs, o.remove(l.Service), o.remove(filepath.Dir(l.Binary)), o.remove(l.LogDir), o.remove(l.NewsysConf))
+		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.LoaderLabel}, MayFail: true})
+		errs = append(errs, o.remove(l.Service), o.remove(l.LoaderService), o.remove(l.LoaderQueue), o.remove(l.LoaderCopies),
+			o.remove(filepath.Dir(l.Binary)), o.remove(l.LogDir), o.remove(l.NewsysConf))
 	}
 	errs = append(errs, o.remove(l.StateDir), o.remove(l.PolicyDir))
 	// Then the directories install made above those, only if nothing else is in them now.
@@ -835,8 +961,35 @@ func ParseSystemctlShow(out []byte) map[string]string {
 	return m
 }
 
+// startLoader writes the loader job and its queue and loads it, before the daemon that uses it.
+// launchd starts it only when a request is in the queue. bootout first so an install that stopped
+// part way, or an upgrade, loads the new plist; it fails when nothing is loaded.
+func (o *Options) startLoader(ctx context.Context) error {
+	l := o.Layout
+	if err := o.mkdir(l.LoaderQueue, 0o700, "root"); err != nil {
+		return err
+	}
+	for _, d := range []string{"req", "res", "tmp"} {
+		if err := o.mkdirPrivate(l.LoaderQueue, l.LoaderQueue+"/"+d); err != nil {
+			return err
+		}
+	}
+	if err := o.write(l.LoaderService, []byte(LoaderPlist(l)), 0o644, "root"); err != nil {
+		return err
+	}
+	o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.LoaderLabel}, MayFail: true})
+	if _, err := o.run(ctx, Cmd{Argv: []string{launchctl, "enable", "system/" + l.LoaderLabel}}); err != nil {
+		return err
+	}
+	_, err := o.run(ctx, Cmd{Argv: []string{launchctl, "bootstrap", "system", l.LoaderService}})
+	return err
+}
+
 func (o *Options) startLaunchd(ctx context.Context) error {
 	l := o.Layout
+	if err := o.startLoader(ctx); err != nil {
+		return err
+	}
 	if err := o.write(l.Service, []byte(LaunchdPlist(l)), 0o644, "root"); err != nil {
 		return err
 	}
@@ -919,6 +1072,47 @@ func LaunchdPlist(l Layout) string {
 `, l.Label, l.Binary, l.LogDir, seatbelt.SandboxExec, xmlEscape(seatbelt.DaemonProfile))
 }
 
+// LoaderPlist returns the loader job's property list. It runs its own copy of the binary
+// (LoaderBinary, where the daemon cannot write) as root (no UserName) with no sandbox, since launchd loads no job for a caller in one, and only while its
+// request queue is not empty (QueueDirectories): it exits once the queue is empty, and launchd
+// starts it again for the next request.
+func LoaderPlist(l Layout) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>%[1]s</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>%[2]s</string>
+		<string>loader</string>
+		<string>--launchd</string>
+	</array>
+	<key>QueueDirectories</key>
+	<array>
+		<string>%[3]s/req</string>
+	</array>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>WorkingDirectory</key>
+	<string>/</string>
+	<key>StandardOutPath</key>
+	<string>%[4]s/loader.log</string>
+	<key>StandardErrorPath</key>
+	<string>%[4]s/loader.log</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>
+`, l.LoaderLabel, l.LoaderBinary, l.LoaderQueue, l.LogDir)
+}
+
 // xmlEscape escapes the five characters XML gives meaning to.
 func xmlEscape(s string) string {
 	var b strings.Builder
@@ -929,5 +1123,5 @@ func xmlEscape(s string) string {
 // NewsyslogConf rotates the macOS log at 1 MB, keeping five. newsyslog runs as root and makes the
 // new file root's, in the root-owned log directory.
 func NewsyslogConf(l Layout) string {
-	return fmt.Sprintf("# logfilename\t[owner:group]\tmode\tcount\tsize\twhen\tflags\n%s/fleetd.log\troot:wheel\t640\t5\t1024\t*\tJ\n", l.LogDir)
+	return fmt.Sprintf("# logfilename\t[owner:group]\tmode\tcount\tsize\twhen\tflags\n%[1]s/fleetd.log\troot:wheel\t640\t5\t1024\t*\tJ\n%[1]s/loader.log\troot:wheel\t640\t5\t1024\t*\tJ\n", l.LogDir)
 }

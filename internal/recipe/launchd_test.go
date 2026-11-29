@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 	"github.com/privatehosting-xyz/fleetd/internal/seatbelt"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -69,15 +70,14 @@ func (f *fakeLaunchd) JobState(_ context.Context, l string) (bool, bool, error) 
 
 // BootstrapJob loads the job as launchd does: refused when disabled, when loaded already or when
 // the file is missing, and started at once (RunAtLoad).
-func (f *fakeLaunchd) BootstrapJob(_ context.Context, plist string) error {
+func (f *fakeLaunchd) BootstrapJob(_ context.Context, l string) error {
 	if err := f.fail("BootstrapJob"); err != nil {
 		return err
 	}
-	b, err := os.ReadFile(filepath.Join(f.root, plist))
+	b, err := os.ReadFile(filepath.Join(f.root, "/Library/LaunchDaemons", l+".plist"))
 	if err != nil {
 		return err
 	}
-	l := strings.TrimSuffix(filepath.Base(plist), ".plist")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.disabled[l] {
@@ -258,6 +258,73 @@ func TestRenderPlist(t *testing.T) {
 	// The XML is well formed: the profile's quotes and parentheses are escaped too.
 	if strings.Contains(strings.SplitN(b, "<dict>", 2)[1], `"`) {
 		t.Fatal("unescaped quote")
+	}
+}
+
+// The loader accepts every property list renderPlist writes, and loads it exactly as written,
+// less the comment.
+func TestRenderPlistPassesLoader(t *testing.T) {
+	for _, restart := range []string{"no", "on-failure", "always"} {
+		v := *macRecipe(1).Steps[3].Unit
+		v.Restart = restart
+		b := renderPlist("web", &v)
+		canon, word := loader.Check(b, macLabel)
+		if word != "" {
+			t.Fatalf("restart %s: refused %s", restart, word)
+		}
+		lines := strings.Split(string(b), "\n")
+		want := strings.Join(append(lines[:2:2], lines[3:]...), "\n")
+		if !strings.HasPrefix(lines[2], "<!-- ") || string(canon) != want {
+			t.Fatalf("restart %s:\n%s\nwant\n%s", restart, canon, want)
+		}
+		if lbl, ok := loader.UnitLabel(v.Name); !ok || lbl != macLabel {
+			t.Fatalf("label %q %v", lbl, ok)
+		}
+	}
+}
+
+// TestLoaderRulesAgree: the loader checks a job's program, user and environment names by the
+// rules the recipe package checks a unit by; a unit one allows the other allows, and one it
+// refuses the other refuses.
+func TestLoaderRulesAgree(t *testing.T) {
+	if loader.OptRoot != rootOpt || loader.DataName != dataName || loader.MaxPathLen != MaxPathLen ||
+		loader.MaxPathDepth != MaxPathDepth || loader.MaxAccountLen != maxAccountLen ||
+		loader.MinAccountID != macMinID || loader.MaxAccountID != macMaxID {
+		t.Fatal("the loader's limits differ from the recipe package's")
+	}
+	long := strings.Repeat("a", 120)
+	for _, exec := range []string{"/opt/fleet/web/bin/web", "/opt/fleet/web/web", "/opt/fleet/web", "/opt/fleet/web/",
+		"/opt/fleet/web/data", "/opt/fleet/web/data/x", "/opt/fleet/web/datax/x", "/opt/fleet/other/x", "/opt/fleet/webx/x",
+		"/bin/sh", "opt/fleet/web/x", "-p", "-f", "/opt/fleet/web/../x", "/opt/fleet/web/./x", "/opt/fleet/web//x",
+		"/opt/fleet/web/.x", "/opt/fleet/web/x y", "/opt/fleet/web" + strings.Repeat("/d", 13),
+		"/opt/fleet/web" + strings.Repeat("/d", 14), "/opt/fleet/web/" + long + "/" + long + "/" + long + "/" + long,
+		"/opt/fleet/web" + strings.Repeat("/"+long, 5)} {
+		v := *macRecipe(1).Steps[3].Unit
+		v.Exec = append([]string{exec}, v.Exec[1:]...)
+		agree(t, "exec "+exec, &v, v.check("darwin", "web", map[string]bool{v.User: true}) == nil)
+	}
+	for _, user := range []string{"fleet-web", "fleet-web-db", "fleet-web-a-b", "fleet-web-", "fleet-web--a", "fleet-webx",
+		"fleet-other", "root", "daemon", "fleet-web-" + strings.Repeat("a", 22), "fleet-web-" + strings.Repeat("a", 23),
+		"fleet-web-A"} {
+		v := *macRecipe(1).Steps[3].Unit
+		v.User = user
+		acct := &AccountSpec{Name: user, Home: "/opt/fleet/web"}
+		ok := acct.check("darwin", "web") == nil && v.check("darwin", "web", map[string]bool{user: true}) == nil
+		agree(t, "user "+user, &v, ok)
+	}
+	for _, name := range []string{"MODE", "_X", "A1", "DYLD_INSERT_LIBRARIES", "DYLD_", "X_DYLD_", "mode", "1A", "A-B",
+		strings.Repeat("A", 64), strings.Repeat("A", 65)} {
+		v := *macRecipe(1).Steps[3].Unit
+		v.Environment = []EnvVar{{Name: name, Value: "1"}}
+		agree(t, "env "+name, &v, v.check("darwin", "web", map[string]bool{v.User: true}) == nil)
+	}
+}
+
+func agree(t *testing.T, what string, v *UnitSpec, recipeOK bool) {
+	t.Helper()
+	_, word := loader.Check(renderPlist("web", v), macLabel)
+	if (word == "") != recipeOK {
+		t.Errorf("%s: recipe allows it %v, loader refuses it with %q", what, recipeOK, word)
 	}
 }
 

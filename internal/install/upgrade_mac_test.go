@@ -32,18 +32,25 @@ func TestUpgradeDarwin(t *testing.T) {
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	want := []string{launchctl + " bootout system/" + Darwin.Label, launchctl + " bootout system/" + Darwin.Label,
-		launchctl + " enable system/" + Darwin.Label, launchctl + " bootstrap system " + Darwin.Service, launchctl + " print system/" + Darwin.Label}
+	// The old install has no loader: it is written and loaded before the daemon.
+	want := []string{launchctl + " bootout system/" + Darwin.Label,
+		launchctl + " bootout system/" + Darwin.LoaderLabel, launchctl + " enable system/" + Darwin.LoaderLabel,
+		launchctl + " bootstrap system " + Darwin.LoaderService,
+		launchctl + " bootout system/" + Darwin.Label, launchctl + " enable system/" + Darwin.Label, launchctl + " bootstrap system " + Darwin.Service, launchctl + " print system/" + Darwin.Label}
 	if got := h.commands(); strings.Join(got, "\n") != strings.Join(want, "\n") || h.enrolled {
 		t.Fatalf("ran %q", got)
 	}
-	// The first bootout ran with the old binary and plist on disk; the second and the load, with the
-	// new ones.
-	if disk[0] != "binary <plist><dict><" || disk[1] != "binary2 <?xml version=" || disk[3] != disk[1] {
+	// The first bootout ran with the old binary and plist on disk; the loader's commands, the
+	// second bootout and the load, with the new binary (the daemon's plist is written just before
+	// its own bootout).
+	if disk[0] != "binary <plist><dict><" || disk[1] != "binary2 <plist><dict><" || disk[4] != "binary2 <?xml version=" || disk[6] != disk[4] {
 		t.Fatalf("on disk: %q", disk)
 	}
 	if p := readFile(t, o.Root, Darwin.Service); p != LaunchdPlist(Darwin) || strings.Contains(p, "UserName") {
 		t.Fatal("plist not replaced")
+	}
+	if readFile(t, o.Root, Darwin.LoaderService) != LoaderPlist(Darwin) || readFile(t, o.Root, Darwin.LoaderBinary) != "binary2" {
+		t.Fatal("no loader plist, or the loader's binary not replaced")
 	}
 	for _, p := range []string{Darwin.StateDir, filepath.Join(Darwin.StateDir, state.StateFile), filepath.Join(Darwin.StateDir, state.KeyFile), filepath.Join(Darwin.LogDir, "fleetd.log")} {
 		if w.owned(filepath.Join(o.Root, p)) {
@@ -96,7 +103,7 @@ func TestUpgradeDarwinKilled(t *testing.T) {
 			if err := Install(context.Background(), o); err != nil {
 				t.Fatal(err)
 			}
-			if h.enrolled || h.ranPrefix(launchctl+" bootstrap") != 1 || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) {
+			if h.enrolled || h.ranPrefix(launchctl+" bootstrap") != 2 || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) {
 				t.Fatalf("rerun: %q", h.commands())
 			}
 			for _, n := range []string{"", state.KeyFile, state.StateFile} {
@@ -109,13 +116,26 @@ func TestUpgradeDarwinKilled(t *testing.T) {
 
 	// A failed load leaves the root plist on disk and is reported; the rerun boots out and loads it.
 	h, o, _, _ := oldInstall(t, Darwin)
-	h.fail = map[string]error{launchctl + " bootstrap": errors.New("Bootstrap failed: 5: Input/output error")}
+	h.fail = map[string]error{launchctl + " bootstrap system " + Darwin.Service: errors.New("Bootstrap failed: 5: Input/output error")}
 	if err := Install(context.Background(), o); err == nil || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) {
 		t.Fatalf("%v", err)
 	}
 	h.fail, h.ran = nil, nil
 	o.Source = bytes.NewReader([]byte("binary2"))
-	if err := Install(context.Background(), o); err != nil || h.ranPrefix(launchctl+" bootout") != 2 || h.ranPrefix(launchctl+" bootstrap") != 1 {
+	if err := Install(context.Background(), o); err != nil || h.ranPrefix(launchctl+" bootout") != 3 || h.ranPrefix(launchctl+" bootstrap") != 2 {
+		t.Fatalf("%v %q", err, h.commands())
+	}
+
+	// A loader that fails to load stops the install before the daemon is loaded; the rerun loads both.
+	h, o, _, _ = oldInstall(t, Darwin)
+	h.fail = map[string]error{launchctl + " bootstrap system " + Darwin.LoaderService: errors.New("Bootstrap failed: 5: Input/output error")}
+	if err := Install(context.Background(), o); err == nil || h.ranPrefix(launchctl+" bootstrap system "+Darwin.Service) != 0 {
+		t.Fatalf("%v %q", err, h.commands())
+	}
+	h.fail, h.ran = nil, nil
+	o.Source = bytes.NewReader([]byte("binary2"))
+	if err := Install(context.Background(), o); err != nil || h.ranPrefix(launchctl+" bootstrap system "+Darwin.LoaderService) != 1 ||
+		h.ranPrefix(launchctl+" bootstrap system "+Darwin.Service) != 1 {
 		t.Fatalf("%v %q", err, h.commands())
 	}
 }

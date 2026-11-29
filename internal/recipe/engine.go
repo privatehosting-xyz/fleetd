@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/cmdrun"
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -411,14 +412,17 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		// A step is not cut off when the session ends: stopping a change half way helps nothing.
 		// It has its own deadline instead, cut short only by the apply's hard cap.
 		sctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), minTime(time.Now().Add(e.stepTimeout(s)), hard))
-		status := run.step(sctx, i, s, plan[i])
+		status, serr := run.step(sctx, i, s, plan[i])
 		cancel()
 		res.Steps = append(res.Steps, status)
 		if report != nil {
 			report(r.Name, r.Version, hash, status)
 		}
 		if status.Status == proto.StepFailed {
-			log.Warn("recipe step failed", "recipe", r.Name, "step", s.ID, "err", status.Error)
+			// The fleet server gets the word only; the real error, with what a command wrote to
+			// standard error (cut short and cleaned by cmdrun), stays in the local log.
+			log.Error("recipe step failed", "recipe", r.Name, "index", i, "step", s.ID, "action", s.Action,
+				"word", status.Error, "err", cmdrun.Clean([]byte(serr.Error()), 2*cmdrun.MaxStderr))
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeStepFailed}
 		}
 		if cur := st.Recipes[r.Name]; i > cur.Step || run.dirty {

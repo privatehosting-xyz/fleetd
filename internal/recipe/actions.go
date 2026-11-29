@@ -3,7 +3,9 @@ package recipe
 import (
 	"context"
 	"errors"
+	"fmt"
 
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
@@ -69,18 +71,24 @@ func (r *runState) begin(ctx context.Context) error {
 }
 
 // step runs step i and returns its status. Only a fixed word leaves on failure.
-func (r *runState) step(ctx context.Context, i int, s Step, content []byte) proto.RecipeStepStatus {
+// step runs one step and returns its status, and for a step that failed the real error behind
+// its word, for the local log only.
+func (r *runState) step(ctx context.Context, i int, s Step, content []byte) (proto.RecipeStepStatus, error) {
 	st := proto.RecipeStepStatus{Index: i, Step: s.ID, Action: s.Action}
 	changed, sum, err := r.do(ctx, i, s, content)
 	// A step that ran out of time fails with "timeout", whatever its last error was: a command
 	// killed at the deadline returns its own error, not the context's.
 	if ctx.Err() != nil {
-		err = errTimeout
+		if err == nil {
+			err = errTimeout
+		} else if !errors.Is(err, errTimeout) {
+			err = fmt.Errorf("%w (%v)", errTimeout, err)
+		}
 	}
 	if err != nil {
 		st.Status = proto.StepFailed
 		st.Error = word(err)
-		return st
+		return st, err
 	}
 	st.SHA256 = sum
 	st.Status = proto.StepUnchanged
@@ -88,14 +96,14 @@ func (r *runState) step(ctx context.Context, i int, s Step, content []byte) prot
 		st.Status = proto.StepChanged
 		r.changed = true
 	}
-	return st
+	return st, nil
 }
 
 // word turns an error into its fixed word; anything unexpected becomes "system".
 func word(err error) string {
 	for _, w := range []error{errSymlink, errNotDirectory, errNotRegular, errUnsafeDir, errMissingParent, errIO,
 		errNoAccount, errAccountMismatch, errTimeout, errUnitExists, errUnitChanged, errDownload, errSize, errHash,
-		errNoSpace, errArchive, errArchiveBig, errDataInUse} {
+		errNoSpace, errArchive, errArchiveBig, errDataInUse, loader.ErrMissing, loader.ErrRefused, loader.ErrTimeout} {
 		if errors.Is(err, w) {
 			return w.Error()
 		}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/cmdrun"
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 )
 
@@ -80,15 +81,26 @@ type Launchd interface {
 	// JobState reports whether the job is loaded in the system domain and whether it runs now.
 	JobState(ctx context.Context, label string) (loaded, running bool, err error)
 	// BootstrapJob loads the job from its property list, which starts it (RunAtLoad).
-	BootstrapJob(ctx context.Context, plist string) error
+	BootstrapJob(ctx context.Context, label string) error
 	// BootoutJob unloads the job, stopping it, and returns once launchd no longer has it. A job
 	// that is not loaded is no error.
 	BootoutJob(ctx context.Context, label string) error
 }
 
 // runner runs one command with a fixed argument list and returns its standard output and exit
-// status.
+// status. A status other than 0 may come with a *cmdrun.ExitError, which holds what the command
+// wrote to standard error; callers that read the status take it through exitOnly.
 type runner func(ctx context.Context, argv []string) (stdout []byte, exit int, err error)
+
+// exitOnly drops err when it only says the command exited other than 0, for the callers that
+// read the status themselves.
+func exitOnly(err error) error {
+	var ee *cmdrun.ExitError
+	if errors.As(err, &ee) {
+		return nil
+	}
+	return err
+}
 
 // hostSystem is the real System for a systemd Linux host. Root is "/" in the daemon, a temporary
 // directory in tests; the programs and the snapshot directory are found under it.
@@ -206,15 +218,17 @@ func (s *hostSystem) NologinShell(shell string) bool {
 // runCode runs argv and returns its exit status only.
 func (s *hostSystem) runCode(ctx context.Context, argv []string) (int, error) {
 	_, code, err := s.run(ctx, argv)
-	return code, err
+	return code, exitOnly(err)
 }
 
+// exec runs argv for its output and exit status: a status other than 0 is no error here.
 func (s *hostSystem) exec(ctx context.Context, argv ...string) ([]byte, int, error) {
-	return s.run(ctx, argv)
+	out, code, err := s.run(ctx, argv)
+	return out, code, exitOnly(err)
 }
 
 func (s *hostSystem) mustRun(ctx context.Context, argv ...string) error {
-	_, code, err := s.exec(ctx, argv...)
+	_, code, err := s.run(ctx, argv)
 	if err != nil {
 		return err
 	}
@@ -353,11 +367,14 @@ func (s *hostSystem) RestartUnit(ctx context.Context, unit string) error {
 const systemctlNotLoaded = 5
 
 func (s *hostSystem) StopUnit(ctx context.Context, unit string) error {
-	_, code, err := s.exec(ctx, s.systemd, "stop", "--", unit)
+	_, code, err := s.run(ctx, []string{s.systemd, "stop", "--", unit})
+	if code == systemctlNotLoaded && exitOnly(err) == nil {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if code != 0 && code != systemctlNotLoaded {
+	if code != 0 {
 		return errors.New("recipe: systemctl exited " + strconv.Itoa(code))
 	}
 	return nil

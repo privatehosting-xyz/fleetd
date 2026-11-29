@@ -89,8 +89,7 @@ func (r *runState) doLaunchd(ctx context.Context, i int, s Step, content []byte)
 		if err := r.pinned(s.Name); err != nil {
 			return false, "", err
 		}
-		p := r.units[s.Name].path
-		return true, "", lsys.BootstrapJob(ctx, p)
+		return true, "", lsys.BootstrapJob(ctx, label)
 	case ActUnitRemove:
 		return r.removeJob(ctx, lsys, s.Name)
 	}
