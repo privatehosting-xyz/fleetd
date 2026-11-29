@@ -43,6 +43,17 @@ var rootDirs = []string{state.ModelStaging}
 // maxStateFile caps a file migrateState copies; the daemon reads none larger.
 const maxStateFile = 16 << 10
 
+// maxModelStateFile caps models.json, which holds a signed model list (state.maxModelFileBytes).
+const maxModelStateFile = 128 << 10
+
+// copyLimit is the most migrateState copies of the state file name.
+func copyLimit(name string) int {
+	if name == state.ModelFile {
+		return maxModelStateFile
+	}
+	return maxStateFile
+}
+
 // migrateHook is called after each step of migrateState that changes something. Tests make it
 // fail to stop a move part way, as a kill would.
 var migrateHook = func(step string) error { return nil }
@@ -304,7 +315,7 @@ func (o *Options) migrateState() error {
 // copyToRoot replaces the file e in the locked state directory with a root-owned 0600 copy.
 func (o *Options) copyToRoot(d *os.File, full string, e stateEntry) error {
 	p := filepath.Join(full, e.name)
-	data, err := readNoFollow(p, e.fi)
+	data, err := readNoFollow(p, e.fi, copyLimit(e.name))
 	if err != nil {
 		return err
 	}
@@ -362,7 +373,7 @@ func (o *Options) stripFileACL(full string, e stateEntry) error {
 
 // readNoFollow reads the regular file p, which must still be the file fi describes, without
 // following a link and without blocking on a FIFO.
-func readNoFollow(p string, fi fs.FileInfo) ([]byte, error) {
+func readNoFollow(p string, fi fs.FileInfo, limit int) ([]byte, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -375,11 +386,11 @@ func readNoFollow(p string, fi fs.FileInfo) ([]byte, error) {
 	if !ffi.Mode().IsRegular() || (fi != nil && !os.SameFile(fi, ffi)) {
 		return nil, errors.New("changed while install read it")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxStateFile+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxStateFile {
+	if len(data) > limit {
 		return nil, errors.New("too large")
 	}
 	return data, nil
@@ -403,7 +414,7 @@ func (o *Options) readStateFile(name string, old int) ([]byte, error) {
 		uid, _ := owner(fi)
 		return nil, fmt.Errorf("install: %s/%s is owned by uid %d, neither root nor %s", o.Layout.StateDir, name, uid, o.Layout.OldUser)
 	}
-	data, err := readNoFollow(p, fi)
+	data, err := readNoFollow(p, fi, maxStateFile)
 	if err != nil {
 		return nil, fmt.Errorf("install: %s/%s: %w", o.Layout.StateDir, name, err)
 	}

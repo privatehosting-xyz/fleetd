@@ -13,8 +13,8 @@ Two actions use the list:
 
 Both need Linux with the full sandbox, or macOS under its seatbelt sandbox, and an owner key built
 into the binary, the same as `recipe.apply` (see [recipes.md](recipes.md)). The macOS sandbox is
-weaker than the Linux one (see the README). On both, the model server listens on loopback with no
-sign-in, so any local process can reach it. Elsewhere the daemon does not offer the actions and
+weaker than the Linux one (see the README). On Linux the model server listens on loopback only; on macOS it does so when the recipe that
+installs it binds it there, which nothing enforces. On both it has no sign-in, so any local process can reach it. Elsewhere the daemon does not offer the actions and
 refuses them as `unsupported`. A list's `class` must be the machine's own class, `macos` on a Mac.
 
 ## Format

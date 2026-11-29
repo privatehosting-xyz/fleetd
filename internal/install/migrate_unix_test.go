@@ -202,20 +202,28 @@ func TestUpgradeRefused(t *testing.T) {
 			os.Mkdir(filepath.Join(dir, state.PendingFile), 0o700)
 		}, "not a regular file"},
 		"models as a link": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
-			os.Symlink("/etc", filepath.Join(dir, state.ModelStaging))
+			if err := os.Symlink("/etc", filepath.Join(dir, state.ModelStaging)); err != nil {
+				t.Fatal(err)
+			}
 		}, "not a real directory"},
 		"models as a file": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			os.WriteFile(filepath.Join(dir, state.ModelStaging), nil, 0o600)
 		}, "not a real directory"},
 		"models of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			p := filepath.Join(dir, state.ModelStaging)
-			os.Mkdir(p, 0o700)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
 			w.give(t, p)
 		}, "not a real directory"},
 		"models of a wrong mode": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			p := filepath.Join(dir, state.ModelStaging)
-			os.Mkdir(p, 0o700)
-			os.Chmod(p, 0o755)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}, "not a real directory"},
 		"models list of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			p := filepath.Join(dir, state.ModelFile)
@@ -324,6 +332,51 @@ func TestUpgradeKeepsModelState(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// TestUpgradeModelStateEdges: a model list larger than the other state files is copied whole when
+// it must be (wrong mode), and a link planted inside the staging folder is neither followed nor
+// changed.
+func TestUpgradeModelStateEdges(t *testing.T) {
+	_, o, out, w := oldInstall(t, Linux)
+	dir := filepath.Join(o.Root, Linux.StateDir)
+	big := bytes.Repeat([]byte("x"), 100<<10)
+	mp := filepath.Join(dir, state.ModelFile)
+	if err := os.WriteFile(mp, big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(mp, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stg := filepath.Join(dir, state.ModelStaging)
+	if err := os.Mkdir(stg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(o.Root, "target")
+	if err := os.WriteFile(target, []byte("t"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(stg, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got, _ := os.ReadFile(mp); !bytes.Equal(got, big) {
+		t.Fatal("model list damaged")
+	}
+	if fi, _ := os.Lstat(mp); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("models.json is %o", fi.Mode().Perm())
+	}
+	if fi, err := os.Lstat(target); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("link target changed: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(stg, "link")); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+		t.Fatal("link inside models/ changed")
+	}
+	if w.owned(stg) {
+		t.Fatal("staging folder is the old user's")
 	}
 }
 
