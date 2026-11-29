@@ -48,7 +48,7 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   model list that pins each blob by size and SHA-256 and names the hosts it may come from. The
   daemon downloads the blobs itself, inside its sandbox, into a root-only staging folder, checks
   them, and uploads them only to `127.0.0.1:11434`; `model.remove@1` deletes one. Like recipes they
-  need Linux and the full sandbox. See [docs/models.md](docs/models.md), and
+  need Linux with the full sandbox, or macOS with its much weaker one. See [docs/models.md](docs/models.md), and
   [docs/examples/models/example-list.json](docs/examples/models/example-list.json) for an example list.
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
@@ -498,8 +498,10 @@ stays the same one in Fleet:
 
 - Nothing is followed: the directory must be a real directory, and every entry a regular file
   with a name the daemon writes (`machine.key`, `pending.key`, `state.json`, or a temporary file
-  of an interrupted write). Each must be owned by root or by `fleetd`; `recipes.json` and
-  `recipes.lock` must already be root's. Anything else stops the upgrade before the daemon is
+  of an interrupted write), except `models/`, the model staging folder, which must be a real
+  directory owned by root with mode 700 (install leaves its contents alone). Each file must be
+  owned by root or by `fleetd`; `recipes.json`, `recipes.lock`, `models.json` and `models.lock`
+  must already be root's. Anything else stops the upgrade before the daemon is
   stopped or anything is changed, naming the entry.
 - The directory is then given to root and closed (700), so `fleetd` can change nothing in it,
   and checked again. Each file not yet root's is copied to a new root-owned 0600 file that is

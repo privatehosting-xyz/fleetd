@@ -818,10 +818,17 @@ func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.Syst
 	return eng
 }
 
+// modelsSupported reports whether models are loaded here: on Linux and macOS, where recipes
+// are applied (recipesOK), and nowhere else.
+func modelsSupported(goos string, recipesOK bool) bool {
+	return (goos == "linux" || goos == "darwin") && recipesOK
+}
+
 // modelEngine returns the engine for model.fetch and model.remove. It trusts the same owner keys
-// as recipes, fails closed the same way, and loads models only on Linux where recipes are
-// applied: as root, in the full sandbox. macOS applies recipes but takes no model lists yet. The
-// daemon downloads blobs itself, with file.fetch's client.
+// as recipes, fails closed the same way, and loads models on Linux and macOS, where recipes are
+// applied: as root, in the sandbox the platform has. The macOS sandbox is the weaker one, and the
+// model server on loopback has no sign-in on either. The daemon downloads blobs itself, with
+// file.fetch's client.
 func modelEngine(log *slog.Logger, dir state.Dir, class, goos string, recipes *recipe.Engine, development func() bool) *model.Engine {
 	keys, err := recipe.EmbeddedOwnerKeys()
 	if err != nil {
@@ -829,7 +836,7 @@ func modelEngine(log *slog.Logger, dir state.Dir, class, goos string, recipes *r
 	}
 	eng := model.New(model.Config{
 		OwnerKeys: keys, Class: class, Store: dir,
-		Supported:  func() bool { return goos == "linux" && recipes.Supported() },
+		Supported:  func() bool { return modelsSupported(goos, recipes.Supported()) },
 		Downloader: recipe.NewDownloader(recipe.DownloaderConfig{}), Logger: log, Development: development,
 	})
 	// Staged blobs a crash left that the held list does not pin are removed before any command.

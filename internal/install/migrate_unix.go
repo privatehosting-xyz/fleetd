@@ -34,13 +34,26 @@ var stateNames = []string{state.KeyFile, state.PendingFile, state.StateFile}
 // rootNames are the files only the root daemon writes, which must be root's already.
 var rootNames = []string{state.RecipeFile, state.RecipeLock, state.ModelFile, state.ModelLock}
 
-// rootDirs are the directories only the root daemon or install makes in the state directory, which
-// must be root's and 0700 already: the exchange directory of the update job, and the model engine's
-// staging folder. A move leaves them as they are.
-var rootDirs = []string{ExchangeName, state.ModelStaging}
+// rootDirs are the folders only the root daemon or install makes: the model staging folder and
+// the update job's exchange directory. Each must be a real directory (not a link), root's, mode
+// 0700. Its contents are left as they are: staged blobs and update files are checked again before
+// use (opened without following links), and a crash's leftovers are removed by whoever made them,
+// so install neither reads nor changes anything inside it.
+var rootDirs = []string{state.ModelStaging, ExchangeName}
 
 // maxStateFile caps a file migrateState copies; the daemon reads none larger.
 const maxStateFile = 16 << 10
+
+// maxModelStateFile caps models.json, which holds a signed model list (state.maxModelFileBytes).
+const maxModelStateFile = 128 << 10
+
+// copyLimit is the most migrateState copies of the state file name.
+func copyLimit(name string) int {
+	if name == state.ModelFile {
+		return maxModelStateFile
+	}
+	return maxStateFile
+}
 
 // migrateHook is called after each step of migrateState that changes something. Tests make it
 // fail to stop a move part way, as a kill would.
@@ -50,7 +63,6 @@ type stateEntry struct {
 	name string
 	fi   fs.FileInfo
 	temp bool // a temporary file of an atomic write that did not finish
-	dir  bool // one of rootDirs, left as it is
 }
 
 // oldUID is the uid of the older installs' daemon user, or -1 when there is none (or it is root,
@@ -139,22 +151,19 @@ func (o *Options) stateEntries(old int) ([]stateEntry, error) {
 		refuse := func(why string) error {
 			return fmt.Errorf("install: %s/%s %s; fleetd will not move a state directory it cannot account for, so move that away and run install again", p, name, why)
 		}
-		if !e.temp && slices.Contains(rootDirs, name) {
-			if e.fi, err = os.Lstat(filepath.Join(full, name)); err != nil {
-				return nil, err
-			}
-			if uid, _ := owner(e.fi); !e.fi.IsDir() || uid != o.trustedUID() || e.fi.Mode().Perm() != 0o700 {
-				return nil, refuse("is not a directory of root's alone")
-			}
-			e.dir = true
-			out = append(out, e)
-			continue
-		}
-		if !slices.Contains(stateNames, base) && !slices.Contains(rootNames, base) {
+		if !slices.Contains(stateNames, base) && !slices.Contains(rootNames, base) && !slices.Contains(rootDirs, base) {
 			return nil, refuse("is not a file fleetd writes")
 		}
 		if e.fi, err = os.Lstat(filepath.Join(full, name)); err != nil {
 			return nil, err
+		}
+		if slices.Contains(rootDirs, base) {
+			uid, _ := owner(e.fi)
+			if e.temp || e.fi.Mode()&fs.ModeSymlink != 0 || !e.fi.IsDir() || uid != o.trustedUID() || e.fi.Mode().Perm() != 0o700 {
+				return nil, refuse("is not a real directory owned by root with mode 0700, which only the root daemon makes")
+			}
+			out = append(out, e)
+			continue
 		}
 		if !e.fi.Mode().IsRegular() {
 			return nil, refuse("is not a regular file")
@@ -277,7 +286,14 @@ func (o *Options) migrateState() error {
 		return err
 	}
 	for _, e := range entries {
-		if e.temp || e.dir {
+		if e.temp {
+			continue
+		}
+		if e.fi.IsDir() {
+			// Root's already (checked above); only its ACL is removed, nothing inside is touched.
+			if err := o.stripFileACL(full, e); err != nil {
+				return fmt.Errorf("install: removing the ACL of %s/%s: %w", l.StateDir, e.name, err)
+			}
 			continue
 		}
 		if uid, _ := owner(e.fi); uid == o.trustedUID() && e.fi.Mode().Perm() == 0o600 && linkCount(e.fi) == 1 {
@@ -300,7 +316,7 @@ func (o *Options) migrateState() error {
 // copyToRoot replaces the file e in the locked state directory with a root-owned 0600 copy.
 func (o *Options) copyToRoot(d *os.File, full string, e stateEntry) error {
 	p := filepath.Join(full, e.name)
-	data, err := readNoFollow(p, e.fi)
+	data, err := readNoFollow(p, e.fi, copyLimit(e.name))
 	if err != nil {
 		return err
 	}
@@ -358,7 +374,7 @@ func (o *Options) stripFileACL(full string, e stateEntry) error {
 
 // readNoFollow reads the regular file p, which must still be the file fi describes, without
 // following a link and without blocking on a FIFO.
-func readNoFollow(p string, fi fs.FileInfo) ([]byte, error) {
+func readNoFollow(p string, fi fs.FileInfo, limit int) ([]byte, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -371,11 +387,11 @@ func readNoFollow(p string, fi fs.FileInfo) ([]byte, error) {
 	if !ffi.Mode().IsRegular() || (fi != nil && !os.SameFile(fi, ffi)) {
 		return nil, errors.New("changed while install read it")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxStateFile+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxStateFile {
+	if len(data) > limit {
 		return nil, errors.New("too large")
 	}
 	return data, nil
@@ -399,7 +415,7 @@ func (o *Options) readStateFile(name string, old int) ([]byte, error) {
 		uid, _ := owner(fi)
 		return nil, fmt.Errorf("install: %s/%s is owned by uid %d, neither root nor %s", o.Layout.StateDir, name, uid, o.Layout.OldUser)
 	}
-	data, err := readNoFollow(p, fi)
+	data, err := readNoFollow(p, fi, maxStateFile)
 	if err != nil {
 		return nil, fmt.Errorf("install: %s/%s: %w", o.Layout.StateDir, name, err)
 	}
