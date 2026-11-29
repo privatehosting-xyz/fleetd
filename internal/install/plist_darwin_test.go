@@ -17,6 +17,9 @@ const plutilPath = "/usr/bin/plutil"
 // launchd must get the daemon profile exactly as it is, with nothing lost to escaping.
 func TestLaunchdPlistLints(t *testing.T) {
 	if _, err := os.Stat(plutilPath); err != nil {
+		if os.Getenv("FLEETD_DARWIN_TESTS") == "1" {
+			t.Fatal("no plutil")
+		}
 		t.Skip("no plutil")
 	}
 	p := filepath.Join(t.TempDir(), "fleetd.plist")

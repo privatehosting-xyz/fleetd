@@ -185,8 +185,9 @@ type stateFile struct {
 	Signature   string `json:"signature,omitempty"`
 	ListVersion int64  `json:"list_version"`
 	ListHash    string `json:"list_hash,omitempty"`
-	// Loaded is, by name:tag, the entry each model was last created from and the digest the model
-	// server then listed it with.
+	// Loaded is, by name:tag in lower case (proto.ModelRefKey), the entry each model was last
+	// created from and the digest the model server then listed it with. Lists before upper-case
+	// tags were allowed held lower-case refs only, so their keys are already in this form.
 	Loaded map[string]loaded `json:"loaded"`
 }
 
@@ -340,7 +341,8 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	}
 	defer sg.close()
 
-	if l, ok := st.Loaded[ref]; ok && l.Entry == entry.hash() && tags[ref].digest == l.Digest && l.Digest != "" {
+	key := proto.ModelRefKey(ref)
+	if l, ok := st.Loaded[key]; ok && l.Entry == entry.hash() && lookup(tags, ref).digest == l.Digest && l.Digest != "" {
 		// Loaded from this entry already. Copies a crash left before they were deleted go now.
 		e.dropStaged(sg, entry)
 		res.Present = true
@@ -348,7 +350,7 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	}
 	var others int64
 	for name, m := range tags {
-		if name != ref {
+		if !proto.SameModelRef(name, ref) {
 			others += m.size
 		}
 	}
@@ -357,7 +359,12 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	}
 
 	// Bound the whole fetch by the sizes the owner signed.
-	bound := createBase + atRate(entry.model().Size, createRate)
+	blobs := entry.blobs()
+	var blobBytes int64
+	for _, l := range blobs {
+		blobBytes += l.Size
+	}
+	bound := createBase + atRate(blobBytes, createRate)
 	var largest int64
 	for _, l := range entry.Layers {
 		bound += 2 * (blobBase + atRate(l.Size, e.cfg.rate))
@@ -373,7 +380,7 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	cr := createRequest{Model: ref, Files: map[string]string{}}
 	for i := range entry.Layers {
 		l := &entry.Layers[i]
-		if l.MediaType == MediaModel {
+		if isBlob(l.MediaType) {
 			continue
 		}
 		fetched, rerr := e.stage(ctx, sg, list, entry, l)
@@ -389,40 +396,12 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 		}
 	}
 
-	// The model layer: skipped when the server holds it, else staged, uploaded and deleted.
-	m := entry.model()
-	cr.Files["model.gguf"] = m.Digest
-	has, ok := e.srv.hasBlob(ctx, m.hex())
-	if !ok {
-		return nil, failed(proto.ModelServerFailed)
-	}
-	if has {
-		res.Skipped++
-		if sg.remove(m.hex()) != nil || sg.sync() != nil {
-			return nil, failed(proto.ModelIO)
-		}
-	} else {
-		fetched, rerr := e.stage(ctx, sg, list, entry, m)
-		if rerr != nil {
+	// The blob layers, the model first: each is skipped when the server holds it, else staged,
+	// uploaded and deleted, one at a time.
+	for _, l := range blobs {
+		blobFile(&cr, l)
+		if rerr := e.blob(ctx, sg, list, entry, l, &res); rerr != nil {
 			return nil, rerr
-		}
-		if fetched {
-			res.Fetched++
-			res.Bytes += m.Size
-		}
-		// The staged copy stays on disk while the model server writes its own, so the floor must
-		// hold for a second copy before the upload starts.
-		if rerr := e.checkFree(sg, list, m.Size); rerr != nil {
-			return nil, rerr
-		}
-		e.at("upload-start")
-		if rerr := e.upload(ctx, sg, m); rerr != nil {
-			return nil, rerr
-		}
-		res.Uploaded++
-		e.at("uploaded")
-		if sg.remove(m.hex()) != nil || sg.sync() != nil {
-			return nil, failed(proto.ModelIO)
 		}
 	}
 	e.at("blobs-done")
@@ -441,7 +420,7 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	if again := l2.find(args.Name, args.Tag); again == nil || again.hash() != entry.hash() {
 		return nil, failed(proto.ModelListChanged)
 	}
-	cctx, ccancel := context.WithTimeout(ctx, createBase+atRate(m.Size, createRate))
+	cctx, ccancel := context.WithTimeout(ctx, createBase+atRate(blobBytes, createRate))
 	err = e.srv.create(cctx, cr)
 	ccancel()
 	if err != nil {
@@ -453,14 +432,16 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	if !ok {
 		return nil, failed(proto.ModelServerFailed)
 	}
-	got, listed := tags[ref]
-	if !listed || got.digest == "" {
+	// Matched without case: the server may keep the case of a model it already held under
+	// another spelling of the ref.
+	got := lookup(tags, ref)
+	if got.digest == "" {
 		return nil, failed(proto.ModelNotVisible)
 	}
-	if _, had := st2.Loaded[ref]; !had && len(st2.Loaded) >= maxLoaded {
+	if _, had := st2.Loaded[key]; !had && len(st2.Loaded) >= maxLoaded {
 		return nil, failed(proto.ModelStateError)
 	}
-	st2.Loaded[ref] = loaded{Entry: entry.hash(), Digest: got.digest}
+	st2.Loaded[key] = loaded{Entry: entry.hash(), Digest: got.digest}
 	if err := e.save(st2); err != nil {
 		log.Warn("model state", "err", err)
 		return nil, failed(proto.ModelStateError)
@@ -469,6 +450,60 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	e.dropStaged(sg, entry)
 	log.Info("model loaded", "model", ref, "list", list.Version, "fetched", res.Fetched, "bytes", res.Bytes)
 	return finish()
+}
+
+// blobFile names blob layer l in the create call, by digest, under a file name that is a constant:
+// the model and the projector in files (the model server tells them apart by their GGUF metadata),
+// the draft in draft_files, which the model server records as a draft layer. Nothing the list
+// supplies but the digest reaches the call.
+func blobFile(cr *createRequest, l *Layer) {
+	switch l.MediaType {
+	case MediaModel:
+		cr.Files["model.gguf"] = l.Digest
+	case MediaProjector:
+		cr.Files["mmproj.gguf"] = l.Digest
+	case MediaDraft:
+		cr.DraftFiles = map[string]string{"draft.gguf": l.Digest}
+	}
+}
+
+// blob makes the model server hold blob layer l: skipped when it holds it already, else staged,
+// checked, uploaded, confirmed and deleted from the staging folder.
+func (e *Engine) blob(ctx context.Context, sg *staging, list *List, entry *Entry, l *Layer, res *proto.ModelFetchResult) *proto.ResultError {
+	has, ok := e.srv.hasBlob(ctx, l.hex())
+	if !ok {
+		return failed(proto.ModelServerFailed)
+	}
+	if has {
+		res.Skipped++
+		if sg.remove(l.hex()) != nil || sg.sync() != nil {
+			return failed(proto.ModelIO)
+		}
+		return nil
+	}
+	fetched, rerr := e.stage(ctx, sg, list, entry, l)
+	if rerr != nil {
+		return rerr
+	}
+	if fetched {
+		res.Fetched++
+		res.Bytes += l.Size
+	}
+	// The staged copy stays on disk while the model server writes its own, so the floor must
+	// hold for a second copy before the upload starts.
+	if rerr := e.checkFree(sg, list, l.Size); rerr != nil {
+		return rerr
+	}
+	e.at("upload-start")
+	if rerr := e.upload(ctx, sg, l); rerr != nil {
+		return rerr
+	}
+	res.Uploaded++
+	e.at("uploaded")
+	if sg.remove(l.hex()) != nil || sg.sync() != nil {
+		return failed(proto.ModelIO)
+	}
+	return nil
 }
 
 // checkFree fails with no_space when the staging folder's file system has less than the list's
@@ -643,11 +678,13 @@ func (j *Job) Remove(ctx context.Context, raw json.RawMessage) (json.RawMessage,
 	if !ok {
 		return nil, failed(proto.ModelServerFailed)
 	}
-	if _, still := tags[ref]; still {
+	// Matched without case, as the model server matches the ref it was asked to delete.
+	if _, still := find(tags, ref); still {
 		return nil, failed(proto.ModelStillPresent)
 	}
-	if _, had := st.Loaded[ref]; had {
-		delete(st.Loaded, ref)
+	key := proto.ModelRefKey(ref)
+	if _, had := st.Loaded[key]; had {
+		delete(st.Loaded, key)
 		if err := e.save(st); err != nil {
 			e.cfg.Logger.Warn("model state", "err", err)
 			return nil, failed(proto.ModelStateError)
@@ -680,13 +717,39 @@ func unlisted(tags map[string]served, list *List) []string {
 	return out
 }
 
+// listed reports whether list has an entry for the model the server lists as ref, compared without
+// case as the server compares them.
 func listed(list *List, ref string) bool {
 	for i := range list.Models {
-		if list.Models[i].Ref() == ref {
+		if proto.SameModelRef(list.Models[i].Ref(), ref) {
 			return true
 		}
 	}
 	return false
+}
+
+// find returns what tags holds under ref, compared without case, and whether it holds it at all.
+// When the server lists the ref under more than one spelling, which it never should, the answer
+// has no digest, so the model is never taken as loaded from the list.
+func find(tags map[string]served, ref string) (served, bool) {
+	var out served
+	n := 0
+	for name, m := range tags {
+		if proto.SameModelRef(name, ref) {
+			out = m
+			n++
+		}
+	}
+	if n > 1 {
+		out.digest = ""
+	}
+	return out, n > 0
+}
+
+// lookup is find without the second answer: a model the server does not list has no digest.
+func lookup(tags map[string]served, ref string) served {
+	m, _ := find(tags, ref)
+	return m
 }
 
 // Cleanup runs at daemon start, before any command is taken: it removes from the staging folder

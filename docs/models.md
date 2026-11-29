@@ -34,15 +34,24 @@ Each entry:
 
 | Field | Meaning |
 | --- | --- |
-| `name`, `tag` | The model is created as `name:tag`. Each is lower-case letters, digits, `.`, `_` and `-`, up to 64, starting with a letter or digit, and may not hold `..`. Upper case is refused because the model server compares names without case. Each `name:tag` once per list. |
+| `name`, `tag` | The model is created as `name:tag`. The name is lower-case ASCII letters, digits, `.`, `_` and `-`; the tag may also hold upper-case ASCII letters (registries use tags such as `9b-q4_K_M`). Each is up to 64, starts with a letter or digit, and may not hold `..`. Each `name:tag` once per list, compared without case: two entries that differ only in the case of the tag are refused, because the model server compares names without case. |
 | `source` | An `https://` base URL on an allowed host, with no user, query, fragment, `..` or trailing slash (a port may be given). A layer is downloaded from `source + "/blobs/" + digest`. |
-| `layers` | 1 to 5 layers, each `{digest, size, media_type}`. |
+| `layers` | 1 to 7 layers, each `{digest, size, media_type}`. |
 
 A `digest` is `sha256:` and 64 lower-case hex digits, and each is used once in an entry. Exactly
-one layer is the model (`application/vnd.ollama.image.model`, 1 byte to 1 TiB). The others are at
-most one each of `application/vnd.ollama.image.template`, `.system`, `.params` and `.license`, each
-at most 64 KiB, UTF-8 text; `params` must be a JSON object. Any other media type (projectors,
-adapters) is refused. The sum of an entry's sizes may not exceed `max_total_bytes`.
+one layer is the model (`application/vnd.ollama.image.model`, 1 byte to 1 TiB). An entry may also
+have at most one projector (`application/vnd.ollama.image.projector`, the vision part of a model)
+and at most one draft (`application/vnd.ollama.image.draft`, a small model for speculative
+decoding), each 1 byte to 1 TiB and pinned like the model. The others are at most one each of
+`application/vnd.ollama.image.template`, `.system`, `.params` and `.license`, each at most 64 KiB,
+UTF-8 text; `params` must be a JSON object. Any other media type, adapters included, is refused,
+and media types are compared exactly. The sum of an entry's sizes, projector and draft included,
+may not exceed `max_total_bytes`.
+
+Matching is without case wherever the model server is involved: a model the server lists as
+`name:TAG` is the entry `name:tag`, and the daemon remembers loaded models under the lower-case
+`name:tag`. If the server lists the same model under two spellings, the daemon does not take
+either as the loaded one.
 
 [examples/models/example-list.json](examples/models/example-list.json) is an example only: its hosts are
 `example.com` names and its digests are made up, so nothing would download.
@@ -73,7 +82,8 @@ in the [README](../README.md#development-mode).
    digest, size and media type from it. Download each blob once and check its byte size and
    SHA-256 against what you wrote.
 3. Read the template, system, params and license layers: they become the model's prompt template,
-   system prompt, parameters and license.
+   system prompt, parameters and license. Copy a projector or draft layer only if the registry's
+   manifest has one; leaving it out loads the model without vision or without its draft.
 4. `class` is the class meant to hold these models, and `version` is higher than the last list
    you signed for that class.
 5. `max_total_bytes` is no larger than the disk the model server writes to can hold, and
@@ -119,7 +129,7 @@ A **failure** (`failed`) may leave staged or uploaded blobs, which a rerun reuse
 | --- | --- |
 | `download` | A blob could not be downloaded: refused connection, bad status, a redirect off the allowed hosts, to HTTP or past 5 redirects. |
 | `size_mismatch`, `hash_mismatch` | A blob is not the one pinned. The partial download is deleted. |
-| `no_space` | Less than `min_free_bytes` plus the blob would be free, checked before each download and again before the model layer's upload, since the staged copy stays on disk while the model server writes its own. |
+| `no_space` | Less than `min_free_bytes` plus the blob would be free, checked before each download and again before the upload of the model, projector or draft, since the staged copy stays on disk while the model server writes its own. |
 | `timeout` | A download stalled, ran slower than 1 MiB/s, or the whole fetch ran out of time. |
 | `io` | The staging folder could not be written or read. |
 | `server_down` | The model server did not answer as expected. |
@@ -135,15 +145,22 @@ A **failure** (`failed`) may leave staged or uploaded blobs, which a rerun reuse
 3. Ask the server's `/api/tags`; if it lists `name:tag` with the digest the daemon recorded for
    this entry, return `present`.
 4. Check `max_total_bytes` and the free space, and set the overall deadline: per layer twice
-   (2 minutes plus its size at 1 MiB/s), plus 5 minutes plus the model's size at 16 MiB/s for the
-   create call, at most 24 hours.
+   (2 minutes plus its size at 1 MiB/s), plus 5 minutes plus the size of the model, projector and
+   draft at 16 MiB/s for the create call, at most 24 hours.
 5. Stage each small layer and read it in.
-6. For the model layer: skip it if the server already has the blob (`HEAD /api/blobs/...`);
+6. For the model layer, then the projector and the draft: skip each if the server already has the
+   blob (`HEAD /api/blobs/...`);
    otherwise stage it, check the free space again, upload it while hashing it again, confirm with `HEAD`, and delete the staged
    copy.
 7. Read the held list again; if it changed, fail with `list_changed`.
 8. `POST /api/create` with the blob digests and the small layers' text (never `from`, so the server
-   pulls nothing), then check `/api/tags` lists it, record it and delete the staged copies.
+   pulls nothing), then check `/api/tags` lists it, record it and delete the staged copies. The
+   daemon never writes the manifest: it names the blobs under fixed names, `model.gguf` and
+   `mmproj.gguf` in `files` and `draft.gguf` in `draft_files`, and the model server writes the
+   manifest from its own name for the model. Nothing a list gives is used as a path or run. The
+   model server sets a file's media type from the GGUF itself, so a projector layer that is
+   not a projector GGUF does not load as one, and it refuses an adapter GGUF. A model server too
+   old to know `draft_files` ignores it and creates the model without the draft.
 
 Dropping an entry from a newer list does not remove the model; use `model.remove`.
 
@@ -211,7 +228,7 @@ start or the rerun of the same fetch resolves each:
 | --- | --- |
 | List | 32 KiB, 64 entries, 16 hosts |
 | Signature | 4 KiB |
-| Layers | 5 per entry; model 1 TiB, small layers 64 KiB |
+| Layers | 7 per entry; model, projector and draft 1 TiB each, small layers 64 KiB |
 | Redirects | 5, all on `allowed_hosts`, HTTPS only |
 | Download speed floor | 1 MiB/s |
 | Whole fetch | 24 hours at most |
@@ -223,4 +240,4 @@ start or the rerun of the same fetch resolves each:
 - No separate download account (see Download).
 - No resumed downloads.
 - Free space is measured only on the staging file system, not where the model server writes.
-- Projector and adapter layers, and other manifest fields, are not supported.
+- Adapter layers, and other manifest fields, are not supported.

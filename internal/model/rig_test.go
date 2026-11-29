@@ -94,6 +94,13 @@ func (g *registry) add(b []byte) string {
 	return h
 }
 
+// put serves b under hex digest h, whether or not it is b's digest.
+func (g *registry) put(h string, b []byte) {
+	g.mu.Lock()
+	g.blobs[h] = b
+	g.mu.Unlock()
+}
+
 func (g *registry) hit(mode, h string) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -257,17 +264,26 @@ func (o *ollama) serve(w http.ResponseWriter, r *http.Request) {
 			o.t.Errorf("create sent from: %s", body)
 		}
 		files, _ := req["files"].(map[string]any)
+		drafts, _ := req["draft_files"].(map[string]any)
 		var size int64
-		for _, d := range files {
-			h := strings.TrimPrefix(d.(string), "sha256:")
-			b, ok := o.blobs[h]
-			if !ok {
-				http.Error(w, "missing blob", http.StatusBadRequest)
-				return
+		for _, set := range []map[string]any{files, drafts} {
+			for _, d := range set {
+				h := strings.TrimPrefix(d.(string), "sha256:")
+				b, ok := o.blobs[h]
+				if !ok {
+					http.Error(w, "missing blob", http.StatusBadRequest)
+					return
+				}
+				size += int64(len(b))
 			}
-			size += int64(len(b))
 		}
-		o.models[req["model"].(string)] = fakeModel{digest: hexSum(body), size: size, req: req}
+		// As the real server does, a model it holds under another case of the ref keeps its
+		// spelling.
+		name := req["model"].(string)
+		if old, ok := o.foldName(name); ok {
+			name = old
+		}
+		o.models[name] = fakeModel{digest: hexSum(body), size: size, req: req}
 		io.WriteString(w, `{"status":"success"}`)
 	case p == "/api/tags" && r.Method == http.MethodGet:
 		type m struct {
@@ -287,16 +303,28 @@ func (o *ollama) serve(w http.ResponseWriter, r *http.Request) {
 			Model string `json:"model"`
 		}
 		json.NewDecoder(r.Body).Decode(&req)
-		if _, ok := o.models[req.Model]; !ok {
+		name, ok := o.foldName(req.Model)
+		if !ok {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
 		if !o.sticky {
-			delete(o.models, req.Model)
+			delete(o.models, name)
 		}
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// foldName finds the model the server holds as ref, compared without case as the real server does.
+// The caller holds o.mu.
+func (o *ollama) foldName(ref string) (string, bool) {
+	for n := range o.models {
+		if strings.EqualFold(n, ref) {
+			return n, true
+		}
+	}
+	return "", false
 }
 
 func hexSum(b []byte) string {
@@ -327,6 +355,8 @@ type rig struct {
 	tmpl   []byte
 	params []byte
 	system []byte
+	proj   []byte // a projector layer, after addProjector
+	draft  []byte // a draft layer, after addProjector
 }
 
 func newRig(t *testing.T) *rig {

@@ -128,11 +128,13 @@ func (s *server) putBlob(ctx context.Context, h string, r io.Reader, size int64)
 	return nil
 }
 
-// createRequest is the body of the create call: the model's file by digest, the small layers as
-// text. "from" is never sent: the server makes the model only from blobs it holds.
+// createRequest is the body of the create call: the model's and the projector's files and the
+// draft's by digest, the small layers as text. "from" is never sent: the server makes the model
+// only from blobs it holds.
 type createRequest struct {
 	Model      string            `json:"model"`
 	Files      map[string]string `json:"files"`
+	DraftFiles map[string]string `json:"draft_files,omitempty"`
 	Template   string            `json:"template,omitempty"`
 	System     string            `json:"system,omitempty"`
 	License    string            `json:"license,omitempty"`
