@@ -193,18 +193,27 @@ func TestDaemonUpdateReportResentUntilRead(t *testing.T) {
 	r.srv.SetNoAck(true)
 	r.cfg.MinHeartbeat, r.cfg.MaxHeartbeat = 30*time.Millisecond, 30*time.Millisecond
 	s = r.begin()
+	// The fake gets a report before the agent counts it sent, so the last one may arrive while
+	// the engine still offers it: each session is waited on for a report or for the engine to
+	// give it up.
 	sessions := map[string]bool{}
-	for {
-		rep := nextReport(t, s)
-		if rep.Session != s.ID || rep.Phase != proto.UpdateHandedOver {
-			t.Fatalf("report %+v in %s", rep, s.ID)
+	givenUp := func() bool { _, _, ok := r.eng.Report(); return !ok }
+	deadline := time.After(20 * time.Second)
+	for !givenUp() {
+		select {
+		case rep := <-s.Updates:
+			if rep.Session != s.ID || rep.Phase != proto.UpdateHandedOver {
+				t.Fatalf("report %+v in %s", rep, s.ID)
+			}
+			sessions[s.ID] = true
+			waitDone(t, s)
+			if !givenUp() {
+				s = r.session()
+			}
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("the report was neither sent again nor given up")
 		}
-		sessions[s.ID] = true
-		if _, _, ok := r.eng.Report(); !ok {
-			break
-		}
-		waitDone(t, s)
-		s = r.session()
 	}
 	if len(sessions) < 2 {
 		t.Fatalf("sent in %d sessions", len(sessions))
