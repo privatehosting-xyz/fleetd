@@ -222,6 +222,9 @@ const (
 	InferenceStopLength    = "length"     // the model reached max_tokens
 	InferenceStopOutputCap = "output_cap" // the daemon stopped the model at MaxChatOutputBytes
 	InferenceStopOther     = "other"      // the model server gave another reason
+	// InferenceStopEmptyAnswer: the model sent reasoning text but no answer, usually because
+	// max_tokens ran out while it reasoned. The reasoning is not passed on.
+	InferenceStopEmptyAnswer = "empty_answer"
 )
 
 // Error codes of a done that did not finish. Never upstream text.
@@ -239,7 +242,7 @@ const (
 )
 
 var (
-	inferenceStops  = map[string]bool{InferenceStopStop: true, InferenceStopLength: true, InferenceStopOutputCap: true, InferenceStopOther: true}
+	inferenceStops  = map[string]bool{InferenceStopStop: true, InferenceStopLength: true, InferenceStopOutputCap: true, InferenceStopOther: true, InferenceStopEmptyAnswer: true}
 	inferenceErrors = map[string]bool{
 		InferenceErrCancelled: true, InferenceErrDeadline: true, InferenceErrDutyCap: true,
 		InferenceErrBackpressure: true, InferenceErrRecipe: true, InferenceErrUnreachable: true,
