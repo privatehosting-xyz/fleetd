@@ -50,8 +50,11 @@ type Facts struct {
 	// DevelopmentMode is true while root's development mode file is in place and passes its
 	// checks: the daemon then takes recipes and model lists without a valid owner signature.
 	// Absent (false) otherwise, and from an older daemon.
-	DevelopmentMode bool     `json:"development_mode,omitempty"`
-	Errors          []string `json:"errors,omitempty"`
+	DevelopmentMode bool `json:"development_mode,omitempty"`
+	// MacMemory is the detailed memory reading of a Mac, in addition to Memory. Absent on Linux
+	// and from an older daemon.
+	MacMemory *MacMemory `json:"mac_memory,omitempty"`
+	Errors    []string   `json:"errors,omitempty"`
 }
 
 // Sandbox levels.
@@ -110,6 +113,36 @@ type MemFacts struct {
 	Total     int64 `json:"total"`
 	Available int64 `json:"available"`
 }
+
+// MacMemory is what a Mac reports about its memory, in bytes unless a name says otherwise. A
+// number that could not be read is absent (unknown), never 0. The total is in Facts.Memory.
+type MacMemory struct {
+	PageSize   *int64 `json:"page_size,omitempty"`
+	Free       *int64 `json:"free,omitempty"`
+	Active     *int64 `json:"active,omitempty"`
+	Inactive   *int64 `json:"inactive,omitempty"`
+	Wired      *int64 `json:"wired,omitempty"`
+	Compressed *int64 `json:"compressed,omitempty"` // pages the compressor occupies
+	Purgeable  *int64 `json:"purgeable,omitempty"`
+	SwapUsed   *int64 `json:"swap_used,omitempty"`
+	SwapTotal  *int64 `json:"swap_total,omitempty"`
+	// Pressure is the kernel's memory-pressure level: one of the Pressure words.
+	Pressure string `json:"pressure"`
+	// GPUWiredLimitMB is the iogpu.wired_limit_mb setting. 0 is a real value: no limit set, the
+	// system default applies.
+	GPUWiredLimitMB *int64 `json:"gpu_wired_limit_mb,omitempty"`
+	// UsableForModels is a conservative estimate of the memory a model could take now (see
+	// docs/memory.md).
+	UsableForModels *int64 `json:"usable_for_models,omitempty"`
+}
+
+// Memory pressure words.
+const (
+	PressureNormal   = "normal"
+	PressureWarn     = "warn"
+	PressureCritical = "critical"
+	PressureUnknown  = "unknown"
+)
 
 // Disk is one mount point named in the policy.
 type Disk struct {

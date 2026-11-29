@@ -41,15 +41,20 @@ func (c *Collector) collectOS(ctx context.Context, f *proto.Facts, fail func(str
 	f.CPU.Cores = int64(runtime.NumCPU())
 	if total, err := unix.SysctlUint64("hw.memsize"); err == nil {
 		f.Memory.Total = int64(total)
+		var pages *VMPages
 		if out, err := c.Run(ctx, vmStatPath); err == nil {
 			if a, err := ParseVMStat(out); err == nil {
 				f.Memory.Available = a
 			} else {
 				fail(ErrMemory)
 			}
+			if p, err := ParseVMStatPages(out); err == nil {
+				pages = &p
+			}
 		} else {
 			fail(ErrMemory)
 		}
+		c.macMemory(f, pages)
 	} else {
 		fail(ErrMemory)
 	}
@@ -92,6 +97,29 @@ func (c *Collector) collectOS(ctx context.Context, f *proto.Facts, fail func(str
 			f.GPUs[i].UsableMB = f.GPUs[i].MemoryMB
 		}
 	}
+}
+
+// macMemory adds the Mac memory facts: page counts from vm_stat (already read, a fixed program),
+// the rest from sysctl. A value that cannot be read is left unknown.
+func (c *Collector) macMemory(f *proto.Facts, pages *VMPages) {
+	swapTotal, swapUsed := int64(-1), int64(-1)
+	if raw, err := unix.SysctlRaw("vm.swapusage"); err == nil {
+		if t, u, err := ParseSwapUsage(raw); err == nil {
+			swapTotal, swapUsed = t, u
+		}
+	}
+	pressure := proto.PressureUnknown
+	if lv, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level"); err == nil {
+		pressure = PressureWord(lv)
+	}
+	apple := runtime.GOARCH == "arm64"
+	limit := int64(-1)
+	if apple {
+		if v, err := unix.SysctlUint32("iogpu.wired_limit_mb"); err == nil {
+			limit = int64(v)
+		}
+	}
+	f.MacMemory = MacMemoryFrom(pages, f.Memory.Total, swapTotal, swapUsed, limit, pressure, apple)
 }
 
 func (c *Collector) disk(mount string) proto.Disk {

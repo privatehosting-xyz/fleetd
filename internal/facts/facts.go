@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -470,6 +471,145 @@ func ParseVMStat(data []byte) (int64, error) {
 		return 0, errors.New("no page size")
 	}
 	return pages * page, nil
+}
+
+// VMPages are the page counts of vm_stat output; a count it did not give is -1 (unknown).
+type VMPages struct {
+	PageSize                                                          int64
+	Free, Active, Inactive, Wired, Compressed, Purgeable, Speculative int64
+}
+
+// ParseVMStatPages reads the page size and the page counts from vm_stat output.
+func ParseVMStatPages(data []byte) (VMPages, error) {
+	v := VMPages{Free: -1, Active: -1, Inactive: -1, Wired: -1, Compressed: -1, Purgeable: -1, Speculative: -1}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := sc.Text()
+		if i := strings.Index(line, "page size of "); i >= 0 {
+			if f := strings.Fields(line[i+len("page size of "):]); len(f) > 0 {
+				v.PageSize, _ = strconv.ParseInt(f[0], 10, 64)
+			}
+			continue
+		}
+		k, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(val), "."), 10, 64)
+		if err != nil || n < 0 {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "Pages free":
+			v.Free = n
+		case "Pages active":
+			v.Active = n
+		case "Pages inactive":
+			v.Inactive = n
+		case "Pages wired down":
+			v.Wired = n
+		case "Pages occupied by compressor":
+			v.Compressed = n
+		case "Pages purgeable":
+			v.Purgeable = n
+		case "Pages speculative":
+			v.Speculative = n
+		}
+	}
+	if v.PageSize <= 0 || v.PageSize > 1<<20 {
+		return VMPages{}, errors.New("no page size")
+	}
+	return v, nil
+}
+
+// ParseSwapUsage reads the xsw_usage structure the vm.swapusage sysctl returns: total, available
+// and used bytes, each 64 bits, little-endian. Anything shorter is refused.
+func ParseSwapUsage(raw []byte) (total, used int64, err error) {
+	if len(raw) < 24 {
+		return 0, 0, errors.New("short swap usage")
+	}
+	t := binary.LittleEndian.Uint64(raw[0:8])
+	u := binary.LittleEndian.Uint64(raw[16:24])
+	if t > 1<<62 || u > 1<<62 {
+		return 0, 0, errors.New("swap usage out of range")
+	}
+	return int64(t), int64(u), nil
+}
+
+// PressureWord names a kern.memorystatus_vm_pressure_level value: 1 normal, 2 warn, 4 critical.
+func PressureWord(level uint32) string {
+	switch level {
+	case 1:
+		return proto.PressureNormal
+	case 2:
+		return proto.PressureWarn
+	case 4:
+		return proto.PressureCritical
+	}
+	return proto.PressureUnknown
+}
+
+// MacMemoryFrom builds the Mac memory facts. pages may be the zero value when vm_stat failed;
+// swapTotal, swapUsed, gpuLimitMB and pressureLevel are nil or negative when unreadable;
+// appleSilicon says the GPU shares the machine's memory.
+func MacMemoryFrom(pages *VMPages, total int64, swapTotal, swapUsed, gpuLimitMB int64, pressure string, appleSilicon bool) *proto.MacMemory {
+	m := &proto.MacMemory{Pressure: pressure}
+	if m.Pressure == "" {
+		m.Pressure = proto.PressureUnknown
+	}
+	bytesOf := func(n int64) *int64 {
+		if pages == nil || n < 0 || n > (1<<62)/pages.PageSize {
+			return nil
+		}
+		b := n * pages.PageSize
+		return &b
+	}
+	opt := func(n int64) *int64 {
+		if n < 0 {
+			return nil
+		}
+		return &n
+	}
+	var free, wired, purgeable *int64
+	if pages != nil {
+		ps := pages.PageSize
+		m.PageSize = &ps
+		m.Free, m.Active, m.Inactive = bytesOf(pages.Free), bytesOf(pages.Active), bytesOf(pages.Inactive)
+		m.Wired, m.Compressed, m.Purgeable = bytesOf(pages.Wired), bytesOf(pages.Compressed), bytesOf(pages.Purgeable)
+		free, wired, purgeable = m.Free, m.Wired, m.Purgeable
+	}
+	m.SwapTotal, m.SwapUsed = opt(swapTotal), opt(swapUsed)
+	m.GPUWiredLimitMB = opt(gpuLimitMB)
+	m.UsableForModels = UsableForModels(free, purgeable, wired, total, gpuLimitMB, m.Pressure, appleSilicon)
+	return m
+}
+
+// UsableForModels is the conservative estimate of the memory a model could take now: free plus
+// purgeable pages (vm_stat's free already leaves out speculative ones), and on Apple silicon no
+// more than what the GPU wired limit leaves above the memory already wired. A limit of 0 (system
+// default) is taken as two thirds of the machine's memory. At critical pressure it is 0. Nil
+// (unknown) when a number it needs is missing, or the pressure is not known.
+func UsableForModels(free, purgeable, wired *int64, total, gpuLimitMB int64, pressure string, appleSilicon bool) *int64 {
+	if free == nil || purgeable == nil || pressure == proto.PressureUnknown {
+		return nil
+	}
+	if pressure == proto.PressureCritical {
+		z := int64(0)
+		return &z
+	}
+	u := *free + *purgeable
+	if appleSilicon {
+		if wired == nil || total <= 0 {
+			return nil
+		}
+		limit := total / 3 * 2
+		if gpuLimitMB > 0 {
+			limit = min(gpuLimitMB<<20, total)
+		}
+		u = min(u, limit-*wired)
+	}
+	u = max(u, 0)
+	return &u
 }
 
 // ParseSystemProfilerDisplays reads system_profiler -json SPDisplaysDataType.

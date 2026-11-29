@@ -2,6 +2,7 @@ package facts
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -315,5 +316,121 @@ func TestPackageManager(t *testing.T) {
 		if got := c.packageManager(); got != want {
 			t.Errorf("%s: %q", files, got)
 		}
+	}
+}
+
+const vmStatFixture = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               1000.
+Pages active:                             2000.
+Pages inactive:                           3000.
+Pages speculative:                         100.
+Pages wired down:                         4000.
+Pages purgeable:                           500.
+Pages occupied by compressor:              700.
+`
+
+func TestParseVMStatPages(t *testing.T) {
+	v, err := ParseVMStatPages([]byte(vmStatFixture))
+	if err != nil || v.PageSize != 16384 || v.Free != 1000 || v.Active != 2000 || v.Inactive != 3000 ||
+		v.Wired != 4000 || v.Purgeable != 500 || v.Compressed != 700 || v.Speculative != 100 {
+		t.Fatalf("%+v %v", v, err)
+	}
+	v, err = ParseVMStatPages([]byte("Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 5.\n"))
+	if err != nil || v.Free != 5 || v.Wired != -1 || v.Compressed != -1 {
+		t.Fatalf("%+v %v", v, err)
+	}
+	for _, bad := range []string{"", "Pages free: 1.\n", "(page size of 0 bytes)\n", "(page size of 99999999 bytes)\n"} {
+		if _, err := ParseVMStatPages([]byte(bad)); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+func TestParseSwapUsage(t *testing.T) {
+	raw := make([]byte, 32)
+	binary.LittleEndian.PutUint64(raw[0:], 8<<30)
+	binary.LittleEndian.PutUint64(raw[8:], 6<<30)
+	binary.LittleEndian.PutUint64(raw[16:], 2<<30)
+	tot, used, err := ParseSwapUsage(raw)
+	if err != nil || tot != 8<<30 || used != 2<<30 {
+		t.Fatal(tot, used, err)
+	}
+	if _, _, err := ParseSwapUsage(raw[:23]); err == nil {
+		t.Fatal("short accepted")
+	}
+	binary.LittleEndian.PutUint64(raw[0:], 1<<63)
+	if _, _, err := ParseSwapUsage(raw); err == nil {
+		t.Fatal("huge accepted")
+	}
+}
+
+func TestPressureWord(t *testing.T) {
+	for in, want := range map[uint32]string{1: "normal", 2: "warn", 4: "critical", 0: "unknown", 3: "unknown", 8: "unknown"} {
+		if got := PressureWord(in); got != want {
+			t.Fatalf("%d: %s", in, got)
+		}
+	}
+}
+
+func TestMacMemoryFrom(t *testing.T) {
+	v, _ := ParseVMStatPages([]byte(vmStatFixture))
+	const page = 16384
+	total := int64(16 << 30)
+	m := MacMemoryFrom(&v, total, 8<<30, 1<<30, 0, proto.PressureNormal, true)
+	if *m.Free != 1000*page || *m.Wired != 4000*page || *m.Compressed != 700*page || *m.SwapUsed != 1<<30 || *m.GPUWiredLimitMB != 0 {
+		t.Fatalf("%+v", m)
+	}
+	// free + purgeable = 1500 pages, well under the 2/3 default limit minus wired.
+	if *m.UsableForModels != 1500*page {
+		t.Fatalf("usable %d", *m.UsableForModels)
+	}
+	// A low GPU limit caps it: 100 MiB limit is below what is wired, so nothing is usable.
+	m = MacMemoryFrom(&v, total, -1, -1, 50, proto.PressureWarn, true)
+	if *m.UsableForModels != 0 || m.SwapTotal != nil || m.SwapUsed != nil {
+		t.Fatalf("%+v", m)
+	}
+	// A limit leaving 1 MiB above wired.
+	limitMB := int64(4000*page>>20) + 1
+	m = MacMemoryFrom(&v, total, -1, -1, limitMB, proto.PressureNormal, true)
+	if *m.UsableForModels != limitMB<<20-4000*page {
+		t.Fatalf("usable %d", *m.UsableForModels)
+	}
+	// Critical pressure: zero. Unknown pressure: unknown. Intel: no cap.
+	if *MacMemoryFrom(&v, total, -1, -1, 0, proto.PressureCritical, true).UsableForModels != 0 {
+		t.Fatal("critical")
+	}
+	if MacMemoryFrom(&v, total, -1, -1, 0, "", true).UsableForModels != nil {
+		t.Fatal("unknown pressure")
+	}
+	if u := MacMemoryFrom(&v, total, -1, -1, -1, proto.PressureNormal, false).UsableForModels; u == nil || *u != 1500*page {
+		t.Fatal("intel")
+	}
+	// No vm_stat: everything from it unknown, never zero.
+	m = MacMemoryFrom(nil, total, -1, -1, -1, proto.PressureNormal, true)
+	if m.Free != nil || m.Wired != nil || m.PageSize != nil || m.UsableForModels != nil || m.Pressure != "normal" {
+		t.Fatalf("%+v", m)
+	}
+	// Wired unknown on Apple silicon: usable unknown.
+	v.Wired = -1
+	if m := MacMemoryFrom(&v, total, -1, -1, 0, proto.PressureNormal, true); m.Wired != nil || m.UsableForModels != nil {
+		t.Fatalf("%+v", m)
+	}
+}
+
+func TestMacMemoryJSONCompatible(t *testing.T) {
+	f := proto.Facts{Hostname: "h", Memory: proto.MemFacts{Total: 1}}
+	b, _ := json.Marshal(f)
+	if strings.Contains(string(b), "mac_memory") {
+		t.Fatalf("absent value is written: %s", b)
+	}
+	v, _ := ParseVMStatPages([]byte(vmStatFixture))
+	f.MacMemory = MacMemoryFrom(&v, 16<<30, -1, -1, -1, "", true)
+	b, _ = json.Marshal(f)
+	var back proto.Facts
+	if err := json.Unmarshal(b, &back); err != nil || back.MacMemory == nil || back.MacMemory.Pressure != "unknown" {
+		t.Fatalf("%s %v", b, err)
+	}
+	if strings.Contains(string(b), `"swap_used"`) {
+		t.Fatalf("unknown written: %s", b)
 	}
 }
