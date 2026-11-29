@@ -60,7 +60,8 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   memory for a GPU that has some; on a Mac with Apple silicon, the limit set in the
   `iogpu.wired_limit_mb` sysctl, left out when that is 0 since the default macOS applies then
   cannot be read. The facts also carry the `class` the daemon stored at enrollment, for display:
-  Fleet keeps its own record and never takes the class from the facts. Every newer field is
+  Fleet keeps its own record and never takes the class from the facts. A Mac also sends
+  `mac_memory`, its memory in detail (see [docs/memory.md](docs/memory.md)). Every newer field is
   optional, so an older Fleet ignores it.
 - **Model server.** The facts carry `model_server`, whether a local Ollama server answers and
   what it holds. The daemon makes two read-only GETs, `/api/version` and `/api/tags`, to
