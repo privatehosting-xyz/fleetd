@@ -59,7 +59,7 @@ func TestLoaderPlistLints(t *testing.T) {
 	}
 	for key, want := range map[string]string{
 		"Label":              Darwin.LoaderLabel,
-		"ProgramArguments.0": Darwin.Binary,
+		"ProgramArguments.0": Darwin.LoaderBinary,
 		"ProgramArguments.1": "loader",
 		"QueueDirectories.0": Darwin.LoaderQueue + "/req",
 	} {
