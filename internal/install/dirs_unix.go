@@ -50,7 +50,7 @@ var owner = func(fi fs.FileInfo) (int, int) {
 }
 
 // parents makes sure every directory from / down to dir, dir included, is a directory that root
-// owns, that no other user can write, and that the daemon user can pass through. A directory that
+// owns, that no other user can write, and that every user can pass through. A directory that
 // is not there is made 0755 root:0, with the mode set explicitly so the umask (install.sh runs
 // with 077) does not matter, and recorded so uninstall can take it away again. A directory that is
 // there is never changed, except one an earlier install left 0700 (see adoptable); anything else
@@ -149,12 +149,9 @@ func (o *Options) planParents(dir, entry string) ([]dirStep, error) {
 // qualify stops the install before anything at all is made.
 func (o *Options) checkAllParents() error {
 	l := o.Layout
-	paths := []string{l.PolicyDir, filepath.Dir(l.Binary), l.StateDir, l.Service}
-	switch l.OS {
-	case "linux":
-		paths = append(paths, l.RecipeDirs...)
-	case "darwin":
-		paths = append(paths, o.userMarker(), l.LogDir, l.NewsysConf)
+	paths := append([]string{l.PolicyDir, filepath.Dir(l.Binary), l.StateDir, l.Service}, l.RecipeDirs...)
+	if l.OS == "darwin" {
+		paths = append(paths, l.LogDir, l.NewsysConf)
 	}
 	for _, p := range paths {
 		if _, err := o.planParents(filepath.Dir(p), filepath.Base(p)); err != nil {
@@ -198,7 +195,7 @@ func (o *Options) checkParent(d, next string) (int, error) {
 		if o.adoptable(d, m, next) {
 			return dirAdopt, nil
 		}
-		return 0, fmt.Errorf("install: %s is mode %o, so the daemon user cannot pass through it; make it searchable (for example chmod 755 %s) and run install again", d, m, d)
+		return 0, fmt.Errorf("install: %s is mode %o, so other users cannot pass through it; make it searchable (for example chmod 755 %s) and run install again", d, m, d)
 	}
 	return dirOK, nil
 }
@@ -324,7 +321,7 @@ func (o *Options) passable(name string, fi fs.FileInfo) error {
 		return err
 	}
 	if m := fi.Mode().Perm(); m&0o001 == 0 {
-		return fmt.Errorf("install: %s is mode %o, so the daemon user cannot pass through it; make it searchable (for example chmod 755 %s) and run install again", name, m, name)
+		return fmt.Errorf("install: %s is mode %o, so other users cannot pass through it; make it searchable (for example chmod 755 %s) and run install again", name, m, name)
 	}
 	return nil
 }
@@ -479,74 +476,4 @@ func (o *Options) removeMadeDirs(dirs []string) error {
 		}
 	}
 	return nil
-}
-
-// checkDaemonReach makes sure, just before enrollment, that the daemon user can get to and run the
-// binary and get to and use its state directory, following links, so a directory it cannot pass
-// through is named here rather than met as "permission denied" from enroll or the service.
-func (o *Options) checkDaemonReach() error {
-	l := o.Layout
-	o.say("  check %s can run %s and use %s", l.User, l.Binary, l.StateDir)
-	if o.DryRun {
-		return nil
-	}
-	uid, gid, err := o.lookup(l.User)
-	if err != nil {
-		return fmt.Errorf("install: user %s: %w", l.User, err)
-	}
-	if err := o.reach(l.Binary, uid, gid, 0o1, "run"); err != nil {
-		return err
-	}
-	if err := o.reach(l.StateDir, uid, gid, 0o7, "use"); err != nil {
-		return err
-	}
-	if l.LogDir != "" {
-		return o.reach(l.LogDir, uid, gid, 0o1, "reach")
-	}
-	return nil
-}
-
-// reach checks that the user uid:gid (with no other groups, as the daemon runs) can pass through
-// every directory read from on the way to p, links followed by resolve exactly as install checks
-// them, and has the need bits (rwx as 0-7) on what p leads to.
-func (o *Options) reach(p string, uid, gid int, need fs.FileMode, verb string) error {
-	user := o.Layout.User
-	var blocked error
-	_, fi, err := o.resolve(p, func(name string, fi fs.FileInfo) error {
-		if !allows(fi, uid, gid, 0o1) {
-			du, dg := owner(fi)
-			blocked = fmt.Errorf("install: the daemon user %s cannot %s %s: %s (mode %o, owner %d:%d) does not let it pass through; make it searchable (for example chmod 755 %s) and run install again",
-				user, verb, p, name, fi.Mode().Perm(), du, dg, name)
-			return blocked
-		}
-		return nil
-	})
-	if blocked != nil {
-		return blocked
-	}
-	if err != nil {
-		return fmt.Errorf("install: the daemon user %s cannot %s %s: %w", user, verb, p, err)
-	}
-	if !allows(fi, uid, gid, need) {
-		du, dg := owner(fi)
-		return fmt.Errorf("install: the daemon user %s cannot %s %s: it is mode %o, owner %d:%d", user, verb, p, fi.Mode().Perm(), du, dg)
-	}
-	return nil
-}
-
-// allows reports whether the mode bits of fi give uid:gid every bit of need (rwx as 0-7), the way
-// the kernel picks one class: owner, else group, else other.
-func allows(fi fs.FileInfo, uid, gid int, need fs.FileMode) bool {
-	u, g := owner(fi)
-	m := fi.Mode().Perm()
-	var have fs.FileMode
-	switch {
-	case u == uid:
-		have = m >> 6 & 7
-	case g == gid:
-		have = m >> 3 & 7
-	default:
-		have = m & 7
-	}
-	return have&need == need
 }

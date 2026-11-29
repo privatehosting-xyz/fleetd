@@ -16,7 +16,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 )
 
-// A Linux state directory written by an older fleetd belongs to its daemon user (OldUser); the
+// A state directory written by an older fleetd belongs to its daemon user (OldUser); the
 // root daemon trusts only root's files. migrateState moves it to root in place, keeping the
 // machine key and the enrollment, so the machine stays the same one in Fleet.
 //

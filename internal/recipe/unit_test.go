@@ -6,7 +6,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -326,7 +325,7 @@ func TestParseUnitFields(t *testing.T) {
 // the steps in extra.
 func removeRecipe(v int, extra ...Step) *Recipe {
 	steps := append([]Step{{ID: "rm", Action: ActUnitRemove, Name: "fleet-web.service"}}, extra...)
-	return &Recipe{Format: 1, Name: "web", Class: "gpu", OS: runtime.GOOS, Version: v, Values: []ValueDecl{}, Steps: steps}
+	return &Recipe{Format: 1, Name: "web", Class: "gpu", OS: testOS, Version: v, Values: []ValueDecl{}, Steps: steps}
 }
 
 func (r *rig) stateFiles() map[string]string {
@@ -868,7 +867,7 @@ func TestManyLeftOutUnits(t *testing.T) {
 	if got := len(r.stateFiles()); got != 43 {
 		t.Fatalf("state holds %d fingerprints, want v1's 43", got)
 	}
-	other := &Recipe{Format: 1, Name: "other", Class: "gpu", OS: runtime.GOOS, Version: 1, Values: []ValueDecl{},
+	other := &Recipe{Format: 1, Name: "other", Class: "gpu", OS: testOS, Version: 1, Values: []ValueDecl{},
 		Steps: []Step{file("/etc/fleet/other/x", "0644", "root", TemplateNone, "x\n")}}
 	other.Steps[0].ID = "x"
 	if res, rerr := r.apply(r.engine(nil), r.args(encode(t, other), nil)); rerr != nil || !res.Done {

@@ -1,0 +1,138 @@
+//go:build unix
+
+package install
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/privatehosting-xyz/fleetd/internal/state"
+)
+
+// oldPlist stands for the plist of older macOS installs, which ran the daemon as _fleetd.
+const oldPlist = "<plist><dict><key>UserName</key><string>_fleetd</string></dict></plist>\n"
+
+// TestUpgradeDarwin: an install that ran the daemon as _fleetd becomes a root daemon. The old job
+// is booted out before the binary is replaced, the state and the log are moved to root, and the
+// root plist is written only after that, then loaded. The marker stays, so uninstall still removes
+// the user the old install made.
+func TestUpgradeDarwin(t *testing.T) {
+	h, o, out, w := oldInstall(t, Darwin)
+	var disk []string // the binary and the start of the plist at each command
+	o.Run = func(ctx context.Context, c Cmd) ([]byte, error) {
+		disk = append(disk, readFile(t, o.Root, Darwin.Binary)+" "+readFile(t, o.Root, Darwin.Service)[:14])
+		return h.run(ctx, c)
+	}
+	before := readFile(t, o.Root, filepath.Join(Darwin.StateDir, state.StateFile))
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	want := []string{launchctl + " bootout system/" + Darwin.Label, launchctl + " bootout system/" + Darwin.Label,
+		launchctl + " enable system/" + Darwin.Label, launchctl + " bootstrap system " + Darwin.Service, launchctl + " print system/" + Darwin.Label}
+	if got := h.commands(); strings.Join(got, "\n") != strings.Join(want, "\n") || h.enrolled {
+		t.Fatalf("ran %q", got)
+	}
+	// The first bootout ran with the old binary and plist on disk; the second and the load, with the
+	// new ones.
+	if disk[0] != "binary <plist><dict><" || disk[1] != "binary2 <?xml version=" || disk[3] != disk[1] {
+		t.Fatalf("on disk: %q", disk)
+	}
+	if p := readFile(t, o.Root, Darwin.Service); p != LaunchdPlist(Darwin) || strings.Contains(p, "UserName") {
+		t.Fatal("plist not replaced")
+	}
+	for _, p := range []string{Darwin.StateDir, filepath.Join(Darwin.StateDir, state.StateFile), filepath.Join(Darwin.StateDir, state.KeyFile), filepath.Join(Darwin.LogDir, "fleetd.log")} {
+		if w.owned(filepath.Join(o.Root, p)) {
+			t.Errorf("%s still _fleetd's", p)
+		}
+	}
+	if readFile(t, o.Root, filepath.Join(Darwin.StateDir, state.StateFile)) != before || readFile(t, o.Root, Darwin.PolicyDir+"/created-user") != "_fleetd\n" {
+		t.Fatal("enrollment or user marker changed")
+	}
+	if fi, err := os.Lstat(filepath.Join(o.Root, "/opt/fleet")); err != nil || !fi.IsDir() {
+		t.Fatal("no /opt/fleet")
+	}
+	// Uninstall afterwards removes the _fleetd the old install made.
+	h.ran = nil
+	o.Run = h.run
+	if err := Uninstall(context.Background(), o); err != nil || h.oldUser || h.ranPrefix(dscl+" . -delete /Users/_fleetd") != 1 {
+		t.Fatalf("uninstall: %v %q", err, h.commands())
+	}
+}
+
+// TestUpgradeDarwinKilled: a macOS upgrade stopped at any step loads nothing and leaves the old
+// plist in place with the enrollment whole; until install runs again, that plist starts the new
+// binary as _fleetd, which exits at once with status 0 (see cmd/fleetd), so launchd does not
+// restart it. The rerun finishes the move.
+func TestUpgradeDarwinKilled(t *testing.T) {
+	for _, at := range []string{"locked", "moved " + state.KeyFile, "moved " + state.StateFile} {
+		t.Run(at, func(t *testing.T) {
+			h, o, _, w := oldInstall(t, Darwin)
+			before := readFile(t, o.Root, filepath.Join(Darwin.StateDir, state.StateFile))
+			real := migrateHook
+			t.Cleanup(func() { migrateHook = real })
+			migrateHook = func(step string) error {
+				if step == at {
+					return errors.New("killed")
+				}
+				return nil
+			}
+			if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "killed") {
+				t.Fatalf("%v", err)
+			}
+			if h.ranPrefix(launchctl+" bootstrap") != 0 || h.ranPrefix(launchctl+" enable") != 0 || readFile(t, o.Root, Darwin.Service) != oldPlist {
+				t.Fatalf("loaded, or plist replaced, with the move half done: %q", h.commands())
+			}
+			if readFile(t, o.Root, filepath.Join(Darwin.StateDir, state.StateFile)) != before || readFile(t, o.Root, filepath.Join(Darwin.StateDir, state.KeyFile)) != "a2V5\n" {
+				t.Fatal("enrollment damaged")
+			}
+			migrateHook = real
+			h.ran = nil
+			o.Source = bytes.NewReader([]byte("binary2"))
+			if err := Install(context.Background(), o); err != nil {
+				t.Fatal(err)
+			}
+			if h.enrolled || h.ranPrefix(launchctl+" bootstrap") != 1 || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) {
+				t.Fatalf("rerun: %q", h.commands())
+			}
+			for _, n := range []string{"", state.KeyFile, state.StateFile} {
+				if w.owned(filepath.Join(o.Root, Darwin.StateDir, n)) {
+					t.Errorf("%s still _fleetd's", n)
+				}
+			}
+		})
+	}
+
+	// A failed load leaves the root plist on disk and is reported; the rerun boots out and loads it.
+	h, o, _, _ := oldInstall(t, Darwin)
+	h.fail = map[string]error{launchctl + " bootstrap": errors.New("Bootstrap failed: 5: Input/output error")}
+	if err := Install(context.Background(), o); err == nil || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) {
+		t.Fatalf("%v", err)
+	}
+	h.fail, h.ran = nil, nil
+	o.Source = bytes.NewReader([]byte("binary2"))
+	if err := Install(context.Background(), o); err != nil || h.ranPrefix(launchctl+" bootout") != 2 || h.ranPrefix(launchctl+" bootstrap") != 1 {
+		t.Fatalf("%v %q", err, h.commands())
+	}
+}
+
+func TestUpgradeDarwinDryRun(t *testing.T) {
+	h, o, out, w := oldInstall(t, Darwin)
+	o.DryRun = true
+	o.Run = nil
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.ran) != 0 || readFile(t, o.Root, Darwin.Binary) != "binary" || readFile(t, o.Root, Darwin.Service) != oldPlist || !w.owned(filepath.Join(o.Root, Darwin.StateDir)) {
+		t.Fatal("dry run changed something")
+	}
+	for _, line := range []string{"upgrading fleetd", "run   " + launchctl + " bootout", "move  " + Darwin.StateDir, "file  " + Darwin.Service} {
+		if !strings.Contains(out.String(), line) {
+			t.Fatalf("no %q in plan:\n%s", line, out)
+		}
+	}
+}

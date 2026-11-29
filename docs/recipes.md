@@ -6,11 +6,13 @@ recipe to apply and supplies the values the recipe declares. A Fleet server that
 trustworthy can therefore make the daemon do only what the owner signed, with values inside the
 grammar the owner wrote.
 
-Recipes are applied on Linux only, by the daemon, which runs there as root under a systemd
-sandbox (see Privilege in the [README](../README.md)). The daemon offers the action only when it
+Recipes are applied by the daemon, which runs as root on Linux, under a systemd sandbox, and on
+macOS, under a much weaker Seatbelt profile (see Privilege and The macOS sandbox in the
+[README](../README.md), and [On macOS](#on-macos) below). The daemon offers the action only when it
 also has an owner key built in. Builds of this repository have the owner's key from the commit
 that added it on; a build with no owner key does not offer the action and refuses every apply with
-`no_owner_key`, so a Fleet server can make it change nothing. On other systems, on Linux when the daemon is not root, and on Linux when
+`no_owner_key`, so a Fleet server can make it change nothing. On other systems, when the daemon
+is not root, on macOS when the Seatbelt check fails, and on Linux when
 `/proc` does not show the full sandbox in force (the daemon was installed with
 `--sandbox minimal`, started by hand or by an edited unit, a mount has appeared where none may
 be, or `/proc` lists a process that is not the daemon's own, such as one in a container), the daemon does not offer the action and refuses it with `unsupported`. The sandbox is read
@@ -18,7 +20,7 @@ from `/proc` again for every apply, again once the apply lock is held and again 
 step; a step it fails before stops the apply as `failed` with `unsupported`. Each refusal comes before the daemon reads or writes any
 state, spends any seq or looks at the recipe.
 
-The sandbox shapes what a step can reach. The daemon sees only the system's programs and
+The sandbox shapes what a step can reach. On Linux the daemon sees only the system's programs and
 libraries, a few files of `/etc` (name resolution, time zone, TLS roots), its policy, its state,
 `/etc/fleet` and `/opt/fleet`; everything else, `/home`, `/srv`, `/var/www`, the rest of `/etc`
 and `/etc/systemd/system` among it, is not there. It writes only `/etc/fleet`, `/opt/fleet` and
@@ -169,13 +171,62 @@ Unit fields take no values at all. A `file.put` step names a template format:
 In `conf` and `json` every `{{` must open a slot naming a declared value. `sha256` is the hex
 SHA-256 of `content` as written in the recipe, before any substitution.
 
+## On macOS
+
+A recipe for `darwin` uses the same actions, checks, state and crash rules as on Linux, with
+these differences, all checked when the recipe is read (`bad_recipe`) unless said otherwise:
+
+- Files, fetched files and unpacked trees go under `/opt/fleet/<recipe>/` only. `/etc` on macOS is
+  a symbolic link to `/private/etc`, which the walk refuses, so there is no `/etc/fleet`. The
+  daemon never writes under `/Users`, `/Volumes` or any home folder, and its profile denies them.
+- `account.ensure` makes a hidden account in the local directory with `dscl`: `IsHidden` 1, shell
+  `/usr/bin/false`, password `*`, a group of its own with the same id, an id from 400 to 499 (the
+  system range, kept out of the login window) that no user or group has, and the home the recipe
+  gives, which must be `/opt/fleet/<recipe>` or below and is not created. `UniqueID` is written
+  last, so a crash leaves a record the next run finishes with the same id. An existing account
+  is checked as on Linux; `/usr/bin/false`, `/bin/false`, `/sbin/nologin` and `/usr/sbin/nologin`
+  are the shells taken as no login.
+- A unit is a launchd job in the system domain. `unit.put` writes
+  `/Library/LaunchDaemons/xyz.privatehosting.<unit without .service>.plist`, root:wheel `0644`;
+  the daemon never writes another plist there. The plist is generated from the typed fields and
+  holds these keys and no others:
+  - `Label`: `xyz.privatehosting.` and the unit name without `.service`;
+  - `UserName`, `GroupName`: the unit's `user` and its group, never root;
+  - `ProgramArguments`: `/usr/bin/sandbox-exec -p <the service profile>`, then `exec`;
+  - `EnvironmentVariables`: the unit's `environment`, nothing else;
+  - `RunAtLoad`: true;
+  - `KeepAlive`: false for `restart: no`, `{SuccessfulExit: false}` for `on-failure`, true for
+    `always`;
+  - `WorkingDirectory` `/` and `Umask` `077`.
+
+  Nothing a recipe gives becomes a key name, and every value is escaped for XML. No log paths are
+  set: launchd, as root, would open them in a directory the service may own. `network` must be
+  omitted or empty: there is no loopback limit on macOS. `data_dir` makes
+  `/opt/fleet/<recipe>/data` as on Linux, but nothing stops the service writing anywhere else its
+  account may write.
+- `unit.put` of a plist the recipe has no fingerprint for first disables the job
+  (`launchctl disable`), so launchd does not load it at boot before `unit.enable`. A darwin recipe
+  must `unit.enable` a unit before it `unit.restart`s it.
+- `unit.enable` runs `launchctl enable` when the job is disabled.
+- `unit.restart` runs `launchctl bootout` if the job is loaded, then `bootstrap system` with its
+  plist (read again and checked against the recipe right before), under the same conditions as on
+  Linux.
+- `unit.remove` disables the job, boots it out and waits until launchd no longer has it, deletes
+  the plist, and checks again that the job is not loaded before it drops the fingerprint. The
+  disabled override, the account and the data directory stay.
+
+So a later recipe can install a service such as a model server: an account, a pinned archive
+fetched and unpacked under `/opt/fleet/<recipe>/`, a plist that runs its binary as that account
+with fixed variables, and start, stop and removal of the job; a newer version and `unit.remove`
+take them back as on Linux. What the macOS sandbox does not give is listed in the README.
+
 ## Rules
 
 An apply is checked in this order. Nothing on the machine changes until every check has passed,
 and each refusal is the error code `refused` with the fixed word shown.
 
-1. The platform applies recipes, the daemon runs as root and `/proc/self` shows the full sandbox
-   (`unsupported`), and the build has an owner key (`no_owner_key`). Neither refusal reads or
+1. The platform applies recipes, the daemon runs as root and its sandbox is in force: on Linux
+   `/proc/self` shows the full sandbox, on macOS the Seatbelt check passes (`unsupported`), and the build has an owner key (`no_owner_key`). Neither refusal reads or
    writes any state. The sandbox is checked again once the lock below is held, before the seq is
    spent, and again before every step.
 2. The command carries a seq (`seq_required`).
@@ -341,7 +392,8 @@ and systemd is not asked.
 - `user`: an account an earlier step makes; never root. The group is the account's own.
 - `exec`: an absolute path under `/opt/fleet/<recipe>/`, then at most 31 arguments. Each word is
   quoted, with `%` and `$` doubled so systemd expands no specifier or variable.
-- `environment`: at most 32 entries, names `[A-Z_][A-Z0-9_]*`, quoted, `%` doubled.
+- `environment`: at most 32 entries, names `[A-Z_][A-Z0-9_]*` (and on macOS not `DYLD_*`),
+  quoted, `%` doubled.
 - `restart`: `no`, `on-failure` or `always`.
 - `data_dir`: `true` or omitted. With `true`, the unit gets
   `ReadWritePaths=/opt/fleet/<recipe>/data`, the one path it may write, and the step makes that

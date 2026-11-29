@@ -10,7 +10,7 @@ import (
 )
 
 // checkOwner requires the file and every directory above it to be owned by root and writable by
-// nobody else, so the unprivileged daemon user cannot widen its own policy.
+// nobody else, so no user but root can widen the daemon's policy.
 func checkOwner(f *os.File, path string) error {
 	fi, err := f.Stat()
 	if err != nil {

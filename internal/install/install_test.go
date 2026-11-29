@@ -102,15 +102,14 @@ func (h *fakeHost) run(_ context.Context, c Cmd) ([]byte, error) {
 	switch {
 	case base(c) == "useradd", base(c) == "adduser", base(c) == "systemd-sysusers", len(c.Argv) > 3 && c.Argv[0] == dscl && c.Argv[2] == "-create" && strings.HasPrefix(c.Argv[3], "/Users/"):
 		h.addUser()
-	case base(c) == "userdel", len(c.Argv) > 3 && c.Argv[0] == dscl && c.Argv[2] == "-delete" && strings.HasPrefix(c.Argv[3], "/Users/"):
+	case base(c) == "userdel":
 		h.user = false
+	case len(c.Argv) > 3 && c.Argv[0] == dscl && c.Argv[2] == "-delete" && c.Argv[3] == "/Users/"+h.layout.OldUser:
+		h.oldUser = false
 	case len(c.Argv) > 1 && c.Argv[1] == "enroll":
-		want := h.layout.User
-		if h.layout.OS == "linux" {
-			want = "" // the Linux daemon is root, and so is its enrollment
-		}
-		if c.AsUser != want || !strings.HasPrefix(c.Stdin, proto.CodePrefix) {
-			h.t.Errorf("enroll run as %q with stdin %q", c.AsUser, c.Stdin)
+		// The daemon is root, and so is its enrollment.
+		if !strings.HasPrefix(c.Stdin, proto.CodePrefix) {
+			h.t.Errorf("enroll run with stdin %q", c.Stdin)
 		}
 		h.enrolled = true
 		os.WriteFile(filepath.Join(h.root, h.layout.StateDir, state.StateFile), testEnrollment(h.t), 0o600)
@@ -424,30 +423,41 @@ func TestInstallDarwin(t *testing.T) {
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	cmds := strings.Join(h.commands(), "\n")
-	// 400 and 401 are taken by a user and a group; the user and group share 402.
-	if !strings.Contains(cmds, "/Users/_fleetd UniqueID 402") || !strings.Contains(cmds, "/Groups/_fleetd PrimaryGroupID 402") {
-		t.Fatalf("id not chosen: %s", cmds)
+	// No account is made or used: the daemon and its enrollment are root's.
+	want := []string{Darwin.Binary + " enroll --policy " + Darwin.PolicyFile + " --state " + Darwin.StateDir + " < (enrollment code)",
+		launchctl + " bootout system/" + Darwin.Label, launchctl + " enable system/" + Darwin.Label,
+		launchctl + " bootstrap system " + Darwin.Service, launchctl + " print system/" + Darwin.Label}
+	if got := h.commands(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("ran %q", got)
 	}
-	if !strings.Contains(cmds, "(as _fleetd) "+Darwin.Binary+" enroll") || !strings.HasSuffix(cmds, launchctl+" bootstrap system "+Darwin.Service+"\n"+launchctl+" print system/"+Darwin.Label) {
-		t.Fatalf("%s", cmds)
-	}
-	if readFile(t, o.Root, Darwin.Binary) != "binary" || !strings.Contains(readFile(t, o.Root, Darwin.Service), Darwin.Label) {
+	if readFile(t, o.Root, Darwin.Binary) != "binary" || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) {
 		t.Fatal("files missing")
 	}
-	if !strings.Contains(readFile(t, o.Root, Darwin.NewsysConf), "/var/log/fleetd/fleetd.log") {
-		t.Fatal("newsyslog conf missing")
+	if c := readFile(t, o.Root, Darwin.NewsysConf); !strings.Contains(c, "/var/log/fleetd/fleetd.log\troot:wheel\t640") {
+		t.Fatalf("newsyslog conf: %q", c)
 	}
-	// The log directory is root's and world-readable, not the daemon's; only the file is its.
-	if !strings.Contains(out.String(), "dir   /var/log/fleetd 755 root") || !strings.Contains(out.String(), "file  /var/log/fleetd/fleetd.log 640 _fleetd") {
-		t.Fatalf("log dir and file owners:\n%s", out)
+	for _, line := range []string{"dir   /var/log/fleetd 755 root", "file  /var/log/fleetd/fleetd.log 640 root", "dir   /opt/fleet 755 root"} {
+		if !strings.Contains(out.String(), line) {
+			t.Fatalf("no %q in:\n%s", line, out)
+		}
 	}
-	fi, err := os.Stat(filepath.Join(o.Root, Darwin.LogDir))
-	if err != nil || fi.Mode().Perm() != 0o755 {
-		t.Fatalf("log dir: %v %v", fi, err)
+	for p, m := range map[string]os.FileMode{Darwin.LogDir: 0o755, Darwin.StateDir: 0o700, "/opt/fleet": 0o755} {
+		if fi, err := os.Lstat(filepath.Join(o.Root, p)); err != nil || !fi.IsDir() || fi.Mode().Perm() != m {
+			t.Fatalf("%s: %v %v", p, fi, err)
+		}
 	}
 	if fi, err := os.Lstat(filepath.Join(o.Root, Darwin.LogDir, "fleetd.log")); err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o640 {
 		t.Fatalf("log file: %v %v", fi, err)
+	}
+	if _, err := os.Lstat(filepath.Join(o.Root, Darwin.PolicyDir, "created-user")); err == nil {
+		t.Fatal("a user marker was written")
+	}
+
+	// --sandbox is for Linux: only the default is taken.
+	h, o, _ = setup(t, Darwin)
+	o.Sandbox = proto.SandboxMinimal
+	if err := Install(context.Background(), o); err == nil || !strings.Contains(err.Error(), "--sandbox is for Linux") || len(h.ran) != 0 {
+		t.Fatalf("minimal: %v %q", err, h.commands())
 	}
 }
 
@@ -520,36 +530,6 @@ func TestLogFileRefusesAHardLink(t *testing.T) {
 	}
 }
 
-func TestExistingUserChecked(t *testing.T) {
-	l := Darwin
-	for name, tc := range map[string]struct {
-		shell, groups string
-		uid           int
-		want          string // "" means accepted
-	}{
-		"plain":        {want: ""},
-		"login shell":  {shell: "/bin/bash", want: "login shell"},
-		"uid 0":        {uid: -1, want: "uid or gid 0"},
-		"extra groups": {groups: "admin\t\tGroupMembership = (\n    root\n    _fleetd\n)\n", want: "member of"},
-	} {
-		h, o, _ := setup(t, l)
-		h.shell, h.groups = tc.shell, tc.groups
-		h.addUser()
-		if tc.uid == -1 {
-			o.Lookup = func(string) (int, int, error) { return 0, 0, nil }
-		}
-		err := Install(context.Background(), o)
-		switch {
-		case tc.want == "" && err != nil:
-			t.Errorf("%s: %v", name, err)
-		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
-			t.Errorf("%s: %v", name, err)
-		case tc.want != "" && h.enrolled:
-			t.Errorf("%s: enrolled as a refused user", name)
-		}
-	}
-}
-
 func TestUninstall(t *testing.T) {
 	for _, l := range []Layout{Linux, Darwin} {
 		h, o, out := setup(t, l)
@@ -591,18 +571,31 @@ func TestUninstall(t *testing.T) {
 		}
 	}
 
-	// A macOS user that was there before install is left in place by uninstall.
-	h, o, out := setup(t, Darwin)
-	h.addUser()
-	if err := Install(context.Background(), o); err != nil {
-		t.Fatal(err)
+	// The macOS user _fleetd of older installs goes only when the marker such an install wrote
+	// names it; any other marker, or none, leaves it and says so.
+	for marker, removed := range map[string]bool{"_fleetd\n": true, "": false, "root\n": false, "_fleetd2\n": false} {
+		h, o, out := setup(t, Darwin)
+		h.oldUser = true
+		if err := Install(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+		if marker != "" {
+			os.WriteFile(filepath.Join(o.Root, Darwin.PolicyDir, "created-user"), []byte(marker), 0o644)
+		}
+		h.ran = nil
+		if err := Uninstall(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+		dels := h.ranPrefix(dscl + " . -delete /Users/")
+		switch {
+		case removed && (h.oldUser || dels != 1 || h.ranPrefix(dscl+" . -delete /Groups/_fleetd") != 1):
+			t.Errorf("marker %q: user kept: %q", marker, h.commands())
+		case !removed && (!h.oldUser || dels != 0 || !strings.Contains(out.String(), "keep  user _fleetd: install did not create it")):
+			t.Errorf("marker %q: %q\n%s", marker, h.commands(), out)
+		}
 	}
-	if err := Uninstall(context.Background(), o); err != nil {
-		t.Fatal(err)
-	}
-	if !h.user || !strings.Contains(out.String(), "install did not create it") {
-		t.Errorf("a user install did not make was removed: %q", h.commands())
-	}
+	var h *fakeHost
+	var o Options
 
 	// A recipe root that holds something (a recipe's files) is left in place.
 	h, o, _ = setup(t, Linux)
@@ -759,24 +752,17 @@ func TestLaunchdPlist(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"<string>xyz.privatehosting.fleetd</string>", "<string>/usr/local/libexec/fleetd/fleetd</string>",
-		"<key>UserName</key>\n\t<string>_fleetd</string>", "<key>SuccessfulExit</key>\n\t\t<false/>", "/var/log/fleetd/fleetd.log",
+		"<string>/usr/bin/sandbox-exec</string>", "<key>WorkingDirectory</key>\n\t<string>/</string>", "<key>SuccessfulExit</key>\n\t\t<false/>", "/var/log/fleetd/fleetd.log",
 		"<string>run</string>\n\t\t<string>--launchd</string>"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("plist lacks %q", want)
 		}
 	}
-}
-
-func TestFreeMacID(t *testing.T) {
-	if id, err := FreeMacID([]byte("a 400\nb 401\nweird\n"), []byte("g 402\n")); err != nil || id != 403 {
-		t.Fatalf("%d %v", id, err)
-	}
-	var full bytes.Buffer
-	for i := 400; i <= 499; i++ {
-		full.WriteString("u " + strconv.Itoa(i) + "\n")
-	}
-	if _, err := FreeMacID(full.Bytes(), nil); err == nil {
-		t.Fatal("full range accepted")
+	// The daemon is root: the plist names no user or group to drop to.
+	for _, no := range []string{"UserName", "GroupName", "_fleetd"} {
+		if strings.Contains(p, no) {
+			t.Errorf("plist has %q", no)
+		}
 	}
 }
 
@@ -833,7 +819,7 @@ func TestInstallMakesParentsTraversable(t *testing.T) {
 }
 
 // TestParentsRefused: a directory that is already there on install's path and is writable by
-// others, or that the daemon user cannot pass through, stops the install before anything is
+// others, or that other users cannot pass through, stops the install before anything is
 // written or run, is named in the error, and is left as it was.
 func TestParentsRefused(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -1111,8 +1097,6 @@ func TestRerunAfterUnreachableBinary(t *testing.T) {
 		os.Chmod(filepath.Join(o.Root, d), 0o700)
 	}
 	os.Remove(filepath.Join(o.Root, Darwin.PolicyDir, "created-dirs"))
-	users := h.ranPrefix(dscl + " . -create /Users/")
-
 	h.fail = nil
 	out.Reset()
 	if err := Install(context.Background(), o); err != nil {
@@ -1130,13 +1114,8 @@ func TestRerunAfterUnreachableBinary(t *testing.T) {
 			t.Errorf("opened %s not recorded:\n%s", d, made)
 		}
 	}
-	if h.ranPrefix(dscl+" . -create /Users/") != users || !h.enrolled {
+	if h.ranPrefix(dscl+" . -create /Users/") != 0 || !h.enrolled {
 		t.Fatalf("rerun: %q", h.commands())
-	}
-	// The check comes right before enrollment.
-	s := out.String()
-	if c, e := strings.Index(s, "check "+Darwin.User+" can run"), strings.Index(s, "enroll"); c < 0 || e < c {
-		t.Errorf("reach check not before enroll:\n%s", s)
 	}
 }
 
@@ -1198,107 +1177,6 @@ func TestUninstallLeavesAnEmptyTree(t *testing.T) {
 	}
 }
 
-func TestReach(t *testing.T) {
-	root := t.TempDir()
-	o := Options{Layout: Darwin, Root: root, Out: &bytes.Buffer{}}
-	for _, d := range []string{"/usr", "/usr/local", "/usr/local/libexec", "/usr/local/libexec/fleetd"} {
-		os.Mkdir(filepath.Join(root, d), 0o755)
-		os.Chmod(filepath.Join(root, d), 0o755)
-	}
-	bin := filepath.Join(root, Darwin.Binary)
-	os.WriteFile(bin, []byte("x"), 0o755)
-	os.Chmod(bin, 0o755)
-	// Another user, in another group: only the "other" bits count for it.
-	uid, gid := os.Getuid()+1, os.Getgid()+1
-	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err != nil {
-		t.Fatal(err)
-	}
-
-	os.Chmod(filepath.Join(root, "/usr/local/libexec"), 0o700)
-	err := o.reach(Darwin.Binary, uid, gid, 0o1, "run")
-	if err == nil || !strings.Contains(err.Error(), "/usr/local/libexec (mode 700") || strings.Contains(err.Error(), root) {
-		t.Fatalf("0700 parent: %v", err)
-	}
-	// The owner of the directory can pass through it.
-	if err := o.reach(Darwin.Binary, os.Getuid(), gid, 0o1, "run"); err != nil {
-		t.Fatalf("owner: %v", err)
-	}
-	os.Chmod(filepath.Join(root, "/usr/local/libexec"), 0o755)
-
-	os.Chmod(bin, 0o744)
-	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "cannot run") {
-		t.Fatalf("not executable: %v", err)
-	}
-	os.Chmod(bin, 0o755)
-
-	// A link out of the tree is refused, and a missing path is an error.
-	os.Remove(bin)
-	os.Symlink("../../../../../bin/sh", bin)
-	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "leads out of the install tree") {
-		t.Fatalf("link out: %v", err)
-	}
-	// An absolute link is taken from the top of the tree, never from the real /.
-	os.Remove(bin)
-	os.Symlink("/bin/sh", bin)
-	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "no such file") {
-		t.Fatalf("absolute link: %v", err)
-	}
-	// The daemon user must pass through the directories a link leads it through, too.
-	os.Remove(bin)
-	os.MkdirAll(filepath.Join(root, "/hidden/dir"), 0o755)
-	os.Chmod(filepath.Join(root, "/hidden"), 0o700)
-	os.WriteFile(filepath.Join(root, "/hidden/dir/fleetd"), []byte("x"), 0o755)
-	os.Symlink("../../../../hidden/dir/fleetd", bin)
-	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err == nil || !strings.Contains(err.Error(), "/hidden (mode 700") {
-		t.Fatalf("link through 700: %v", err)
-	}
-	os.Chmod(filepath.Join(root, "/hidden"), 0o755)
-	if err := o.reach(Darwin.Binary, uid, gid, 0o1, "run"); err != nil {
-		t.Fatalf("link through 755: %v", err)
-	}
-	if err := o.reach("/nothing/here", uid, gid, 0o1, "run"); err == nil {
-		t.Fatal("missing path passed")
-	}
-
-	// checkDaemonReach names the state directory the daemon user cannot use.
-	os.Remove(bin)
-	os.WriteFile(bin, []byte("x"), 0o755)
-	os.Chmod(bin, 0o755)
-	for _, d := range []string{"/var", "/var/db", "/var/db/fleetd", "/var/log", "/var/log/fleetd"} {
-		os.Mkdir(filepath.Join(root, d), 0o755)
-		os.Chmod(filepath.Join(root, d), 0o755)
-	}
-	os.Chmod(filepath.Join(root, "/var/db/fleetd"), 0o700) // ours, not the other user's
-	o.Lookup = func(string) (int, int, error) { return uid, gid, nil }
-	if err := o.checkDaemonReach(); err == nil || !strings.Contains(err.Error(), "cannot use /var/db/fleetd") {
-		t.Fatalf("state: %v", err)
-	}
-}
-
-func TestAllows(t *testing.T) {
-	f := filepath.Join(t.TempDir(), "f")
-	os.WriteFile(f, nil, 0o600)
-	uid, gid := os.Getuid(), os.Getgid()
-	for _, tc := range []struct {
-		mode     os.FileMode
-		uid, gid int
-		want     bool
-	}{
-		{0o700, uid, gid, true},
-		{0o070, uid, gid, false},         // the owner class is used, though the group would allow
-		{0o070, uid + 1, gid, true},      // the group class
-		{0o007, uid + 1, gid, false},     // the group class is used, though others would allow
-		{0o001, uid + 1, gid + 1, true},  // the other class
-		{0o770, uid + 1, gid + 1, false}, // nothing for others
-	} {
-		os.Chmod(f, tc.mode)
-		fi, _ := os.Stat(f)
-		if got := allows(fi, tc.uid, tc.gid, 0o1); got != tc.want {
-			t.Errorf("mode %o as %d:%d: %v, want %v", tc.mode, tc.uid, tc.gid, got, tc.want)
-		}
-	}
-}
-
 // TestLinksOwnedByOthers: every link on the way, not only the first, must be root's, because its
 // owner can point it anywhere.
 func TestLinksOwnedByOthers(t *testing.T) {
@@ -1333,8 +1211,8 @@ func TestLinksOwnedByOthers(t *testing.T) {
 		if len(h.ran) != 0 {
 			t.Errorf("%s: install went ahead: %q", name, h.commands())
 		}
-		if err := o.reach(Darwin.Binary, os.Getuid(), os.Getgid(), 0o1, "run"); err == nil || !strings.Contains(err.Error(), "theirs is a link owned by uid") {
-			t.Errorf("%s: reach: %v", name, err)
+		if _, _, err := o.resolve(Darwin.Binary, o.passable); err == nil || !strings.Contains(err.Error(), "theirs is a link owned by uid") {
+			t.Errorf("%s: resolve: %v", name, err)
 		}
 	}
 }

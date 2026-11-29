@@ -663,8 +663,9 @@ func TestDeadlineFromAccept(t *testing.T) {
 	f.tags.Store(listTags("llama3:latest"))
 	f.clock.Add(TagsCacheTTL)
 	f.chat.Store(handler(hang))
-	j = f.reserve(t, a)
+	// Taken before the reserve, so the deadline the reserve starts is never after it.
 	start = time.Now()
+	j = f.reserve(t, a)
 	if rerr := j.CheckModel(); rerr != nil {
 		t.Fatal(rerr)
 	}

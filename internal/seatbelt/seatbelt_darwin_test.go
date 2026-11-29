@@ -1,0 +1,140 @@
+package seatbelt
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func needSandbox(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(SandboxExec); err != nil {
+		t.Skip("no sandbox-exec")
+	}
+}
+
+// sandboxed runs argv under profile from /, as the checkout may be under /Users.
+func sandboxed(profile string, argv ...string) *exec.Cmd {
+	c := exec.Command(SandboxExec, append([]string{"-p", profile}, argv...)...)
+	c.Dir = "/"
+	return c
+}
+
+// TestProfileOnMac runs ls under the real sandbox-exec with each profile: it must parse, and must
+// refuse listing home folders and volumes that are listed fine without it.
+func TestProfileOnMac(t *testing.T) {
+	needSandbox(t)
+	for name, p := range map[string]string{"daemon": DaemonProfile, "service": ServiceProfile} {
+		if out, err := sandboxed(p, "/usr/bin/true").CombinedOutput(); err != nil {
+			t.Fatalf("%s profile does not load: %v %s", name, err, out)
+		}
+		for _, d := range []string{"/Users", "/Volumes"} {
+			if out, err := exec.Command("/bin/ls", d).CombinedOutput(); err != nil {
+				t.Fatalf("ls %s without the sandbox: %v %s", d, err, out)
+			}
+			if out, err := sandboxed(p, "/bin/ls", d).CombinedOutput(); err == nil {
+				t.Fatalf("%s: ls %s under the sandbox worked: %s", name, d, out)
+			}
+		}
+		// The profile allows the rest: a program runs and reads system files.
+		if out, err := sandboxed(p, "/bin/ls", "/usr/bin").CombinedOutput(); err != nil {
+			t.Fatalf("%s: ls /usr/bin under the sandbox: %v %s", name, err, out)
+		}
+		// The check itself, run under the profile in a copy of this test binary. As an ordinary
+		// user /private/var/root is refused by its mode too, so the child probes the other two only.
+		cmd := sandboxed(p, os.Args[0], "-test.run=^TestCheckChild$")
+		cmd.Env = append(os.Environ(), "SEATBELT_CHILD=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: check under the sandbox: %v %s", name, err, out)
+		}
+	}
+	if level, _ := Check(os.ReadDir); level != "" {
+		t.Fatal("the test itself passes the check outside the sandbox")
+	}
+}
+
+func TestCheckChild(t *testing.T) {
+	if os.Getenv("SEATBELT_CHILD") != "1" {
+		t.Skip("run by TestProfileOnMac")
+	}
+	probe := Probed
+	if os.Geteuid() != 0 {
+		probe = []string{"/Users", "/Volumes"}
+	}
+	defer func(p []string) { Probed = p }(Probed)
+	Probed = probe
+	if level, why := Check(os.ReadDir); level != Level {
+		t.Fatalf("under the sandbox: %q %q", level, why)
+	}
+}
+
+// TestServiceCannotRunSpawners: under ServiceProfile none of the Spawners can be run, directly or
+// from a shell, while the daemon's profile still runs launchctl.
+func TestServiceCannotRunSpawners(t *testing.T) {
+	needSandbox(t)
+	for _, p := range Spawners {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		out, err := sandboxed(ServiceProfile, p).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "Operation not permitted") {
+			t.Errorf("%s under the service profile: %v %s", p, err, out)
+		}
+		out, err = sandboxed(ServiceProfile, "/bin/sh", "-c", p+" </dev/null").CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "Operation not permitted") {
+			t.Errorf("%s from a shell under the service profile: %v %s", p, err, out)
+		}
+	}
+	if out, err := sandboxed(DaemonProfile, "/bin/launchctl", "version").CombinedOutput(); err != nil {
+		t.Fatalf("launchctl under the daemon profile: %v %s", err, out)
+	}
+}
+
+// TestServiceCannotSubmitJobs: a service cannot have launchd run a program for it, even through a
+// copy of launchctl the exec rule does not name, nor queue one with crontab or at.
+func TestServiceCannotSubmitJobs(t *testing.T) {
+	needSandbox(t)
+	lc := filepath.Join(t.TempDir(), "lc")
+	b, err := os.ReadFile("/bin/launchctl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lc, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := "xyz.privatehosting.fleetd-test." + strconv.Itoa(os.Getpid())
+	listed := func(label string) bool { return exec.Command("/bin/launchctl", "list", label).Run() == nil }
+	submit := []string{"submit", "-l", "", "--", "/bin/sleep", "600"}
+	for _, l := range []string{base + ".plain", base + ".sandboxed"} {
+		t.Cleanup(func() { exec.Command("/bin/launchctl", "remove", l).Run() })
+	}
+
+	// Without the profile the copy submits a job, so the test means something.
+	submit[2] = base + ".plain"
+	if out, err := exec.Command(lc, submit...).CombinedOutput(); err != nil || !listed(base+".plain") {
+		t.Fatalf("launchctl submit without the sandbox: %v %s", err, out)
+	}
+	submit[2] = base + ".sandboxed"
+	out, err := sandboxed(ServiceProfile, append([]string{lc}, submit...)...).CombinedOutput()
+	if listed(base + ".sandboxed") {
+		t.Fatalf("launchctl submit under the service profile made a job: %v %s", err, out)
+	}
+	t.Logf("launchctl submit under the service profile: %v %s", err, out)
+
+	// crontab and at are refused before they run, so neither queue is touched.
+	for _, script := range []string{
+		"echo '* * * * * /usr/bin/true' | /usr/bin/crontab -",
+		"echo /usr/bin/true | /usr/bin/at now",
+	} {
+		out, err := sandboxed(ServiceProfile, "/bin/sh", "-c", script).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "Operation not permitted") {
+			t.Errorf("%q under the service profile: %v %s", script, err, out)
+		}
+	}
+	if out, _ := exec.Command("/usr/bin/crontab", "-l").CombinedOutput(); strings.Contains(string(out), "/usr/bin/true") {
+		t.Fatalf("crontab changed: %s", out)
+	}
+}

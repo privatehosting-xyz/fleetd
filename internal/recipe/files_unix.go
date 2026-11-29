@@ -151,7 +151,9 @@ func fingerprint(st *unix.Stat_t, sum [32]byte) string {
 // openDir opens the directory c in dir without following a link. If it is missing and create is
 // set, it makes it. An existing directory is used as it is, never changed: it must be owned by
 // DirUID and not writable by group or others, or it is refused, because whoever controls it could
-// swap what lies below.
+// swap what lies below. Only the mode bits are checked: on macOS an ACL entry on the directory could
+// still let another user write in it. fleetd adds none, and only root can add one to a directory
+// that is root's.
 func (t *fileTree) openDir(dir int, c string, create bool) (int, bool, error) {
 	made := false
 	fd, err := unix.Openat(dir, c, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -216,7 +218,7 @@ func (t *fileTree) mkdirAs(dir int, c string, mode uint32, uid, gid int) error {
 		err = unix.Fchown(fd, uid, gid)
 	}
 	if err == nil {
-		err = unix.Fsync(fd)
+		err = syncDir(fd)
 	}
 	unix.Close(fd)
 	if err != nil {
@@ -232,7 +234,7 @@ func (t *fileTree) mkdirAs(dir int, c string, mode uint32, uid, gid int) error {
 		}
 		return errIO
 	}
-	if unix.Fsync(dir) != nil {
+	if syncDir(dir) != nil {
 		return errIO
 	}
 	return nil
@@ -370,7 +372,7 @@ func (t *fileTree) replace(dir int, name string, want fileState, sum [32]byte) (
 		return fail()
 	}
 	t.at("dirsync")
-	if unix.Fsync(dir) != nil {
+	if syncDir(dir) != nil {
 		return "", errIO
 	}
 	// Taken through the descriptor after the rename, which sets the change time.
@@ -572,7 +574,7 @@ func (t *fileTree) remove(p string) (bool, error) {
 	if err := unix.Unlinkat(dir, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return false, errIO
 	}
-	if unix.Fsync(dir) != nil {
+	if syncDir(dir) != nil {
 		return false, errIO
 	}
 	return true, nil

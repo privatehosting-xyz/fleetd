@@ -38,9 +38,11 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   enable and restart a hardened `fleet-<recipe>` unit). The owner's SSH key is built into the
   binary from `internal/recipe/owner_keys.pub`, so builds of this repository apply only recipes
   that key signs (see [Owner key](#owner-key)). Fleet chooses which
-  signed recipe to apply and supplies only the typed values it declares. Applying needs Linux,
-  where the daemon runs as root (see Privilege); on macOS the daemon does not offer
-  `recipe.apply` and refuses it as `unsupported`. See [docs/recipes.md](docs/recipes.md), and
+  signed recipe to apply and supplies only the typed values it declares. The daemon applies
+  recipes as root on Linux, under its systemd sandbox, and on macOS, under a much weaker Seatbelt
+  profile (see Privilege and [The macOS sandbox](#the-macos-sandbox)). On macOS a recipe writes
+  only under `/opt/fleet/<recipe>/`, and its units are launchd jobs. See
+  [docs/recipes.md](docs/recipes.md), and
   [docs/examples](docs/examples) for an unsigned example that installs a local model server.
 - **Models.** `model.fetch@1` loads one model into the local model server from an owner-signed
   model list that pins each blob by size and SHA-256 and names the hosts it may come from. The
@@ -81,18 +83,21 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   the `model_server` part by `up: false` with reason `oversize`. That limit is 2 KiB
   (`LateMargin`) under what an enrollment allows (`MaxFactsBytes`, 62 KiB, less than a result may
   carry), which leaves room for the fields the daemon adds afterwards (`privileged`, `sandbox`,
-  `class`, one `sandbox_` error word). So the model part is never why the facts are too large;
+  `development_mode`, `class`, one `sandbox_` error word). So the model part is never why the facts are too large;
   the other facts are bounded by their own limits, not by this check.
   Any local user could answer on that port when no model server runs, so Fleet must treat
   `model_server` as display-only, self-reported data and never as proof of what runs there.
 - **Policy.** `/etc/fleetd/policy.json` is written by the installer, owned by root and read-only
   to the daemon. It names the one server the daemon may talk to and the mounts and services it
   may report on. The daemon refuses to run if its state names a different server.
-- **Privilege.** On Linux the daemon is one process running as root under systemd, so it can
-  apply recipes; `fleetd run` refuses to start on Linux as any other user. On macOS nothing
-  changes: the daemon runs as its own user `_fleetd`, refuses to run as root, and applies no
-  recipes. An existing `_fleetd` is used only if it is not uid or gid 0, has no login shell and
-  is in no other group. Root does not mean more trust: the daemon applies only recipes the built-in
+- **Privilege.** The daemon is one process running as root on both systems, so it can apply
+  recipes: under systemd on Linux, and on macOS as the launchd job
+  `xyz.privatehosting.fleetd` (no `UserName`, so root) started under `sandbox-exec`. `fleetd run`
+  refuses to start as any other user; under launchd (`--launchd`) it exits 0 instead, so launchd
+  does not restart it every 30 seconds. Older macOS releases ran the daemon as the user `_fleetd`
+  and applied no recipes; an upgrade turns such an install into the root daemon (see Upgrade on
+  macOS). The facts report `sandbox` as `full` or `minimal` on Linux and `seatbelt` on macOS.
+  Root does not mean more trust: the daemon applies only recipes the built-in
   owner key signs, so a Fleet server, even a compromised one, can change the machine only as a
   recipe the owner signed allows. A build with no owner key built in refuses every recipe, and a
   Fleet server can then only enroll the machine, read its facts and ping it.
@@ -268,6 +273,100 @@ capabilities passes the check.
   write; it warns and goes on.
 - `AF_NETLINK` is not allowed, so `useradd` cannot send audit records; it goes on without them.
 
+### The macOS sandbox
+
+macOS has no systemd and no mount namespaces, so the Linux sandbox has no counterpart there. The
+daemon runs under `sandbox-exec(1)` with a fixed Seatbelt profile, and every service a recipe
+starts runs under a stricter one (both in `internal/seatbelt`).
+
+**The daemon profile** allows everything but reading the contents or extended attributes of, or
+writing anything in:
+
+- home folders, `/Users`;
+- mounted volumes, `/Volumes` (external disks, disk images, network shares, Time Machine
+  snapshots);
+- root's home, `/private/var/root`;
+- the swap files, `/private/var/vm` and `/System/Volumes/VM`;
+- the file versions and Spotlight index, `/.DocumentRevisions-V100` and `/.Spotlight-V100`,
+  which hold copies of people's files;
+- the disk devices, `/dev/disk*` and `/dev/rdisk*`.
+
+The same directories are named again under `/System/Volumes/Data`, where the data volume's
+firmlinks may name them:
+
+```
+(version 1)(allow default)(deny file-read-data file-read-xattr file-write*
+  (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/root") ...
+  (regex #"^/dev/r?disk[0-9]"))
+```
+
+**The service profile** is the daemon profile with three more rules, against a service having
+something else start a program for it outside any profile:
+
+```
+(deny job-creation)
+(deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/crontab") (literal "/usr/bin/at")
+  (literal "/usr/bin/atq") (literal "/usr/bin/atrm") (literal "/usr/bin/batch")
+  (literal "/usr/bin/osascript") (literal "/usr/bin/open"))
+(deny file-write* (subpath "/private/var/at") (subpath "/System/Volumes/Data/private/var/at"))
+```
+
+- `job-creation` has launchd refuse a job submitted from inside the profile (`launchctl submit`,
+  `load` or `bootstrap`, into any domain). This is what stops a service that talks to launchd
+  itself, or runs a copy of `launchctl` the exec rule does not name.
+- The exec rule stops `crontab`, `at` and `batch`, and `osascript` and `open`, which reach the
+  apps of a signed-in user. `crontab` and `at` are set-user-id root, so a copy of them could not
+  write the queues; the queues in `/private/var/at` are denied as well.
+- The daemon profile has none of these three rules, since the daemon runs `launchctl` itself.
+- The macOS tests run `launchctl submit` (through a copy), `crontab` and `at` under the service
+  profile on the CI runner and check that each is refused and that no job appears.
+
+**The check.** The daemon checks that its profile is in force by listing `/Users`, `/Volumes` and
+`/private/var/root`. Each must fail with `EPERM`, which root gets only from the sandbox.
+
+- The check runs at start, at each facts report, and for every apply, once the apply lock is held
+  and before each step.
+- While it fails, the facts carry a `sandbox_` error word, the daemon does not offer
+  `recipe.apply`, and an apply stops with `unsupported`.
+- The daemon itself never names a path under `/Users`, `/Volumes` or a home folder.
+- When a recipe is checked, paths outside `/opt/fleet/<recipe>/` and the recipe's own plists in
+  `/Library/LaunchDaemons` are refused. So are `DYLD_*` environment names, which would have dyld
+  load code the recipe did not sign into the service.
+
+**Weaker than Linux.** This is much weaker than the Linux sandbox, and recipes for macOS should be
+signed with that in mind:
+
+- **It is a denylist, not an allowlist.** Everything else is readable, and writable as far as file
+  modes allow: all of `/etc`, `/Library`, `/Applications` and `/private/var`, files other users
+  leave in `/private/tmp`, and, for the root daemon, other daemons' state and the keychains in
+  `/Library/Keychains`. There is no `ProtectSystem`; System Integrity Protection still keeps the
+  sealed system volume read-only.
+- **Metadata is not denied.** `file-read-metadata` is allowed, so a process can still learn
+  whether a path it guesses under the denied directories exists, and its size, times and owner.
+  It cannot list those directories or read anything in them.
+- **`/private/var/folders` is not denied.** Each user's temporary and cache folders are there; the
+  system tools the daemon runs and the frameworks a service links use their own, and each user's
+  is mode 0700, so a service account cannot read another's.
+- **No privilege is dropped.** There is no capability bounding set, no `NoNewPrivileges`, no
+  seccomp filter and no private `/tmp` or devices. The daemon is full root apart from its profile.
+- **The network is not limited at all.** A service can reach network shares, other machines and
+  anything listening on the machine directly, without `/Volumes`. A recipe unit's `network` must
+  be omitted or empty on macOS, since there is no `loopback` limit to give it.
+- **Local services are reachable.** Other daemons' XPC services and local sockets are not limited,
+  so a daemon on the machine that runs work on request, or serves people's files, is reachable
+  from a service, as it would be from any local account.
+- **The check is partial.** It proves only that reads of `/Users`, `/Volumes` and
+  `/private/var/root` are refused, not every rule of either profile. The service profile's extra
+  rules are proved by the tests, not checked at run time.
+- **The daemon can still escape.** Code execution in the daemon is root on the machine: it can
+  write a plist to `/Library/LaunchDaemons` and load it with `launchctl`, and that job runs
+  outside any profile. As on Linux, the control is the owner signature.
+- **`sandbox-exec` is deprecated.** Apple marks it deprecated, though it ships with every
+  supported macOS today. If a release drops it, the daemon does not start and applies nothing.
+- **Durability is a full sync.** On macOS `fsync` does not empty the drive's cache, so recipe file
+  writes use `F_FULLFSYNC` (Go's `File.Sync`, and the directory syncs after each rename) to last
+  through a power cut.
+
 ## Install
 
 Get the binary for your system from a release (see [Releases](#releases), or build it with
@@ -280,11 +379,37 @@ sudo ./fleetd install < code.txt
 `fleetd install` copies itself to a fixed path, writes the policy, enrolls with the code read
 from stdin (typed at a terminal, it is not shown), prints the machine key fingerprint to compare
 in Fleet, and starts the service (a systemd unit, or the launchd daemon
-`xyz.privatehosting.fleetd`). On Linux it makes the recipe roots `/etc/fleet` and `/opt/fleet`
-(root's, 755) and enrolls as root; on macOS it creates the daemon user `_fleetd` with `dscl` and
-enrolls as that user. It succeeds only once the service is running. If it stops before
+`xyz.privatehosting.fleetd`). It makes the recipe roots (root's, 755: `/etc/fleet` and `/opt/fleet`
+on Linux, `/opt/fleet` on macOS) and enrolls as root on both. On macOS it writes the plist
+root:wheel 0644 to `/Library/LaunchDaemons`, then runs `launchctl bootout` (which fails harmlessly
+when nothing is loaded), `enable` and `bootstrap system`, and asks `launchctl print` whether the
+job runs; `--sandbox` is for Linux only. It succeeds only once the service is running. If it stops before
 enrollment finishes, running it again carries on. It refuses a code on a machine that is already
 enrolled, or that Fleet removed: run `fleetd uninstall` first, then install with a new code.
+
+### Upgrade on macOS
+
+Run install again with no code, as on Linux. It keeps the machine key, the enrollment and the
+policy, and turns an install of an older release, which ran the daemon as `_fleetd`, into the
+root daemon. In order:
+
+1. Everything that could stop the move of `/var/db/fleetd` is checked, as on Linux, before
+   anything changes.
+2. `launchctl bootout` unloads the old job (a failure, such as nothing loaded, is carried on
+   from).
+3. The binary is replaced, `/opt/fleet` is made, the state directory is moved to root as on
+   Linux, and the log file is given back to root.
+4. The enrollment is read again as root.
+5. Only then is the new plist written, with no `UserName`, followed by its newsyslog file, and
+   the job is booted out, enabled and bootstrapped again.
+
+An upgrade killed at any point loads nothing new. The old plist, still in place until step 5,
+would start the new binary as `_fleetd` at the next boot; that binary exits at once with status
+0 when it is not root, and launchd does not restart a job that exits 0, so no daemon runs until
+install is run again, which finishes from where it stopped. The marker
+`/etc/fleetd/created-user` an older install wrote is kept, so `fleetd uninstall` still removes the
+`_fleetd` user and group that install made, and only those: a `_fleetd` the marker does not name
+is left in place.
 
 ### Upgrade on Linux
 
@@ -319,16 +444,14 @@ stays the same one in Fleet:
 Any directory missing on the way to those paths (such as `/usr/local/libexec` on a new Mac) is
 made root-owned and mode 755 whatever the umask, and listed in `/etc/fleetd/created-dirs`. A
 directory that is already there is left as it is: install stops, naming it, if it is not owned by
-root, can be written by another user, or cannot be passed through by the daemon user. The one
+root, or can be written by another user. The one
 exception is a directory an earlier fleetd install left at 700 with nothing under it, all the way
 down, but fleetd's own entries, which is opened to 755. Links are followed one name at a
 time, as the kernel does, at most 32 deep: every link met, however deep, must be root's, and every
-directory a name is read from on the way must be root's, not writable by others, and passable. On
-macOS, just before enrolling, install checks that the daemon user can reach and run the binary and
-use its state directory, and names the directory that stops it if not. Only mode bits are read: extended ACLs
-on macOS parent directories are not inspected, and the reach check does not count supplementary
-groups (the daemon runs without them, so a directory passable only through one fails at
-enrollment).
+directory a name is read from on the way must be root's, not writable by others, and passable.
+Only mode bits are read: extended ACLs on macOS parent directories are not inspected. On macOS
+the state directory and its files have any ACL removed (`chmod -N`, run once the directory is
+root's and closed, and its parents checked).
 
 The binary installs itself instead of shipping as .deb, .pkg or AUR packages. One file then works
 the same way on every supported system without assuming a package manager, and the paths, user,
@@ -344,7 +467,7 @@ fleetd version
 `--dry-run` prints every file and command without changing anything, and never prints the code.
 `uninstall` stops the service and removes the binary, service file, policy, state and logs, the
 directories listed in `created-dirs` that are empty by then (the recipe roots only if no recipe
-left files there), and on macOS the user if install created it. The machine stays listed in Fleet until it is removed there.
+left files there), and on macOS the user `_fleetd` if an older install created it. The machine stays listed in Fleet until it is removed there.
 
 | | Linux | macOS |
 |---|---|---|
@@ -361,7 +484,7 @@ darwin/amd64. Linux needs systemd. If it is absent, the installer stops and says
 
 | System | Arch | Status |
 |---|---|---|
-| macOS 13 and later | arm64, amd64 | expected; builds, unit tests and dry run |
+| macOS 13 and later | arm64, amd64 | expected; builds and unit tests on macOS in CI, installer tested against a fake root |
 | Ubuntu 22.04, 24.04 | amd64, arm64 | expected; installer tested against a fake root |
 | Debian 12, 13 | amd64, arm64 | expected; installer tested against a fake root |
 | Arch Linux | amd64 | expected; installer tested against a fake root |
@@ -419,7 +542,10 @@ command from Fleet changes it. The file counts only if it is a regular file with
 root and not writable by group or others, in directories that are owned by root and not writable by
 anyone else. The daemon opens it without following a symbolic link and never reads its content.
 Anything else leaves the mode off, and the daemon logs why at start. The file is checked again for
-each recipe, each model fetch and each facts report, so removing it takes effect at once.
+each recipe, each model fetch and each facts report, so removing it takes effect for the next
+one. An apply already running when the file goes finishes under development mode: the file is
+read once, when the apply starts. What unsigned recipes installed (files, accounts, units or
+launchd jobs) stays after the mode is off; remove it with a signed recipe or by hand.
 Uninstalling removes it with the rest of `/etc/fleetd`.
 
 While the mode is on:
@@ -442,7 +568,7 @@ source a recipe or model list names, can install and run software as root on tha
 only on machines you would rebuild if that server were taken over.
 
 fleetd has no self-update. Upgrades go through `install.sh` with a pinned hash (see Upgrade on
-Linux above), so development mode does not change how the daemon itself is replaced.
+macOS and Upgrade on Linux above), so development mode does not change how the daemon itself is replaced.
 
 ## Releases
 

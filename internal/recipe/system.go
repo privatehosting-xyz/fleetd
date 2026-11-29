@@ -13,8 +13,8 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 )
 
-// ErrUnsupported is returned where recipes are not applied (every system but Linux).
-var ErrUnsupported = errors.New("recipes are applied on Linux only")
+// ErrUnsupported is returned where recipes are not applied (every system but Linux and macOS).
+var ErrUnsupported = errors.New("recipes are applied on Linux and macOS only")
 
 // Account is a system account as the machine has it.
 type Account struct {
@@ -66,6 +66,24 @@ type System interface {
 	// DisableUnit removes every link to the unit's file from /etc/systemd/system: the ones
 	// enabling it and the one LinkUnit asked for. systemctl has no separate unlink; disable is it.
 	DisableUnit(ctx context.Context, unit string) error
+}
+
+// Launchd is what the unit steps need on macOS, where launchd runs the services. The System the
+// daemon uses there has it too; there the systemd methods of System fail. Each method takes a
+// label or a property list path from unitPath, never a value Fleet supplied.
+type Launchd interface {
+	// JobDisabled reports whether the system domain holds a disabled override for the label,
+	// which keeps launchd from loading the job, at boot or when asked.
+	JobDisabled(ctx context.Context, label string) (bool, error)
+	DisableJob(ctx context.Context, label string) error
+	EnableJob(ctx context.Context, label string) error
+	// JobState reports whether the job is loaded in the system domain and whether it runs now.
+	JobState(ctx context.Context, label string) (loaded, running bool, err error)
+	// BootstrapJob loads the job from its property list, which starts it (RunAtLoad).
+	BootstrapJob(ctx context.Context, plist string) error
+	// BootoutJob unloads the job, stopping it, and returns once launchd no longer has it. A job
+	// that is not loaded is no error.
+	BootoutJob(ctx context.Context, label string) error
 }
 
 // runner runs one command with a fixed argument list and returns its standard output and exit

@@ -86,18 +86,31 @@ func newRecipeRig(t *testing.T, withKey bool) *recipeRig {
 		cfg.OwnerKeys = []ed25519.PublicKey{pub}
 	}
 	r.cfg.Recipes = recipe.NewEngine(cfg)
+	// A slow runner under the race detector can miss a 30ms heartbeat while an apply runs; the
+	// server would then close the session in the middle of the test.
+	slowHeartbeat(r.rig)
 	return r
+}
+
+// appDir is where the test recipe keeps its account and file: macOS has no /etc or /var/lib for
+// recipes.
+func appDir() (home, conf string) {
+	if runtime.GOOS == "darwin" {
+		return "/opt/fleet/app", "/opt/fleet/app/app.conf"
+	}
+	return "/var/lib/fleet/app", "/etc/fleet/app/app.conf"
 }
 
 func (r *recipeRig) args(t *testing.T, port string) json.RawMessage {
 	content := "port={{port}}\n"
 	h := sha256.Sum256([]byte(content))
+	home, conf := appDir()
 	rec, _ := json.Marshal(recipe.Recipe{
 		Format: 1, Name: "app", Class: "worker", OS: runtime.GOOS, Version: 1,
 		Values: []recipe.ValueDecl{{Name: "port", Type: recipe.TypePort}},
 		Steps: []recipe.Step{
-			{ID: "account", Action: recipe.ActAccountEnsure, Account: &recipe.AccountSpec{Name: "fleet-app", Home: "/var/lib/fleet/app"}},
-			{ID: "conf", Action: recipe.ActFilePut, File: &recipe.FileSpec{Path: "/etc/fleet/app/app.conf", Mode: "0640", Owner: "fleet-app",
+			{ID: "account", Action: recipe.ActAccountEnsure, Account: &recipe.AccountSpec{Name: "fleet-app", Home: home}},
+			{ID: "conf", Action: recipe.ActFilePut, File: &recipe.FileSpec{Path: conf, Mode: "0640", Owner: "fleet-app",
 				Template: recipe.TemplateConf, Content: content, SHA256: hex.EncodeToString(h[:])}},
 		},
 	})
@@ -131,7 +144,8 @@ func TestRecipeApply(t *testing.T) {
 			t.Fatal("no step report")
 		}
 	}
-	if b, _ := os.ReadFile(filepath.Join(r.root, "etc/fleet/app/app.conf")); string(b) != "port=8080\n" {
+	_, conf := appDir()
+	if b, _ := os.ReadFile(filepath.Join(r.root, conf)); string(b) != "port=8080\n" {
 		t.Fatalf("file %q", b)
 	}
 
@@ -216,7 +230,9 @@ func TestRecipeApplyTimeout(t *testing.T) {
 	if err := json.Unmarshal(res.Data, &out); err != nil || out.Done || len(out.Steps) != 1 || out.Steps[0].Step != "account" {
 		t.Fatalf("result %s", res.Data)
 	}
-	if _, err := os.Stat(filepath.Join(r.root, "etc/fleet/app/app.conf")); err == nil {
+	if _, conf := appDir(); fileExists(filepath.Join(r.root, conf)) {
 		t.Fatal("the step after the bound ran")
 	}
 }
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

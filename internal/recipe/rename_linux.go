@@ -14,3 +14,9 @@ func renameExchange(dir int, a, b string) error {
 
 // syncTree flushes the file system that holds fd to disk.
 func syncTree(fd int) error { return unix.Syncfs(fd) }
+
+// syncFile has nothing to do: syncTree flushes the whole file system the file is on.
+func syncFile(int) error { return nil }
+
+// syncDir makes a directory's entries durable after a rename or a create in it.
+func syncDir(fd int) error { return unix.Fsync(fd) }

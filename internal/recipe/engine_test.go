@@ -265,7 +265,7 @@ func newRig(t *testing.T) *rig {
 }
 
 func (r *rig) engine(hook func(string)) *Engine {
-	return NewEngine(Config{
+	e := NewEngine(Config{
 		OwnerKeys: []ed25519.PublicKey{r.pub},
 		Class:     "gpu",
 		Store:     r.dir,
@@ -275,6 +275,8 @@ func (r *rig) engine(hook func(string)) *Engine {
 		Sandboxed: func() bool { return !r.unsandboxed },
 		hook:      hook,
 	})
+	e.cfg.goos = testOS
+	return e
 }
 
 func (r *rig) args(recipe []byte, vals map[string]string) json.RawMessage {
@@ -352,7 +354,7 @@ func webRecipe(version int) *Recipe {
 		steps[i].ID = fmt.Sprintf("s%d", i)
 	}
 	return &Recipe{
-		Format: 1, Name: "web", Class: "gpu", OS: runtime.GOOS, Version: version,
+		Format: 1, Name: "web", Class: "gpu", OS: testOS, Version: version,
 		Values: []ValueDecl{
 			{Name: "addr", Type: TypeIPv4InCIDR, CIDR: "192.0.2.0/24"},
 			{Name: "port", Type: TypePort},
@@ -363,12 +365,11 @@ func webRecipe(version int) *Recipe {
 }
 
 // otherOS and otherArch name a platform this test binary was not built for.
-func otherOS() string {
-	if runtime.GOOS == "plan9" {
-		return "linux"
-	}
-	return "plan9"
-}
+// testOS is the system the engine tests are written for, whatever they run on: the rig's engine
+// takes itself for Linux. The macOS steps have their own tests.
+const testOS = "linux"
+
+func otherOS() string { return "plan9" }
 
 func otherArch() string {
 	if runtime.GOARCH == "s390x" {
@@ -403,8 +404,8 @@ func TestPlatform(t *testing.T) {
 		os, arch string
 		want     bool
 	}{
-		{runtime.GOOS, runtime.GOARCH, true},
-		{runtime.GOOS, otherArch(), true}, // no arch list: any
+		{testOS, runtime.GOARCH, true},
+		{testOS, otherArch(), true}, // no arch list: any
 		{otherOS(), runtime.GOARCH, false},
 	} {
 		if got := rec.ForPlatform(c.os, c.arch); got != c.want {
@@ -412,14 +413,14 @@ func TestPlatform(t *testing.T) {
 		}
 	}
 	rec.Arch = []string{"arm64"}
-	if rec.ForPlatform(runtime.GOOS, "amd64") || !rec.ForPlatform(runtime.GOOS, "arm64") {
+	if rec.ForPlatform(testOS, "amd64") || !rec.ForPlatform(testOS, "arm64") {
 		t.Error("arch list not honoured")
 	}
 	// The os is signed: changing it after signing breaks the signature.
 	r := newRig(t)
 	signed := encode(t, webRecipe(1))
 	sig := string(sshsigtest.Sign(r.key, Namespace, signed))
-	moved := strings.Replace(string(signed), `"os":"`+runtime.GOOS+`"`, `"os":"`+otherOS()+`"`, 1)
+	moved := strings.Replace(string(signed), `"os":"`+testOS+`"`, `"os":"`+otherOS()+`"`, 1)
 	if moved == string(signed) {
 		t.Fatal("os not in the recipe bytes")
 	}
@@ -1927,7 +1928,7 @@ func TestNoTempFilesLeft(t *testing.T) {
 // recipe, which is just before each call that has systemd read it (link, reload, enable,
 // restart): the step fails with unit_changed and systemd is not asked to do anything more.
 func TestUnitPinned(t *testing.T) {
-	p, _ := unitPath("web", "fleet-web.service")
+	p, _ := unitPath(testOS, "web", "fleet-web.service")
 	for _, second := range []bool{false, true} {
 		for n := 1; ; n++ {
 			r := newRig(t)
@@ -1985,7 +1986,7 @@ func TestUnitPinned(t *testing.T) {
 // TestUnitPinnedMissing: a unit file removed or replaced by a link after it was written is not
 // handed to systemd either.
 func TestUnitPinnedMissing(t *testing.T) {
-	p, _ := unitPath("web", "fleet-web.service")
+	p, _ := unitPath(testOS, "web", "fleet-web.service")
 	for _, how := range []string{"remove", "link", "chmod"} {
 		r := newRig(t)
 		done := false

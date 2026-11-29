@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -40,6 +41,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/model"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
+	"github.com/privatehosting-xyz/fleetd/internal/seatbelt"
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/proto"
@@ -89,6 +91,8 @@ type env struct {
 	// development reads the development mode file; nil means policy.DevelopmentMode on the
 	// layout's DevelopmentFile. There is no flag or environment variable for it.
 	development func() (bool, error)
+	// readDir lists a directory for the macOS sandbox check; nil means os.ReadDir.
+	readDir func(string) ([]fs.DirEntry, error)
 }
 
 // developmentMode reports whether root's development mode file is in place and passes its checks,
@@ -292,15 +296,19 @@ func (e *env) run(ctx context.Context, args []string) int {
 		}
 		return e.fail(exitConfig, format, args...)
 	}
-	// On Linux the daemon is the systemd service, which runs as root so recipes can change the
-	// machine; started as anyone else it would only refuse every recipe, so it does not start. The
-	// macOS daemon runs as its own user and never as root.
+	// The daemon is the systemd service on Linux and the launchd job on macOS, which both run it
+	// as root so recipes can change the machine; started as anyone else it would only refuse
+	// every recipe, so it does not start. Under the job of an install from before macOS ran it as
+	// root, which an upgrade replaces last, it so exits 0 and waits for the new job. Anywhere
+	// else it never runs as root.
 	root := e.geteuid() == 0
 	switch {
 	case e.goos == "linux" && !root:
 		return configErr("fleetd run must run as root, as its systemd unit runs it")
-	case e.goos != "linux" && root:
-		return configErr("fleetd run does not run as root; the service runs it as its own user")
+	case e.goos == "darwin" && !root:
+		return configErr("fleetd run must run as root, as its launchd job runs it")
+	case e.goos != "linux" && e.goos != "darwin" && root:
+		return configErr("fleetd run does not run as root here")
 	}
 	pol, err := e.loadPolicy(policyFile)
 	if err != nil {
@@ -324,7 +332,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 		return configErr("the enrollment in %s does not match the server in %s", stateDir, policyFile)
 	}
 	req := facts.Request{Mounts: pol.Report.Mounts, Services: pol.Report.Services}
-	l, _ := e.layout()
+	l, layoutErr := e.layout()
 	// Development mode is read from root's file each time it matters: at each recipe, model list
 	// and facts report. A file that fails its checks counts as absent.
 	development := func() bool { on, _ := e.developmentMode(); return on }
@@ -332,6 +340,8 @@ func (e *env) run(ctx context.Context, args []string) int {
 	switch {
 	case devOn:
 		log.Warn("development mode is on: recipes and model lists are taken without a valid owner signature while this file stays", "file", l.DevelopmentFile)
+	case layoutErr != nil:
+		// No layout, so no development mode file to look for: nothing is wrong with one.
 	case devErr != nil:
 		log.Warn("development mode is off: the file is there but not usable", "err", devErr)
 	}
@@ -339,9 +349,12 @@ func (e *env) run(ctx context.Context, args []string) int {
 	if sysErr != nil && !errors.Is(sysErr, recipe.ErrUnsupported) {
 		log.Warn("recipes disabled", "err", sysErr)
 	}
-	// The sandbox is read from /proc again for each report and each recipe: a mount that appears
-	// later where none may be ends recipes from then on.
-	sandboxed := func() bool { sb, _ := e.sandbox(context.Background()); return sb == proto.SandboxFull }
+	// The sandbox is checked again for each report and each recipe: on Linux a mount that appears
+	// later where none may be ends recipes from then on, on macOS a home folder it can list.
+	sandboxed := func() bool {
+		sb, _ := e.sandbox(context.Background())
+		return sb == recipeSandbox(e.goos)
+	}
 	recipes := recipeEngine(log, dir, enr.Class, sys, sandboxed, development)
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
@@ -368,7 +381,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 		Logger:  log,
 		Recipes: recipes,
 		// Models are loaded where recipes are applied, from owner-signed model lists only.
-		Models: modelEngine(log, dir, enr.Class, recipes, development),
+		Models: modelEngine(log, dir, enr.Class, e.goos, recipes, development),
 		// Chats go to the model server on this machine's loopback only.
 		Inference: inference.New(inference.Config{}),
 	}
@@ -397,9 +410,10 @@ func (e *env) run(ctx context.Context, args []string) int {
 	return exitOK
 }
 
-// sandbox is the systemd sandbox the daemon runs under: proto.SandboxFull, proto.SandboxMinimal
-// or "", and for "" on Linux why (install.NotFull...). Nothing the unit says is believed. It is ""
-// on macOS.
+// sandbox is the sandbox the daemon runs under: on Linux the systemd one, proto.SandboxFull,
+// proto.SandboxMinimal or "", and for "" why (install.NotFull...); on macOS proto.SandboxSeatbelt
+// or "" and why (seatbelt.Check). Nothing the unit or the job says is believed. It is "" anywhere
+// else.
 func (e *env) sandbox(ctx context.Context) (level, why string) {
 	level, why = e.ownSandbox()
 	return e.withThreads(ctx, level, why)
@@ -429,8 +443,24 @@ func (e *env) withThreads(ctx context.Context, level, why string) (string, strin
 	}
 }
 
-// ownSandbox is the sandbox as the daemon's own /proc shows it (install.CheckSandbox).
+// recipeSandbox is the sandbox recipes are applied in on goos.
+func recipeSandbox(goos string) string {
+	if goos == "darwin" {
+		return proto.SandboxSeatbelt
+	}
+	return proto.SandboxFull
+}
+
+// ownSandbox is the sandbox as the daemon itself sees it: on Linux its own /proc
+// (install.CheckSandbox), on macOS what it may list (seatbelt.Check).
 func (e *env) ownSandbox() (level, why string) {
+	if e.goos == "darwin" {
+		readDir := e.readDir
+		if readDir == nil {
+			readDir = os.ReadDir
+		}
+		return seatbelt.Check(readDir)
+	}
 	if e.goos != "linux" {
 		return "", ""
 	}
@@ -713,7 +743,8 @@ func (e *env) uninstall(ctx context.Context, args []string) int {
 
 // recipeEngine returns the engine for recipe.apply. It fails closed: with no owner key built in,
 // or a malformed key file, it trusts no key and refuses every recipe, in development mode too;
-// where recipes are not applied (anything but Linux) it refuses every recipe as unsupported.
+// where recipes are not applied (anything but Linux and macOS) it refuses every recipe as
+// unsupported.
 // development is root's file only (env.developmentMode).
 func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.System, sandboxed, development func() bool) *recipe.Engine {
 	keys, err := recipe.EmbeddedOwnerKeys()
@@ -731,15 +762,17 @@ func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.Syst
 }
 
 // modelEngine returns the engine for model.fetch and model.remove. It trusts the same owner keys
-// as recipes, fails closed the same way, and loads models only where recipes are applied: on
-// Linux, as root, in the full sandbox. The daemon downloads blobs itself, with file.fetch's client.
-func modelEngine(log *slog.Logger, dir state.Dir, class string, recipes *recipe.Engine, development func() bool) *model.Engine {
+// as recipes, fails closed the same way, and loads models only on Linux where recipes are
+// applied: as root, in the full sandbox. macOS applies recipes but takes no model lists yet. The
+// daemon downloads blobs itself, with file.fetch's client.
+func modelEngine(log *slog.Logger, dir state.Dir, class, goos string, recipes *recipe.Engine, development func() bool) *model.Engine {
 	keys, err := recipe.EmbeddedOwnerKeys()
 	if err != nil {
 		keys = nil // already logged by recipeEngine
 	}
 	eng := model.New(model.Config{
-		OwnerKeys: keys, Class: class, Store: dir, Supported: recipes.Supported,
+		OwnerKeys: keys, Class: class, Store: dir,
+		Supported:  func() bool { return goos == "linux" && recipes.Supported() },
 		Downloader: recipe.NewDownloader(recipe.DownloaderConfig{}), Logger: log, Development: development,
 	})
 	// Staged blobs a crash left that the held list does not pin are removed before any command.

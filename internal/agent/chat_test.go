@@ -427,6 +427,7 @@ func chatRunning(s *session) bool {
 // session's.
 func TestChatModelSwitchesSurviveReconnect(t *testing.T) {
 	r, _ := chatRig(t)
+	slowHeartbeat(r)
 	r.start()
 	s := r.session()
 	models := []string{"llama3", "qwen/coder:7b"}

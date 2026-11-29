@@ -72,19 +72,26 @@ func (w *oldOwners) owned(p string) bool {
 // oldInstall makes the host an install by an older fleetd: enrolled, with the state directory and
 // its files owned by the old daemon user, and a temporary file an interrupted write left. The
 // options returned upgrade it: no code, no --mount or --service, a new binary.
-func oldInstall(t *testing.T) (*fakeHost, Options, *bytes.Buffer, *oldOwners) {
+func oldInstall(t *testing.T, l Layout) (*fakeHost, Options, *bytes.Buffer, *oldOwners) {
 	t.Helper()
-	h, o, out := setup(t, Linux)
+	h, o, out := setup(t, l)
 	h.oldUser = true
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
 	w := fakeOwners(t)
-	dir := filepath.Join(o.Root, Linux.StateDir)
+	dir := filepath.Join(o.Root, l.StateDir)
 	os.WriteFile(filepath.Join(dir, state.KeyFile), []byte("a2V5\n"), 0o600)
 	os.WriteFile(filepath.Join(dir, ".state.json.tmp-123"), []byte("half"), 0o600)
 	for _, p := range []string{dir, filepath.Join(dir, state.KeyFile), filepath.Join(dir, state.StateFile), filepath.Join(dir, ".state.json.tmp-123")} {
 		w.give(t, p)
+	}
+	if l.OS == "darwin" {
+		// An older macOS install made _fleetd, said so in the marker, ran the daemon as it from a
+		// plist naming it, and gave it the log file.
+		os.WriteFile(filepath.Join(o.Root, l.PolicyDir, "created-user"), []byte(l.OldUser+"\n"), 0o644)
+		os.WriteFile(filepath.Join(o.Root, l.Service), []byte(oldPlist), 0o644)
+		w.give(t, filepath.Join(o.Root, l.LogDir, "fleetd.log"))
 	}
 	h.ran = nil
 	h.enrolled = false
@@ -95,7 +102,7 @@ func oldInstall(t *testing.T) (*fakeHost, Options, *bytes.Buffer, *oldOwners) {
 }
 
 func TestUpgradeKeepsTheEnrollment(t *testing.T) {
-	h, o, out, w := oldInstall(t)
+	h, o, out, w := oldInstall(t, Linux)
 	dir := filepath.Join(o.Root, Linux.StateDir)
 	before := readFile(t, o.Root, filepath.Join(Linux.StateDir, state.StateFile))
 	polBefore := readFile(t, o.Root, Linux.PolicyFile)
@@ -229,7 +236,7 @@ func TestUpgradeRefused(t *testing.T) {
 		}, "neither root nor fleetd"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h, o, _, w := oldInstall(t)
+			h, o, _, w := oldInstall(t, Linux)
 			dir := filepath.Join(o.Root, Linux.StateDir)
 			tc.edit(t, &o, w, dir)
 			binBefore := readFile(t, o.Root, Linux.Binary)
@@ -247,7 +254,7 @@ func TestUpgradeRefused(t *testing.T) {
 	}
 
 	// A state directory that is a link is never followed, even to a directory the old user owns.
-	h, o, _, w := oldInstall(t)
+	h, o, _, w := oldInstall(t, Linux)
 	dir := filepath.Join(o.Root, Linux.StateDir)
 	elsewhere := filepath.Join(o.Root, "elsewhere")
 	if err := os.Rename(dir, elsewhere); err != nil {
@@ -266,7 +273,7 @@ func TestUpgradeRefused(t *testing.T) {
 // TestUpgradeReplacesHardLinks: a file the old user hard-linked elsewhere is replaced by a new
 // root-owned copy; the other name keeps the old inode, and nothing else is changed through it.
 func TestUpgradeReplacesHardLinks(t *testing.T) {
-	_, o, _, w := oldInstall(t)
+	_, o, _, w := oldInstall(t, Linux)
 	dir := filepath.Join(o.Root, Linux.StateDir)
 	kept := filepath.Join(o.Root, "kept")
 	if err := os.Link(filepath.Join(dir, state.KeyFile), kept); err != nil {
@@ -295,7 +302,7 @@ func TestUpgradeReplacesHardLinks(t *testing.T) {
 func TestUpgradeKilled(t *testing.T) {
 	for _, at := range []string{"locked", "moved " + state.KeyFile, "moved " + state.StateFile} {
 		t.Run(at, func(t *testing.T) {
-			h, o, _, w := oldInstall(t)
+			h, o, _, w := oldInstall(t, Linux)
 			dir := filepath.Join(o.Root, Linux.StateDir)
 			before := readFile(t, o.Root, filepath.Join(Linux.StateDir, state.StateFile))
 			real := migrateHook
@@ -369,7 +376,7 @@ func TestFreshInstallMovesAPendingKey(t *testing.T) {
 }
 
 func TestUpgradeDryRun(t *testing.T) {
-	h, o, out, w := oldInstall(t)
+	h, o, out, w := oldInstall(t, Linux)
 	o.DryRun = true
 	o.Run = nil
 	if err := Install(context.Background(), o); err != nil {

@@ -292,7 +292,8 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	}
 	// Every refusal but over_total comes before the list is taken, so such a refused fetch changes
 	// nothing. over_total is refused after a newer list is stored: it needs the model server's
-	// answer, and the stored list is the one the owner signed in any case.
+	// answer. The stored list is one the owner signed or, in development mode, one taken without a
+	// valid signature, which is used only while the mode stays on (see held).
 	entry := list.find(args.Name, args.Tag)
 	if entry == nil {
 		return nil, refuse(proto.ModelNotInList)

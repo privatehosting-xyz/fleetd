@@ -52,7 +52,7 @@ func unpackMarker(f *FetchSpec) [32]byte {
 func (r *runState) unpack(ctx context.Context, f *FetchSpec, sum [32]byte) (bool, error) {
 	u := f.Unpack
 	t := r.tree
-	fixed, _ := filePathRoot(r.recipe.Name, u.Dir)
+	fixed, _ := filePathRoot(r.recipe.OS, r.recipe.Name, u.Dir)
 	dir, name, made, err := t.walkParent(u.Dir, fixed, true)
 	if err != nil {
 		return false, err
@@ -127,7 +127,7 @@ func (r *runState) unpack(ctx context.Context, f *FetchSpec, sum [32]byte) (bool
 	}
 	// The new tree is in place; tmp now holds the old one, if there was one.
 	ok = true
-	if unix.Fsync(dir) != nil {
+	if syncDir(dir) != nil {
 		return false, errIO
 	}
 	if exists {
@@ -422,7 +422,7 @@ func (x *extractor) file(parent int, name string, hdr *tar.Header, tr io.Reader)
 			return x.readErr(rerr)
 		}
 	}
-	if unix.Fchmod(fd, uint32(hdr.Mode)&0o755) != nil || unix.Fchown(fd, x.uid, x.gid) != nil {
+	if unix.Fchmod(fd, uint32(hdr.Mode)&0o755) != nil || unix.Fchown(fd, x.uid, x.gid) != nil || syncFile(fd) != nil {
 		return errIO
 	}
 	return nil

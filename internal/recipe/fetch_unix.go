@@ -170,7 +170,7 @@ func (r *runState) fetch(ctx context.Context, f *FetchSpec) (bool, string, error
 		return false, "", err
 	}
 	mode, _ := parseMode(f.Mode)
-	fixed, _ := filePathRoot(r.recipe.Name, f.Path)
+	fixed, _ := filePathRoot(r.recipe.OS, r.recipe.Name, f.Path)
 	sum, err := hex.DecodeString(f.SHA256)
 	if err != nil || len(sum) != sha256.Size {
 		return false, "", errSystem
@@ -281,7 +281,7 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, pace pace, dir 
 		return "", errIO
 	}
 	ok = true
-	if unix.Fsync(dir) != nil {
+	if syncDir(dir) != nil {
 		return "", errIO
 	}
 	var st unix.Stat_t
