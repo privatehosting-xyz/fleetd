@@ -17,6 +17,9 @@ const plutilPath = "/usr/bin/plutil"
 // list, and launchd must get the service profile exactly as it is, with nothing lost to escaping.
 func TestRenderPlistLints(t *testing.T) {
 	if _, err := os.Stat(plutilPath); err != nil {
+		if os.Getenv("FLEETD_DARWIN_TESTS") == "1" {
+			t.Fatal("no plutil")
+		}
 		t.Skip("no plutil")
 	}
 	for _, restart := range []string{"no", "on-failure", "always"} {

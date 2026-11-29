@@ -27,6 +27,9 @@ jobs:
         run: test -z "$(gofmt -l cmd internal proto)"
       - run: go vet ./...
       - run: go test -race ./...
+        env:
+          # On the macOS job the tests that need plutil or sandbox-exec fail instead of skipping.
+          FLEETD_DARWIN_TESTS: ${{ runner.os == 'macOS' && '1' || '' }}
       - name: shellcheck
         if: runner.os == 'Linux'
         run: shellcheck -s sh scripts/*.sh

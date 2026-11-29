@@ -12,6 +12,9 @@ import (
 func needSandbox(t *testing.T) {
 	t.Helper()
 	if _, err := os.Stat(SandboxExec); err != nil {
+		if os.Getenv("FLEETD_DARWIN_TESTS") == "1" {
+			t.Fatal("no sandbox-exec")
+		}
 		t.Skip("no sandbox-exec")
 	}
 }
