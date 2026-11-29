@@ -28,6 +28,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"path"
 	"regexp"
 	"strings"
 
@@ -50,6 +51,27 @@ const (
 	// CopyDir holds the checked copies the loader loads. It is in root's home folder, which
 	// seatbelt.DaemonProfile keeps the daemon out of.
 	CopyDir = "/private/var/root/.fleetd-loader"
+	// Binary is the loader's own copy of fleetd, which the installer writes into CopyDir: the
+	// daemon can replace its own binary, but not this one, so it cannot change what the loader
+	// runs. The loader leaves it alone.
+	Binary = CopyDir + "/fleetd"
+)
+
+// The rules the recipe package checks a macOS unit by (internal/recipe), checked again here, since
+// the daemon that writes the property list may be the one the loader guards against. The recipe
+// package's tests check that both agree.
+const (
+	// OptRoot holds each recipe's own files: a job's program is under OptRoot/<recipe>/, but not in
+	// its data directory, which the job itself writes.
+	OptRoot      = "/opt/fleet"
+	DataName     = "data"
+	MaxPathLen   = 512
+	MaxPathDepth = 16
+	// MaxAccountLen bounds a job's user name, fleet-<recipe> or fleet-<recipe>-<suffix>.
+	MaxAccountLen = 32
+	// MinAccountID and MaxAccountID bound the ids of the accounts recipes make on macOS.
+	MinAccountID = 400
+	MaxAccountID = 499
 )
 
 // The operations a request may ask for.
@@ -76,6 +98,7 @@ const (
 	RefuseProgram      = "plist_program"
 	RefuseProfile      = "plist_profile"
 	RefuseUser         = "plist_user"
+	RefuseEnv          = "plist_env"
 	maxRequest         = 512
 	maxResponse        = 16 << 10
 	maxPlist           = 64 << 10
@@ -111,8 +134,57 @@ type Response struct {
 var (
 	idRe     = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	suffixRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	userRe   = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	// componentRe is one component of a program's path; envRe an environment name.
+	componentRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	envRe       = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
 )
+
+// recipeOf returns the recipe a label from UnitLabel belongs to.
+func recipeOf(label string) string {
+	rest := strings.TrimPrefix(strings.TrimPrefix(label, Prefix), "fleet-")
+	name, _, _ := strings.Cut(rest, "-")
+	return name
+}
+
+// ProgramOK reports whether p may be the program of a job of recipe: an absolute, clean path of
+// plain components under OptRoot/<recipe>/, and not at or under its data directory.
+func ProgramOK(recipe, p string) bool {
+	if len(p) > MaxPathLen || !strings.HasPrefix(p, "/") || path.Clean(p) != p {
+		return false
+	}
+	comps := strings.Split(p[1:], "/")
+	if len(comps) > MaxPathDepth {
+		return false
+	}
+	for _, c := range comps {
+		if !componentRe.MatchString(c) {
+			return false
+		}
+	}
+	base := OptRoot + "/" + recipe
+	data := base + "/" + DataName
+	return strings.HasPrefix(p, base+"/") && p != data && !strings.HasPrefix(p, data+"/")
+}
+
+// AccountOK reports whether n may be the user of a job of recipe: fleet-<recipe> or
+// fleet-<recipe>-<suffix>, at most MaxAccountLen bytes.
+func AccountOK(recipe, n string) bool {
+	base := "fleet-" + recipe
+	if len(n) > MaxAccountLen {
+		return false
+	}
+	if n == base {
+		return true
+	}
+	rest, ok := strings.CutPrefix(n, base+"-")
+	return ok && suffixRe.MatchString(rest)
+}
+
+// EnvOK reports whether name may be set in a job's environment: dyld reads DYLD_ names to load
+// other code into the program.
+func EnvOK(name string) bool {
+	return envRe.MatchString(name) && !strings.HasPrefix(name, "DYLD_")
+}
 
 // UnitLabel returns the label of unit, a recipe's unit name: fleet-<recipe>.service or
 // fleet-<recipe>-<suffix>.service, as the recipe package allows them, under Prefix. Anything

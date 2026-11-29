@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ type fakeLaunchd struct {
 	mu      sync.Mutex
 	loaded  map[string][]byte // label to the property list it was loaded from
 	calls   []string
-	uids    map[string]string // user to what id -u prints
+	uids    map[string]string // user to what id prints
 	failOn  string            // a launchctl verb that fails
 	sticky  bool              // bootout leaves the job loaded
 	copyDir string
@@ -36,13 +37,13 @@ func (f *fakeLaunchd) run(_ context.Context, argv []string) ([]byte, int, error)
 	defer f.mu.Unlock()
 	switch argv[0] {
 	case idPath:
-		if len(argv) != 3 || argv[1] != "-u" {
+		if len(argv) != 2 {
 			f.t.Errorf("id %v", argv)
 		}
-		if u, ok := f.uids[argv[2]]; ok {
+		if u, ok := f.uids[argv[1]]; ok {
 			return []byte(u + "\n"), 0, nil
 		}
-		return nil, 1, &cmdrun.ExitError{Name: "id", Code: 1, Stderr: "id: " + argv[2] + ": no such user"}
+		return nil, 1, &cmdrun.ExitError{Name: "id", Code: 1, Stderr: "id: " + argv[1] + ": no such user"}
 	case launchctlPath:
 	default:
 		f.t.Errorf("ran %v", argv)
@@ -97,6 +98,9 @@ func (f *fakeLaunchd) bootstraps() int {
 	return n
 }
 
+// webID is what id prints for the account a recipe made.
+const webID = "uid=401(fleet-web) gid=401(fleet-web) groups=401(fleet-web),12(everyone),61(localaccounts)"
+
 type rig struct {
 	srv  *Server
 	fake *fakeLaunchd
@@ -124,7 +128,7 @@ func newRig(t *testing.T) *rig {
 	fi, _ := os.Stat(probe)
 	gid := int(fi.Sys().(*syscall.Stat_t).Gid)
 	copies := filepath.Join(dir, "copies")
-	fake := &fakeLaunchd{loaded: map[string][]byte{}, uids: map[string]string{"fleet-web": "501"}, copyDir: copies, t: t}
+	fake := &fakeLaunchd{loaded: map[string][]byte{}, uids: map[string]string{"fleet-web": webID}, copyDir: copies, t: t}
 	srv := &Server{Queue: q, JobDir: jobs, CopyDir: copies, UID: os.Getuid(), GID: gid, Run: fake.run,
 		Log: slog.New(slog.DiscardHandler), Sleep: func(time.Duration) {}}
 	return &rig{srv: srv, fake: fake, dir: dir}
@@ -153,7 +157,12 @@ func (r *rig) ask(t *testing.T, op, unit string) Response {
 func (r *rig) put(t *testing.T, b []byte) string {
 	t.Helper()
 	id := randomID()
-	if err := writeAtomic(filepath.Join(r.srv.Queue, tmpDir, id), filepath.Join(r.srv.Queue, reqDir, id), b, 0o600); err != nil {
+	q, err := os.OpenRoot(r.srv.Queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := writeAtomic(q, tmpDir+"/"+id, reqDir+"/"+id, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -164,12 +173,16 @@ func (r *rig) take(t *testing.T, id string) Response {
 	if _, err := os.Lstat(filepath.Join(r.srv.Queue, reqDir, id)); err == nil {
 		t.Fatal("request left in the queue")
 	}
-	p := filepath.Join(r.srv.Queue, resDir, id)
-	resp, err := readResponse(p)
+	q, err := os.OpenRoot(r.srv.Queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	resp, err := readResponse(q, resDir+"/"+id)
 	if err != nil {
 		t.Fatalf("answer: %v", err)
 	}
-	os.Remove(p)
+	q.Remove(resDir + "/" + id)
 	return resp
 }
 
@@ -278,9 +291,18 @@ func TestServeRefuses(t *testing.T) {
 		"too big": {func(t *testing.T, r *rig) {
 			r.writePlist(t, append(append([]byte{}, good...), strings.Repeat(" ", maxPlist)...))
 		}, OpLoad, "fleet-web.service", RefuseSize},
-		"user is root": {func(t *testing.T, r *rig) { r.writePlist(t, good); r.fake.uids["fleet-web"] = "0" }, OpLoad, "fleet-web.service", RefuseUser},
-		"no such user": {func(t *testing.T, r *rig) { r.writePlist(t, good); delete(r.fake.uids, "fleet-web") }, OpLoad, "fleet-web.service", RefuseUser},
-		"odd id":       {func(t *testing.T, r *rig) { r.writePlist(t, good); r.fake.uids["fleet-web"] = "x" }, OpLoad, "fleet-web.service", RefuseUser},
+		"user is root":   {userID("uid=0(fleet-web) gid=401(fleet-web)"), OpLoad, "fleet-web.service", RefuseUser},
+		"group is wheel": {userID("uid=401(fleet-web) gid=0(fleet-web)"), OpLoad, "fleet-web.service", RefuseUser},
+		"a person's id":  {userID("uid=501(fleet-web) gid=501(fleet-web)"), OpLoad, "fleet-web.service", RefuseUser},
+		"below range":    {userID("uid=399(fleet-web) gid=401(fleet-web)"), OpLoad, "fleet-web.service", RefuseUser},
+		"above range":    {userID("uid=401(fleet-web) gid=500(fleet-web)"), OpLoad, "fleet-web.service", RefuseUser},
+		"other group":    {userID("uid=401(fleet-web) gid=20(staff)"), OpLoad, "fleet-web.service", RefuseUser},
+		"named group":    {userID("uid=401(fleet-web) gid=402(fleet-web-x)"), OpLoad, "fleet-web.service", RefuseUser},
+		"other name":     {userID("uid=401(daemon) gid=401(fleet-web)"), OpLoad, "fleet-web.service", RefuseUser},
+		"no group name":  {userID("uid=401(fleet-web) gid=401"), OpLoad, "fleet-web.service", RefuseUser},
+		"no such user":   {func(t *testing.T, r *rig) { r.writePlist(t, good); delete(r.fake.uids, "fleet-web") }, OpLoad, "fleet-web.service", RefuseUser},
+		"odd id":         {userID("x"), OpLoad, "fleet-web.service", RefuseUser},
+		"huge id":        {userID("uid=99999999999999999999(fleet-web) gid=401(fleet-web)"), OpLoad, "fleet-web.service", RefuseUser},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
@@ -298,18 +320,32 @@ func TestServeRefuses(t *testing.T) {
 	}
 }
 
+// userID has id print out for fleet-web.
+func userID(out string) func(*testing.T, *rig) {
+	return func(t *testing.T, r *rig) {
+		r.writePlist(t, render(goodJob()))
+		r.fake.uids["fleet-web"] = out
+	}
+}
+
 // A file of another user's is refused, a request as well as a property list. (The rig cannot
 // chown, so it moves the owner the loader trusts instead.)
 func TestTrustedOwner(t *testing.T) {
 	r := newRig(t)
 	r.writePlist(t, render(goodJob()))
+	jobs, err := os.OpenRoot(r.srv.JobDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jobs.Close()
+	name := testLabel + ".plist"
 	r.srv.UID++
-	if _, err := r.srv.readTrusted(r.plistPath(), maxPlist); err == nil || err.Error() != RefuseOwner {
+	if _, err := r.srv.readTrusted(jobs, name, maxPlist); err == nil || err.Error() != RefuseOwner {
 		t.Fatalf("%v", err)
 	}
 	r.srv.UID--
 	r.srv.GID++
-	if _, err := r.srv.readTrusted(r.plistPath(), maxPlist); err == nil || err.Error() != RefuseOwner {
+	if _, err := r.srv.readTrusted(jobs, name, maxPlist); err == nil || err.Error() != RefuseOwner {
 		t.Fatalf("%v", err)
 	}
 	r.srv.GID--
@@ -342,6 +378,121 @@ func TestServeQueueMode(t *testing.T) {
 	os.Symlink(filepath.Join(r.dir, "res"), res)
 	if err := r.srv.Serve(context.Background()); err == nil {
 		t.Fatal("served through a link")
+	}
+}
+
+// snapshot lists every file under dir with its mode and contents.
+func snapshot(t *testing.T, dir string) string {
+	t.Helper()
+	var b strings.Builder
+	err := filepath.WalkDir(dir, func(p string, de fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&b, "%s %v", p, fi.Mode())
+		if fi.Mode().IsRegular() {
+			c, _ := os.ReadFile(p)
+			fmt.Fprintf(&b, " %q", c)
+		}
+		b.WriteString("\n")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// The daemon, root itself, swaps a directory of the queue, or the queue itself, or the
+// directories the loader reads from and writes to, for a link to a folder it may not touch, at
+// every point while a request is handled. Nothing in that folder is read, written or removed:
+// what it holds has the names the loader would use, so a write or remove through the link would
+// show.
+func TestServeSwapped(t *testing.T) {
+	points := []string{"before", "looked", "read", "copied", "acted", "answered"}
+	for _, target := range []string{"queue", reqDir, resDir, tmpDir, "jobs", "copies"} {
+		for _, point := range points {
+			t.Run(target+"/"+point, func(t *testing.T) {
+				r := newRig(t)
+				r.writePlist(t, render(goodJob()))
+				b, _ := json.Marshal(Request{Op: OpLoad, Unit: "fleet-web.service"})
+				id := r.put(t, b)
+				// The folder the daemon may not touch, laid out like the queue, the job
+				// directory and the copies, with a request of its own.
+				outside := filepath.Join(r.dir, "Users")
+				for _, d := range []string{reqDir, resDir, tmpDir} {
+					os.MkdirAll(filepath.Join(outside, d, id), 0o700)
+					os.WriteFile(filepath.Join(outside, d, id, "keep"), []byte("x"), 0o600)
+					os.WriteFile(filepath.Join(outside, d, randomID()), b, 0o600)
+				}
+				os.WriteFile(filepath.Join(outside, id), b, 0o600)
+				os.WriteFile(filepath.Join(outside, testLabel+".plist"), render(goodJob()), 0o644)
+				os.WriteFile(filepath.Join(outside, "."+testLabel+".tmp"), []byte("x"), 0o600)
+				os.Chmod(outside, 0o700)
+				before := snapshot(t, outside)
+
+				var p string
+				switch target {
+				case "queue":
+					p = r.srv.Queue
+				case "jobs":
+					p = r.srv.JobDir
+				case "copies":
+					p = r.srv.CopyDir
+					os.Mkdir(p, 0o700)
+				default:
+					p = filepath.Join(r.srv.Queue, target)
+				}
+				swapped := false
+				swap := func() {
+					if swapped {
+						return
+					}
+					swapped = true
+					if err := os.Rename(p, p+".old"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outside, p); err != nil {
+						t.Fatal(err)
+					}
+				}
+				look := "looked:" + p
+				if target == reqDir {
+					look = "looked:" + reqDir
+				}
+				r.srv.at = func(at string) {
+					if at == point || (point == "looked" && at == look) {
+						swap()
+					}
+				}
+				if point == "before" {
+					swap()
+				}
+				err := r.srv.Serve(context.Background())
+				if after := snapshot(t, outside); after != before {
+					t.Fatalf("outside changed:\n%s\nwas\n%s", after, before)
+				}
+				if !swapped {
+					// res/ and tmp/ are looked at, not opened: they are swapped before or after.
+					if point != "looked" || (target != resDir && target != tmpDir) {
+						t.Fatal("never swapped")
+					}
+					return
+				}
+				// Whatever was loaded came from the checked copy in the real directory, never from
+				// the folder outside.
+				for _, c := range r.fake.calls {
+					if strings.Contains(c, outside) {
+						t.Fatalf("launchctl %s", c)
+					}
+				}
+				_ = err
+			})
+		}
 	}
 }
 
@@ -380,6 +531,29 @@ func TestServeBadRequests(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(r.dir, "target")); err != nil {
 		t.Fatal("removed what a link pointed to")
+	}
+}
+
+// A directory in req/ that is not empty is left as it is, with what is in it, and logged: the
+// loader removes nothing recursively. The requests beside it are still answered.
+func TestServeLeavesDirectories(t *testing.T) {
+	r := newRig(t)
+	r.writePlist(t, render(goodJob()))
+	req := filepath.Join(r.srv.Queue, reqDir)
+	for _, n := range []string{randomID(), "not-an-id"} {
+		os.Mkdir(filepath.Join(req, n), 0o700)
+		os.WriteFile(filepath.Join(req, n, "keep"), []byte("x"), 0o600)
+	}
+	before := snapshot(t, req)
+	id := r.put(t, []byte(`{"op":"load","unit":"fleet-web.service"}`))
+	if err := r.srv.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "left 2 entries") {
+		t.Fatalf("%v", err)
+	}
+	if resp := r.take(t, id); !resp.OK {
+		t.Fatalf("%+v", resp)
+	}
+	if after := snapshot(t, req); after != before {
+		t.Fatalf("req changed:\n%s\nwas\n%s", after, before)
 	}
 }
 

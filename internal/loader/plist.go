@@ -32,9 +32,10 @@ var errPlist = errors.New(RefuseParse)
 // read, or the word it is refused with. It allows only what the recipe package writes:
 //
 //   - Label, which must be label
-//   - UserName and GroupName, the same name, never root
-//   - ProgramArguments, strings, starting with sandbox-exec, -p and seatbelt.ServiceProfile exactly
-//   - EnvironmentVariables, strings
+//   - UserName and GroupName, the same name, fleet-<recipe> or fleet-<recipe>-<suffix> (AccountOK)
+//   - ProgramArguments, strings, starting with sandbox-exec, -p and seatbelt.ServiceProfile exactly,
+//     then the program, under /opt/fleet/<recipe>/ and not in its data directory (ProgramOK)
+//   - EnvironmentVariables, strings, each name once and allowed by EnvOK (no DYLD_ name)
 //   - RunAtLoad, true; KeepAlive, true, false or {SuccessfulExit: false}
 //   - WorkingDirectory "/" and Umask 63
 //
@@ -51,14 +52,21 @@ func Check(b []byte, label string) ([]byte, string) {
 	switch {
 	case j.label != label:
 		return nil, RefuseLabel
-	case !userRe.MatchString(j.user) || j.user == "root" || j.group != j.user:
+	case !AccountOK(recipeOf(label), j.user) || j.group != j.user:
 		return nil, RefuseUser
 	case len(j.args) < 4 || j.args[0] != seatbelt.SandboxExec || j.args[1] != "-p":
 		return nil, RefuseProgram
 	case j.args[2] != seatbelt.ServiceProfile:
 		return nil, RefuseProfile
+	case !ProgramOK(recipeOf(label), j.args[3]):
+		return nil, RefuseProgram
 	case !j.runAtLoad || j.workDir != "/" || j.umask != 0o77:
 		return nil, RefuseKey
+	}
+	for _, e := range j.env {
+		if !EnvOK(e[0]) {
+			return nil, RefuseEnv
+		}
 	}
 	return render(j), ""
 }

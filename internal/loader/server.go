@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,20 +74,30 @@ func (s *Server) point(p string) {
 
 // Serve answers every request in the queue, oldest first, and returns once it is empty. A queue
 // that is not root's alone is not read at all.
+//
+// The daemon, root itself, can replace any directory of the queue with a link while the loader
+// works. So the queue is opened once, as an os.Root, and checked to be the directory looked at;
+// req/ is opened from it the same way; and every name the loader then reads, writes, renames or
+// removes is resolved through those, which refuse a link or ".." that leads out. Nothing outside
+// the queue is touched however its directories change, and nothing in it is removed recursively.
 func (s *Server) Serve(ctx context.Context) error {
-	for _, d := range []string{s.Queue, filepath.Join(s.Queue, reqDir), filepath.Join(s.Queue, resDir),
-		filepath.Join(s.Queue, tmpDir)} {
-		if err := s.privateDir(d); err != nil {
-			return err
-		}
+	q, err := s.openQueue()
+	if err != nil {
+		return err
 	}
+	defer q.close()
 	tried := map[string]bool{}
+	left := map[string]bool{}
 	for {
-		names, err := s.pending()
+		names, err := q.pending()
 		if err != nil {
 			return err
 		}
+		names = slices.DeleteFunc(names, func(n string) bool { return left[n] })
 		if len(names) == 0 {
+			if len(left) != 0 {
+				return fmt.Errorf("loader: left %d entries in the queue that are not files", len(left))
+			}
 			return nil
 		}
 		for _, n := range names {
@@ -94,29 +106,129 @@ func (s *Server) Serve(ctx context.Context) error {
 				return fmt.Errorf("loader: request %s could not be removed", n)
 			}
 			tried[n] = true
-			if err := s.handle(ctx, n); err != nil {
+			kept, err := s.handle(ctx, q, n)
+			if err != nil {
 				return err
+			}
+			if kept {
+				left[n] = true
 			}
 		}
 	}
 }
 
-// privateDir checks that d is a directory, not a link, owned by UID and open to it alone.
-func (s *Server) privateDir(d string) error {
-	fi, err := os.Lstat(d)
+// queue is the open queue: the directory itself, and req/ in it.
+type queue struct {
+	root, req *os.Root
+}
+
+func (q *queue) close() {
+	q.req.Close()
+	q.root.Close()
+}
+
+// openQueue opens the queue and req/ and checks them, and res/ and tmp/, to be directories of
+// UID's alone.
+func (s *Server) openQueue() (*queue, error) {
+	root, err := s.openDir(s.Queue, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range []string{resDir, tmpDir} {
+		fi, err := root.Lstat(d)
+		if err != nil {
+			root.Close()
+			return nil, err
+		}
+		if !s.ownDir(fi, true) {
+			root.Close()
+			return nil, fmt.Errorf("loader: %s is not a directory of root's alone (mode 0700)", filepath.Join(s.Queue, d))
+		}
+	}
+	req, err := s.openSub(root, reqDir, true)
+	if err != nil {
+		root.Close()
+		return nil, fmt.Errorf("loader: %s/%s: %w", s.Queue, reqDir, err)
+	}
+	return &queue{root: root, req: req}, nil
+}
+
+// ownDir reports whether fi, from Lstat, is a directory (not a link) owned by UID and writable by
+// it alone; private, open to it alone (mode 0700).
+func (s *Server) ownDir(fi fs.FileInfo, private bool) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !fi.IsDir() || !ok || int(st.Uid) != s.UID {
+		return false
+	}
+	if private {
+		return fi.Mode().Perm() == 0o700
+	}
+	return fi.Mode().Perm()&0o022 == 0
+}
+
+// openDir opens the directory p as an os.Root and checks that what it opened is the directory
+// it looked at first, with ownDir.
+func (s *Server) openDir(p string, private bool) (*os.Root, error) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !s.ownDir(fi, private) {
+		return nil, fmt.Errorf("loader: %s is not a directory of root's alone", p)
+	}
+	s.point("looked:" + p)
+	r, err := os.OpenRoot(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.sameDir(r, fi, private); err != nil {
+		r.Close()
+		return nil, fmt.Errorf("loader: %s: %w", p, err)
+	}
+	return r, nil
+}
+
+// openSub is openDir for the directory name in parent.
+func (s *Server) openSub(parent *os.Root, name string, private bool) (*os.Root, error) {
+	fi, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !s.ownDir(fi, private) {
+		return nil, errors.New("not a directory of root's alone")
+	}
+	s.point("looked:" + name)
+	r, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.sameDir(r, fi, private); err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+// sameDir checks that r is the directory fi describes, and still one ownDir allows.
+func (s *Server) sameDir(r *os.Root, fi fs.FileInfo, private bool) error {
+	got, err := r.Stat(".")
 	if err != nil {
 		return err
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !fi.IsDir() || !ok || int(st.Uid) != s.UID || fi.Mode().Perm() != 0o700 {
-		return fmt.Errorf("loader: %s is not a directory of root's alone (mode 0700)", d)
+	if !os.SameFile(fi, got) || !s.ownDir(got, private) {
+		return errors.New("changed while it was opened")
 	}
 	return nil
 }
 
 // pending lists req/ by time of change, oldest first, then by name.
-func (s *Server) pending() ([]string, error) {
-	des, err := os.ReadDir(filepath.Join(s.Queue, reqDir))
+func (q *queue) pending() ([]string, error) {
+	f, err := q.req.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	des, err := f.ReadDir(-1)
+	f.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -146,23 +258,22 @@ func (s *Server) pending() ([]string, error) {
 }
 
 // handle answers the request req/name, unless its answer is there already (a loader killed
-// after it answered), and then removes it.
-func (s *Server) handle(ctx context.Context, name string) error {
-	req := filepath.Join(s.Queue, reqDir, name)
+// after it answered), and then removes it. kept is true for an entry that is left where it is:
+// a directory that is not empty.
+func (s *Server) handle(ctx context.Context, q *queue, name string) (kept bool, err error) {
 	if !idRe.MatchString(name) {
 		// Not a request the daemon wrote: it goes, so the queue empties.
 		s.Log.Warn("loader: removed an entry that is not a request", "name", cmdrun.Clean([]byte(name), 64))
-		return removeRequest(req)
+		return s.removeEntry(q, name)
 	}
-	res := filepath.Join(s.Queue, resDir, name)
-	if _, err := os.Lstat(res); err == nil {
-		return removeRequest(req)
+	if _, err := q.root.Lstat(resDir + "/" + name); err == nil {
+		return s.removeEntry(q, name)
 	}
-	b, err := s.readTrusted(req, maxRequest)
+	b, err := s.readTrusted(q.req, name, maxRequest)
 	var resp Response
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil // the daemon gave up on it
+		return false, nil // the daemon gave up on it
 	case err != nil:
 		resp = Response{Refused: RefuseRequest}
 	default:
@@ -178,32 +289,56 @@ func (s *Server) handle(ctx context.Context, name string) error {
 		}
 	}
 	s.point("acted")
-	if err := s.answer(name, resp); err != nil {
-		return err
+	if err := s.answer(q, name, resp); err != nil {
+		return false, err
 	}
 	s.point("answered")
-	return removeRequest(req)
+	return s.removeEntry(q, name)
 }
 
-// removeRequest removes a request, whatever it is: RemoveAll follows no link.
-func removeRequest(p string) error { return os.RemoveAll(p) }
+// removeEntry removes req/name with one unlink or rmdir that follows no link: a file, a link or
+// an empty directory goes. A directory that is not empty is left, and logged; nothing is removed
+// recursively.
+func (s *Server) removeEntry(q *queue, name string) (bool, error) {
+	err := q.req.Remove(name)
+	switch {
+	case err == nil, errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	}
+	if fi, lerr := q.req.Lstat(name); lerr == nil && fi.IsDir() {
+		s.Log.Warn("loader: left a directory in the queue", "name", cmdrun.Clean([]byte(name), 64))
+		return true, nil
+	}
+	return false, err
+}
 
-func removeGone(p string) error {
-	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+func removeGone(r *os.Root, name string) error {
+	if err := r.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
-// readTrusted reads at most max bytes of the regular file p, opened without following a link,
-// with one link, owned by UID and writable by it alone.
-func (s *Server) readTrusted(p string, max int64) ([]byte, error) {
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+// readTrusted reads at most max bytes of the regular file name in dir: not a link, with one
+// link, owned by UID and writable by it alone. It is looked at first and then opened, and what was
+// opened must be what was looked at.
+func (s *Server) readTrusted(dir *os.Root, name string, max int64) ([]byte, error) {
+	lfi, err := dir.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.ELOOP}
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, errors.New(RefuseNotRegular)
+	}
+	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if word := s.trusted(f, max); word != "" {
+	if word := s.trusted(f, lfi, max); word != "" {
 		return nil, errors.New(word)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, max+1))
@@ -217,14 +352,15 @@ func (s *Server) readTrusted(p string, max int64) ([]byte, error) {
 }
 
 // trusted checks the file open as f, by its descriptor, and returns the word it is refused with.
-func (s *Server) trusted(f *os.File, max int64) string {
+// It must be the file looked at as looked.
+func (s *Server) trusted(f *os.File, looked fs.FileInfo, max int64) string {
 	fi, err := f.Stat()
 	if err != nil {
 		return RefuseNotRegular
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	switch {
-	case !ok || !fi.Mode().IsRegular() || st.Nlink != 1:
+	case !ok || !fi.Mode().IsRegular() || st.Nlink != 1 || !os.SameFile(fi, looked):
 		return RefuseNotRegular
 	case int(st.Uid) != s.UID || int(st.Gid) != s.GID:
 		return RefuseOwner
@@ -279,7 +415,7 @@ func (s *Server) load(ctx context.Context, label string) Response {
 	} else if on {
 		return Response{OK: true}
 	}
-	b, err := s.readTrusted(filepath.Join(s.JobDir, label+".plist"), maxPlist)
+	b, err := s.readPlist(label)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return Response{Refused: RefuseNoPlist}
@@ -311,19 +447,42 @@ func (s *Server) load(ctx context.Context, label string) Response {
 	return Response{OK: true}
 }
 
-// checkUser refuses a job whose user is root under another name.
+// readPlist reads the job's property list through JobDir, opened as an os.Root and checked: a
+// directory of UID's, not a link, that no one else can write.
+func (s *Server) readPlist(label string) ([]byte, error) {
+	jobs, err := s.openDir(s.JobDir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer jobs.Close()
+	return s.readTrusted(jobs, label+".plist", maxPlist)
+}
+
+// idOutRe reads what id prints for a user: its id and name, then its primary group's id and name.
+var idOutRe = regexp.MustCompile(`^uid=([0-9]{1,10})\(([^()]*)\) gid=([0-9]{1,10})\(([^()]*)\)( |$)`)
+
+// checkUser refuses a job whose user is not an account the recipe package makes: the account
+// must have an id in MinAccountID..MaxAccountID, and its primary group, which must be the job's
+// GroupName, an id in that range too. A job for root under another name, or for a user or a
+// group of the machine's own, is refused.
 func (s *Server) checkUser(ctx context.Context, canon []byte) (string, error) {
 	j, err := parse(canon)
 	if err != nil {
 		return RefuseParse, nil
 	}
-	out, _, err := s.Run(ctx, []string{idPath, "-u", j.user})
+	out, _, err := s.Run(ctx, []string{idPath, j.user})
 	if err != nil {
 		return RefuseUser, nil // no such user
 	}
-	uid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil || uid <= 0 {
+	m := idOutRe.FindStringSubmatch(strings.TrimSpace(string(out)))
+	if m == nil || m[2] != j.user || m[4] != j.group {
 		return RefuseUser, nil
+	}
+	for _, n := range []string{m[1], m[3]} {
+		id, err := strconv.Atoi(n)
+		if err != nil || id < MinAccountID || id > MaxAccountID {
+			return RefuseUser, nil
+		}
 	}
 	return "", nil
 }
@@ -355,44 +514,62 @@ func (s *Server) unload(ctx context.Context, label string) Response {
 			s.Sleep(100 * time.Millisecond)
 		}
 	}
-	if err := removeGone(filepath.Join(s.CopyDir, label+".plist")); err != nil {
+	copies, err := s.openDir(s.CopyDir, true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Response{OK: true}
+	}
+	if err != nil {
+		return failed(err)
+	}
+	defer copies.Close()
+	if err := removeGone(copies, label+".plist"); err != nil {
 		return failed(err)
 	}
 	return Response{OK: true}
 }
 
 // writeCopy writes b, a checked property list, to CopyDir, which it makes root's alone first.
+// CopyDir also holds the loader's own binary, which the installer writes; the loader removes
+// only its own temporary files there.
 func (s *Server) writeCopy(label string, b []byte) (string, error) {
 	if err := os.Mkdir(s.CopyDir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", err
 	}
-	if err := s.privateDir(s.CopyDir); err != nil {
+	copies, err := s.openDir(s.CopyDir, true)
+	if err != nil {
 		return "", err
 	}
+	defer copies.Close()
 	// A loader killed while it wrote a copy left its temporary file.
-	if des, err := os.ReadDir(s.CopyDir); err == nil {
+	if f, err := copies.Open("."); err == nil {
+		des, _ := f.ReadDir(-1)
+		f.Close()
 		for _, de := range des {
-			if strings.HasPrefix(de.Name(), ".") {
-				os.RemoveAll(filepath.Join(s.CopyDir, de.Name()))
+			if strings.HasPrefix(de.Name(), "."+Prefix) && de.Type().IsRegular() {
+				copies.Remove(de.Name())
 			}
 		}
 	}
-	p := filepath.Join(s.CopyDir, label+".plist")
-	return p, writeAtomic(filepath.Join(s.CopyDir, "."+label+"."+randomID()), p, b, 0o644)
+	name := label + ".plist"
+	if err := writeAtomic(copies, "."+label+"."+randomID(), name, b, 0o644); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.CopyDir, name), nil
 }
 
 // answer writes the response to res/name through tmp/.
-func (s *Server) answer(name string, r Response) error {
+func (s *Server) answer(q *queue, name string, r Response) error {
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(s.Queue, tmpDir, name+".res."+randomID()), filepath.Join(s.Queue, resDir, name), b, 0o600)
+	return writeAtomic(q.root, tmpDir+"/"+name+".res."+randomID(), resDir+"/"+name, b, 0o600)
 }
 
-// writeAtomic writes b to tmp, a new file, and renames it over p, so p is whole or absent.
-func writeAtomic(tmp, p string, b []byte, mode os.FileMode) error {
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, mode)
+// writeAtomic writes b to tmp, a new file in r, and renames it over p in r, so p is whole or
+// absent. Both names are resolved in r, which refuses a link or ".." that leads out of it.
+func writeAtomic(r *os.Root, tmp, p string, b []byte, mode os.FileMode) error {
+	f, err := r.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, mode)
 	if err != nil {
 		return err
 	}
@@ -407,10 +584,10 @@ func writeAtomic(tmp, p string, b []byte, mode os.FileMode) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp, p)
+		err = r.Rename(tmp, p)
 	}
 	if err != nil {
-		os.Remove(tmp)
+		r.Remove(tmp)
 		return err
 	}
 	return nil

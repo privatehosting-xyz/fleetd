@@ -66,7 +66,12 @@ func (c *Client) Do(ctx context.Context, op, unit string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.sweep()
+	q, err := os.OpenRoot(c.Queue)
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	c.sweep(q)
 	timeout := c.Timeout
 	if timeout == 0 {
 		timeout = clientTimeout
@@ -79,18 +84,18 @@ func (c *Client) Do(ctx context.Context, op, unit string) error {
 		return err
 	}
 	id := randomID()
-	req := filepath.Join(c.Queue, reqDir, id)
-	res := filepath.Join(c.Queue, resDir, id)
+	req := reqDir + "/" + id
+	res := resDir + "/" + id
 	defer func() {
 		// The request first: launchd then has no reason to start the loader for it again.
-		removeRequest(req)
-		removeGone(res)
+		removeGone(q, req)
+		removeGone(q, res)
 	}()
-	if err := writeAtomic(filepath.Join(c.Queue, tmpDir, id), req, b, 0o600); err != nil {
+	if err := writeAtomic(q, tmpDir+"/"+id, req, b, 0o600); err != nil {
 		return err
 	}
 	for wait := 50 * time.Millisecond; ; wait = min(2*wait, 500*time.Millisecond) {
-		r, err := readResponse(res)
+		r, err := readResponse(q, res)
 		switch {
 		case err == nil:
 			switch {
@@ -112,9 +117,9 @@ func (c *Client) Do(ctx context.Context, op, unit string) error {
 	}
 }
 
-func readResponse(p string) (Response, error) {
+func readResponse(q *os.Root, p string) (Response, error) {
 	var r Response
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	f, err := q.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return r, err
 	}
@@ -134,16 +139,18 @@ func readResponse(p string) (Response, error) {
 
 // sweep removes every request, answer and temporary file in the queue: with the lock held none
 // is this daemon's, so each is left by a daemon that was killed, or that gave up on an answer.
-// A request the loader is on already it finishes; its answer goes at the next sweep.
-func (c *Client) sweep() {
+// A request the loader is on already it finishes; its answer goes at the next sweep. Each goes
+// with one unlink or rmdir that follows no link, resolved in the queue.
+func (c *Client) sweep(q *os.Root) {
 	for _, d := range []string{reqDir, resDir, tmpDir} {
-		dir := filepath.Join(c.Queue, d)
-		des, err := os.ReadDir(dir)
+		f, err := q.Open(d)
 		if err != nil {
 			continue
 		}
+		des, _ := f.ReadDir(-1)
+		f.Close()
 		for _, de := range des {
-			os.RemoveAll(filepath.Join(dir, de.Name()))
+			q.Remove(d + "/" + de.Name())
 		}
 	}
 }

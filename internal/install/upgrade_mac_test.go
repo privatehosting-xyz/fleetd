@@ -49,8 +49,8 @@ func TestUpgradeDarwin(t *testing.T) {
 	if p := readFile(t, o.Root, Darwin.Service); p != LaunchdPlist(Darwin) || strings.Contains(p, "UserName") {
 		t.Fatal("plist not replaced")
 	}
-	if readFile(t, o.Root, Darwin.LoaderService) != LoaderPlist(Darwin) {
-		t.Fatal("no loader plist")
+	if readFile(t, o.Root, Darwin.LoaderService) != LoaderPlist(Darwin) || readFile(t, o.Root, Darwin.LoaderBinary) != "binary2" {
+		t.Fatal("no loader plist, or the loader's binary not replaced")
 	}
 	for _, p := range []string{Darwin.StateDir, filepath.Join(Darwin.StateDir, state.StateFile), filepath.Join(Darwin.StateDir, state.KeyFile), filepath.Join(Darwin.LogDir, "fleetd.log")} {
 		if w.owned(filepath.Join(o.Root, p)) {

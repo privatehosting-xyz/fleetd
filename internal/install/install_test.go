@@ -186,6 +186,9 @@ func setupWith(t *testing.T, l Layout, tools []string, systemd bool) (*fakeHost,
 			os.MkdirAll(filepath.Join(root, "/run/systemd/system"), 0o755)
 		}
 	}
+	if l.OS == "darwin" {
+		macRootHome(t, root)
+	}
 	src := bytes.NewReader([]byte("binary"))
 	h := &fakeHost{t: t, root: root, layout: l}
 	out := &bytes.Buffer{}
@@ -194,6 +197,21 @@ func setupWith(t *testing.T, l Layout, tools []string, systemd bool) (*fakeHost,
 		Source: src, Code: testCode(t).String(), Mounts: []string{"/srv"}, Services: []string{"app.service"},
 	}
 	return h, o, out
+}
+
+// macRootHome makes root's home folder in the tree, as macOS has it: 0750.
+func macRootHome(t *testing.T, root string) {
+	t.Helper()
+	home := filepath.Dir(Darwin.LoaderCopies)
+	if err := os.MkdirAll(filepath.Join(root, home), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for d := filepath.Dir(home); d != "/"; d = filepath.Dir(d) {
+		os.Chmod(filepath.Join(root, d), 0o755)
+	}
+	if err := os.Chmod(filepath.Join(root, home), 0o750); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func readFile(t *testing.T, root, p string) string {
@@ -436,6 +454,11 @@ func TestInstallDarwin(t *testing.T) {
 	if readFile(t, o.Root, Darwin.Binary) != "binary" || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) ||
 		readFile(t, o.Root, Darwin.LoaderService) != LoaderPlist(Darwin) {
 		t.Fatal("files missing")
+	}
+	// The loader's own binary, where the daemon cannot write.
+	if readFile(t, o.Root, Darwin.LoaderBinary) != "binary" || perm(t, o.Root, Darwin.LoaderBinary) != 0o500 ||
+		perm(t, o.Root, Darwin.LoaderCopies) != 0o700 || perm(t, o.Root, filepath.Dir(Darwin.LoaderCopies)) != 0o750 {
+		t.Fatal("loader binary")
 	}
 	// The loader's queue: root's, 0700, all the way down.
 	for _, d := range []string{"", "/req", "/res", "/tmp"} {
@@ -807,7 +830,7 @@ func TestLoaderPlist(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"<string>xyz.privatehosting.fleetd-loader</string>",
-		"<string>/usr/local/libexec/fleetd/fleetd</string>\n\t\t<string>loader</string>\n\t\t<string>--launchd</string>",
+		"<string>/private/var/root/.fleetd-loader/fleetd</string>\n\t\t<string>loader</string>\n\t\t<string>--launchd</string>",
 		"<key>QueueDirectories</key>\n\t<array>\n\t\t<string>/var/db/fleetd-loader/req</string>", "/var/log/fleetd/loader.log",
 		"<key>Umask</key>\n\t<integer>63</integer>"} {
 		if !strings.Contains(p, want) {
@@ -1225,6 +1248,48 @@ func TestUninstallRemovesOnlyMadeParents(t *testing.T) {
 	}
 }
 
+// TestLoaderBinaryRefused: the loader's binary goes only into a directory of root's alone, in a
+// home folder of root's; anything else stops the install before anything runs.
+func TestLoaderBinaryRefused(t *testing.T) {
+	for name, c := range map[string]struct {
+		build func(t *testing.T, root string)
+		want  string
+	}{
+		"no home folder": {func(t *testing.T, root string) {
+			os.Remove(filepath.Join(root, filepath.Dir(Darwin.LoaderCopies)))
+		}, "root's home folder"},
+		"home folder a link": {func(t *testing.T, root string) {
+			home := filepath.Join(root, filepath.Dir(Darwin.LoaderCopies))
+			os.Remove(home)
+			os.Mkdir(filepath.Join(root, "elsewhere"), 0o750)
+			os.Symlink("../../elsewhere", home)
+		}, "is not a directory"},
+		"home folder writable by others": {func(t *testing.T, root string) {
+			os.Chmod(filepath.Join(root, filepath.Dir(Darwin.LoaderCopies)), 0o757)
+		}, "can be written by users other than root"},
+		"copies a link": {func(t *testing.T, root string) {
+			os.Mkdir(filepath.Join(root, "elsewhere"), 0o700)
+			os.Symlink("../../../elsewhere", filepath.Join(root, Darwin.LoaderCopies))
+		}, "is not a directory"},
+		"copies a file": {func(t *testing.T, root string) {
+			os.WriteFile(filepath.Join(root, Darwin.LoaderCopies), nil, 0o600)
+		}, "is not a directory"},
+	} {
+		h, o, _ := setup(t, Darwin)
+		c.build(t, o.Root)
+		err := Install(context.Background(), o)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if len(h.ran) != 0 {
+			t.Errorf("%s: ran %q", name, h.commands())
+		}
+		if _, err := os.Stat(filepath.Join(o.Root, "elsewhere", "fleetd")); err == nil {
+			t.Errorf("%s: wrote through the link", name)
+		}
+	}
+}
+
 // TestUninstallLeavesAnEmptyTree: on a host where install made every directory, uninstall leaves
 // nothing behind.
 func TestUninstallLeavesAnEmptyTree(t *testing.T) {
@@ -1235,8 +1300,12 @@ func TestUninstallLeavesAnEmptyTree(t *testing.T) {
 	if err := Uninstall(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if entries, _ := os.ReadDir(o.Root); len(entries) != 0 {
+	// Root's home folder is the host's own, and is kept; the loader's directory in it goes.
+	if entries, _ := os.ReadDir(o.Root); len(entries) != 1 || entries[0].Name() != "private" {
 		t.Fatalf("left behind: %v", entries)
+	}
+	if entries, err := os.ReadDir(filepath.Join(o.Root, filepath.Dir(Darwin.LoaderCopies))); err != nil || len(entries) != 0 {
+		t.Fatalf("left in root's home folder: %v %v", entries, err)
 	}
 }
 

@@ -323,16 +323,23 @@ something else start a program for it outside any profile:
 - The macOS tests run `launchctl submit` (through a copy), `crontab` and `at` under the service
   profile on the CI runner and check that each is refused and that no job appears.
 
-**The loader job.** `xyz.privatehosting.fleetd-loader` is a second launchd job, the same binary
-run as `fleetd loader --launchd`, as root and with no sandbox; it uses no network. `fleetd install` and
-an upgrade write it to `/Library/LaunchDaemons` and load it before the daemon; `fleetd uninstall`
-unloads and removes it after the daemon. It does one thing: load, unload or reload one recipe's
+**The loader job.** `xyz.privatehosting.fleetd-loader` is a second launchd job, run as
+`fleetd loader --launchd`, as root and with no sandbox; it uses no network. It runs its own copy
+of the binary, `/private/var/root/.fleetd-loader/fleetd` (root:wheel, mode 0500, in a directory
+of root's at 0700), which the daemon profile keeps the daemon out of, so the daemon cannot change
+what the loader runs. `fleetd install` and an upgrade write that copy and the job's plist to
+`/Library/LaunchDaemons` and load it before the daemon; `fleetd uninstall` unloads it after the
+daemon and removes the plist and the directory with the copy. It does one thing: load, unload or reload one recipe's
 job in the system domain.
 
 - **Requests.** The daemon writes a request to `/var/db/fleetd-loader` (root's, mode 0700): a
   file in `tmp/` renamed into `req/`, holding an operation (`load`, `unload` or `reload`) and a
   unit name, never a path or a command. launchd starts the loader while `req/` is not empty
-  (`QueueDirectories`), so nothing runs or polls between requests. The loader answers with
+  (`QueueDirectories`), so nothing runs or polls between requests. The loader opens the queue
+  once, checks on the open directory that it is root's and 0700, and does every later step
+  through that open directory, so a link put in place of `req/`, `res/`, `tmp/` or the queue
+  itself is not followed. It removes an entry only with a single unlink that does not follow a
+  link; a directory left in `req/` is logged and left there. The loader answers with
   success, a refusal word, or launchctl's error with its standard error cut to 4 KiB, written to
   `res/` the same way, and only then removes the request. The daemon waits at most 90 seconds,
   looking less often as it waits, and removes its request and answer whatever happens.
@@ -346,16 +353,24 @@ job in the system domain.
   opens `/Library/LaunchDaemons/<label>.plist` without following a link and checks, on that open
   descriptor, that it is a regular file with one link, owned by root:wheel and writable by root
   alone, at most 64 KiB. The property list in it may hold only the keys fleetd writes for a
-  recipe's job, each once: its own `Label`, a `UserName` (and the same `GroupName`) that is not
-  root by name or by `id -u`, and `ProgramArguments` that start with `/usr/bin/sandbox-exec -p`
-  and the exact service profile. Anything else is refused with a fixed word (`bad_unit`,
+  recipe's job, each once: its own `Label`; a `UserName` and the same `GroupName` that keep the
+  recipe account rule (`fleet-<recipe>` or `fleet-<recipe>-<name>`, at most 32 characters) and
+  that `id` resolves to a user and group of that name with a uid and gid from 400 to 499;
+  `ProgramArguments` that start with `/usr/bin/sandbox-exec -p` and the exact service profile,
+  followed by a clean absolute program path under `/opt/fleet/<recipe>/` and not in its `data`
+  directory (the rule a recipe's `exec` keeps, so a second `-p`, a `-f` or a relative path is
+  refused); and environment names that are upper-case letters, digits and `_`, do not start with
+  `DYLD_`, and keep the recipe rule. Anything else is refused with a fixed word (`bad_unit`,
   `own_label`, `no_plist`, `plist_symlink`, `plist_not_regular`, `plist_owner`, `plist_mode`,
   `plist_size`, `plist_parse`, `plist_key`, `plist_label`, `plist_user`, `plist_program`,
-  `plist_profile`), and a recipe step fails with `loader_refused`.
+  `plist_profile`, `plist_env`), and a recipe step fails with `loader_refused`.
 - **No gap between check and load.** The loader never hands launchd the file it checked. It
   writes the property list again from what it parsed, into `/private/var/root/.fleetd-loader`,
   which the daemon profile keeps the daemon out of, and loads that copy. Whatever the daemon does
   to the file in `/Library/LaunchDaemons` meanwhile, launchd reads what was checked.
+- **Already loaded.** A `load` of a label launchd already has answers success without reading or
+  checking any file, whatever file that job came from: one loaded at boot from
+  `/Library/LaunchDaemons` (below) stays as it is until it is unloaded.
 - **Missing.** A Mac whose loader job is not installed (an install from before it, until the next
   upgrade) reports `loader_missing` in its facts' `errors`, and a recipe step that needs to load
   or unload a job fails with `loader_missing`.
@@ -397,13 +412,15 @@ signed with that in mind:
 - **The check is partial.** It proves only that reads of `/Users`, `/Volumes` and
   `/private/var/root` are refused, not every rule of either profile. The service profile's extra
   rules are proved by the tests, not checked at run time.
-- **The daemon can still escape.** Code execution in the daemon is root on the machine, and can
-  write anywhere outside the denied directories. It cannot load a job itself, and the loader loads
-  only a recipe's job under the service profile, but it can write any plist to
-  `/Library/LaunchDaemons`: at the next boot launchd loads the files there, not the loader's
-  checked copies, and that job runs outside any profile as whatever user it names. It can also
-  change the loader's own plist or binary for the next boot. As on Linux, the control is the
-  owner signature.
+- **The daemon can still escape at the next boot.** Code execution in the daemon is root on the
+  machine, and can write anywhere outside the denied directories. It cannot load a job itself,
+  and the loader loads only a recipe's job under the service profile, but `/Library/LaunchDaemons`
+  is not denied, so it can write any plist there, including the daemon's and the loader's own.
+  At the next boot launchd loads the files there, not the loader's checked copies: such a job
+  runs outside any profile as whatever user it names, and a changed loader plist can point the
+  loader at another program or drop its arguments. The loader's binary cannot be changed, being
+  in root's home folder, but its plist can. Until that boot nothing the daemon writes there is
+  loaded. As on Linux, the control is the owner signature.
 - **The loader reads printable ASCII only.** A recipe environment value or argument with any
   other character is refused with `plist_parse` when its job is loaded.
 - **`sandbox-exec` is deprecated.** Apple marks it deprecated, though it ships with every
@@ -427,7 +444,9 @@ in Fleet, and starts the service (a systemd unit, or the launchd daemon
 `xyz.privatehosting.fleetd`, after the loader job `xyz.privatehosting.fleetd-loader`). It makes the recipe roots (root's, 755: `/etc/fleet` and `/opt/fleet`
 on Linux, `/opt/fleet` on macOS) and enrolls as root on both. On macOS it writes the plist
 root:wheel 0644 to `/Library/LaunchDaemons`, the loader's first and then the daemon's, makes the
-loader's queue `/var/db/fleetd-loader` (root's, 0700), and for each job runs `launchctl bootout` (which fails harmlessly
+loader's copy of the binary in `/private/var/root/.fleetd-loader` (refusing a root home folder
+that is missing, a link or writable by others), the loader's queue `/var/db/fleetd-loader`
+(root's, 0700), and for each job runs `launchctl bootout` (which fails harmlessly
 when nothing is loaded), `enable` and `bootstrap system`, and asks `launchctl print` whether the
 job runs; `--sandbox` is for Linux only. It succeeds only once the service is running. If it stops before
 enrollment finishes, running it again carries on. It refuses a code on a machine that is already
@@ -443,7 +462,7 @@ root daemon. In order:
    anything changes.
 2. `launchctl bootout` unloads the old job (a failure, such as nothing loaded, is carried on
    from).
-3. The binary is replaced, `/opt/fleet` is made, the state directory is moved to root as on
+3. The binary and the loader's copy of it are replaced, `/opt/fleet` is made, the state directory is moved to root as on
    Linux, and the log file is given back to root.
 4. The enrollment is read again as root.
 5. Only then are the loader's plist and queue written and the loader loaded (an install from
@@ -515,14 +534,14 @@ fleetd version
 `--dry-run` prints every file and command without changing anything, and never prints the code.
 `uninstall` stops the service and removes the binary, service file, policy, state and logs, the
 directories listed in `created-dirs` that are empty by then (the recipe roots only if no recipe
-left files there), and on macOS the loader job (unloaded after the daemon), its queue and its
-checked copies, and the user `_fleetd` if an older install created it. The machine stays listed in Fleet until it is removed there.
+left files there), and on macOS the loader job (unloaded after the daemon), its queue and
+`/private/var/root/.fleetd-loader` with its binary and checked copies, and the user `_fleetd` if an older install created it. The machine stays listed in Fleet until it is removed there.
 
 | | Linux | macOS |
 |---|---|---|
 | Binary | `/usr/lib/fleetd/fleetd` | `/usr/local/libexec/fleetd/fleetd` |
 | Service | `/etc/systemd/system/fleetd.service` | `/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist` |
-| Loader | none | `/Library/LaunchDaemons/xyz.privatehosting.fleetd-loader.plist`, queue `/var/db/fleetd-loader` |
+| Loader | none | `/Library/LaunchDaemons/xyz.privatehosting.fleetd-loader.plist`, binary `/private/var/root/.fleetd-loader/fleetd`, queue `/var/db/fleetd-loader` |
 | Policy | `/etc/fleetd/policy.json` | `/etc/fleetd/policy.json` |
 | State | `/var/lib/fleetd` | `/var/db/fleetd` |
 | Log | the journal | `/var/log/fleetd/fleetd.log` (directory owned by root) |
