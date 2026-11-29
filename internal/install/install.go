@@ -42,7 +42,8 @@ type Layout struct {
 	// UpdateDir is the updater's own: the pending update, the installed sequence and the refused
 	// builds. Root's and 0700, and outside the daemon's sandbox: on macOS it is in root's home
 	// folder, which the daemon's profile denies it. OldUpdateDir is where older macOS installs
-	// kept it, where the daemon could write; install removes it.
+	// kept it, where the daemon could write; install removes it without following a link (see
+	// removeNoFollow), so it is the real path, without the link /var.
 	UpdateDir    string
 	OldUpdateDir string
 	PolicyDir    string
@@ -90,7 +91,7 @@ var Darwin = Layout{
 	OS: "darwin", User: "root", OldUser: "_fleetd",
 	ProgramDir: "/usr/local/libexec/fleetd", Binary: "/usr/local/libexec/fleetd/current/fleetd",
 	OldBinary: "/usr/local/libexec/fleetd/fleetd",
-	UpdateDir: loader.UpdateDir, OldUpdateDir: "/var/db/fleetd-update",
+	UpdateDir: loader.UpdateDir, OldUpdateDir: "/private/var/db/fleetd-update",
 	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
 	StateDir: "/var/db/fleetd",
 	LogDir:   "/var/log/fleetd",
@@ -349,6 +350,56 @@ func (o *Options) remove(p string) error {
 	return nil
 }
 
+// removeNoFollow removes p, and all in it, in a directory the daemon may be able to write: each
+// directory on the way is opened from / one name at a time, and a link at any of them stops it
+// with an error, so it never removes what a link points to. A link at p itself is removed as a
+// link. p is a clean absolute path; nothing there is fine.
+func (o *Options) removeNoFollow(p string) error {
+	o.say("  rm    %s", p)
+	if o.DryRun {
+		return nil
+	}
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+		return fmt.Errorf("install: %s is not a clean absolute path", p)
+	}
+	r, err := os.OpenRoot(o.path("/"))
+	if err != nil {
+		return err
+	}
+	names := strings.Split(p[1:], "/")
+	for _, n := range names[:len(names)-1] {
+		fi, err := r.Lstat(n)
+		if errors.Is(err, fs.ErrNotExist) {
+			r.Close()
+			return nil
+		}
+		if err != nil {
+			r.Close()
+			return err
+		}
+		if !fi.IsDir() {
+			r.Close()
+			return fmt.Errorf("install: not removing %s: %s on the way is a link or not a directory", p, n)
+		}
+		next, err := r.OpenRoot(n)
+		r.Close()
+		if err != nil {
+			return err
+		}
+		nfi, err := next.Stat(".")
+		if err != nil || !os.SameFile(fi, nfi) {
+			next.Close()
+			return fmt.Errorf("install: not removing %s: %s changed while it was opened", p, n)
+		}
+		r = next
+	}
+	defer r.Close()
+	if err := r.RemoveAll(names[len(names)-1]); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // PolicyJSON builds the policy file for these options.
 func PolicyJSON(code proto.Code, mounts, services []string) ([]byte, error) {
 	if mounts == nil {
@@ -518,7 +569,7 @@ func (o *Options) writeBinary(ctx context.Context, src []byte) error {
 	if o.Layout.OS == "darwin" {
 		// What older installs kept where the daemon could write is not carried over: the build
 		// just installed is the one that runs, and its sequence starts the record again.
-		if err := o.remove(o.Layout.OldUpdateDir); err != nil {
+		if err := o.removeNoFollow(o.Layout.OldUpdateDir); err != nil {
 			return err
 		}
 		return o.writeLoaderBinary(src)
@@ -804,7 +855,7 @@ func Uninstall(ctx context.Context, o Options) error {
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.Label}, MayFail: true})
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.LoaderLabel}, MayFail: true})
 		errs = append(errs, o.remove(l.Service), o.remove(l.LoaderService), o.remove(l.LoaderQueue), o.remove(l.LoaderCopies),
-			o.remove(l.ProgramDir), o.remove(l.UpdateDir), o.remove(l.OldUpdateDir), o.remove(l.LogDir), o.remove(l.NewsysConf))
+			o.remove(l.ProgramDir), o.remove(l.UpdateDir), o.removeNoFollow(l.OldUpdateDir), o.remove(l.LogDir), o.remove(l.NewsysConf))
 	}
 	errs = append(errs, o.remove(l.StateDir), o.remove(l.PolicyDir))
 	// Then the directories install made above those, only if nothing else is in them now.

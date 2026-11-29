@@ -94,7 +94,7 @@ func TestUpdateConfig(t *testing.T) {
 		return []byte("boom\n"), code, nil
 	})
 	want := updater.Paths{Programs: ProgramDir, Update: UpdateDir, Exchange: Exchange, DevelopmentFile: DevelopmentFile, Self: CopyDir}
-	if cfg.Paths != want || cfg.UID != 0 || !cfg.SelfCopy || cfg.SelfMode != BinaryMode || !cfg.NoFollow || cfg.DaemonFailed != nil {
+	if cfg.Paths != want || cfg.UID != 0 || !cfg.SelfCopy || cfg.SelfMode != BinaryMode || !cfg.SelfSignedOnly || !cfg.NoFollow || cfg.DaemonFailed != nil {
 		t.Fatalf("%+v", cfg)
 	}
 	if filepath.Join(CopyDir, updater.Program) != Binary {

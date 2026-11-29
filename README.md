@@ -294,11 +294,26 @@ writing anything in:
 The same directories are named again under `/System/Volumes/Data`, where the data volume's
 firmlinks may name them:
 
+It also denies writing, though not reading:
+
+- fleetd's policy directory, `/private/etc/fleetd`, which holds the policy and the development
+  mode file. The daemon only reads them; `fleetd install` writes them, outside the sandbox. The
+  macOS update job trusts that file as root's, so the daemon must not be able to create it;
+- what cron, at and periodic run as root on a schedule: the cron and at queues in
+  `/private/var/at` (`/usr/lib/cron` is a link there), `/private/etc/crontab`, the periodic
+  scripts in `/private/etc/periodic` and their configuration, `/private/etc/periodic.conf` and
+  `/private/etc/defaults/periodic.conf`.
+
 ```
 (version 1)(allow default)(deny file-read-data file-read-xattr file-write*
   (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/root") ...
   (regex #"^/dev/r?disk[0-9]"))
+(deny file-write* (subpath "/private/etc/fleetd") (subpath "/private/etc/crontab") ...
+  (subpath "/private/var/at") ...)
 ```
+
+The macOS tests try, as root on the CI runner, to create files in each of these under both
+profiles, and check that each is refused while root outside the profile can.
 
 **The service profile** is the daemon profile with three more rules, against a service having
 something else start a program for it outside any profile:
@@ -316,9 +331,10 @@ something else start a program for it outside any profile:
   itself, or runs a copy of `launchctl` the exec rule does not name.
 - The exec rule stops `crontab`, `at` and `batch`, and `osascript` and `open`, which reach the
   apps of a signed-in user. `crontab` and `at` are set-user-id root, so a copy of them could not
-  write the queues; the queues in `/private/var/at` are denied as well.
-- The daemon profile has none of these three rules, since the daemon runs `launchctl` itself to
-  enable, disable and look at its jobs. launchd still refuses to bootstrap a job for a caller in
+  write the queues; the queues in `/private/var/at` are denied as well, as in the daemon
+  profile.
+- The daemon profile has neither of the first two rules, since the daemon runs `launchctl`
+  itself to enable, disable and look at its jobs. launchd still refuses to bootstrap a job for a caller in
   any sandbox, so the daemon loads and unloads jobs through the loader job (below).
 - The macOS tests run `launchctl submit` (through a copy), `crontab` and `at` under the service
   profile on the CI runner and check that each is refused and that no job appears.
@@ -416,14 +432,23 @@ signed with that in mind:
   `/private/var/root` are refused, not every rule of either profile. The service profile's extra
   rules are proved by the tests, not checked at run time.
 - **The daemon can still escape at the next boot.** Code execution in the daemon is root on the
-  machine, and can write anywhere outside the denied directories. It cannot load a job itself,
-  and the loader loads only a recipe's job under the service profile, but `/Library/LaunchDaemons`
-  is not denied, so it can write any plist there, including the daemon's and the loader's own.
-  At the next boot launchd loads the files there, not the loader's checked copies: such a job
-  runs outside any profile as whatever user it names, and a changed loader plist can point the
-  loader at another program or drop its arguments. The loader's binary cannot be changed, being
-  in root's home folder, but its plist can. Until that boot nothing the daemon writes there is
-  loaded. As on Linux, the control is the owner signature.
+  machine, and can write anywhere the profile does not deny. It cannot load a job itself, the
+  loader loads only a recipe's job under the service profile, and the scheduled-job files above
+  are denied, but `/Library/LaunchDaemons` and `/Library/LaunchAgents` are not, so it can write
+  any plist there, including its own and the loader's. At the next boot launchd loads the files
+  there, not the loader's checked copies: such a job runs outside any profile as whatever user
+  it names, and a changed loader plist can point the loader at another program or drop its
+  arguments. The loader's binary cannot be changed, being in root's home folder, but its plist
+  can. The daemon can also write the program directory and `current`, so it can change the
+  build its own plist runs. Nothing it writes there is loaded outside its profile until that
+  boot. The profile denies only what is listed above; anything else that a root process can
+  have run outside it (a login hook, a kernel or system extension, an installer package) is not
+  denied by name, and is limited only by System Integrity Protection and by what macOS asks a
+  person to approve. As on Linux, the control is the owner signature.
+- **Not yet proved on a real Mac.** The CI runner checks the profile rules above, but these
+  are untested outside it: that launchd honours the loader's `StartInterval` and `RunAtLoad`
+  next to `QueueDirectories`, how `launchctl kickstart -k` behaves while a daemon is stopping,
+  the root home paths under the real sandbox, and a whole update from staging to commit.
 - **The loader reads printable ASCII only.** A recipe environment value or argument with any
   other character is refused with `plist_parse` when its job is loaded.
 - **`sandbox-exec` is deprecated.** Apple marks it deprecated, though it ships with every
@@ -653,9 +678,10 @@ only on machines you would rebuild if that server were taken over.
 The daemon does not update itself yet: upgrades go through `install.sh` with a pinned hash (see
 Upgrade on macOS and Upgrade on Linux above). The update job, on Linux `fleetd-update.service`
 and on macOS the loader job (see [docs/updates.md](docs/updates.md)), takes an unsigned update
-request only in development mode; nothing in the daemon writes one yet. On macOS the daemon can
-create this file itself, since `/etc` is not denied to it, so there a compromised daemon can turn
-development mode on and have any build installed.
+request only in development mode; nothing in the daemon writes one yet. On macOS the daemon's
+profile denies it writing `/private/etc/fleetd`, so the daemon cannot turn development mode on
+itself. Even with development mode on, an unsigned build is never made the loader's own copy:
+until signatures exist, the loader's copy changes only by `install.sh` or `fleetd install`.
 
 ## Releases
 

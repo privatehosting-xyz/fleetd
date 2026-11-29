@@ -37,7 +37,10 @@ committed sequence and the builds that were rolled back, and the lock every run 
 install` take. The daemon's sandbox does not have it: on Linux it is outside the paths the daemon
 may write, and on macOS it is in root's home folder, which the daemon's profile denies. Older
 macOS installs kept it at `/var/db/fleetd-update`, where the daemon could write; install and
-upgrade remove that directory and do not carry over what is in it.
+upgrade remove that directory and do not carry over what is in it. They remove it by its real
+path, `/private/var/db/fleetd-update`, opening each directory on the way from `/` one name at a
+time without following a link; a link at any of them (one the daemon put there) stops the
+install with an error rather than have it remove what the link names.
 
 The exchange directory, `update` in the daemon's state directory (`/var/lib/fleetd/update` on
 Linux, `/var/db/fleetd/update` on macOS), is the one place the daemon and the update job share:
@@ -133,8 +136,15 @@ same checks, development mode rule and outcomes, with these differences:
   root's and of its mode. A link the daemon puts in place of the exchange, or of any directory
   above it, is refused, not followed.
 - **Its own copy.** The loader runs `/private/var/root/.fleetd-loader/fleetd`, where the daemon
-  cannot write. That copy is replaced, at mode 0500, only when an update is committed, so only by
-  a build that came up and confirmed, and checked against the build's hash first.
+  cannot write. That copy is replaced, at mode 0500, only when an update of a signed build is
+  committed, so only by a build that came up and confirmed, and checked against the build's hash
+  first. A build taken unsigned in development mode is committed (`current` keeps it) but never
+  becomes the loader's copy, which keeps the build install wrote. Apply records in the pending
+  marker whether the build was signed, and the marker is in the update directory, where the
+  daemon cannot write; a marker without that field, as an older updater wrote it, counts as
+  unsigned. Since there are no signatures yet, until they exist the loader itself is updated
+  only by the install line (`install.sh` or `fleetd install`). On Linux the update job's copy is
+  still replaced by every committed build, as before.
 - **Restart.** The loader restarts the daemon with `launchctl kickstart -k
   system/xyz.privatehosting.fleetd`.
 - **Rollback.** launchd has no "failed" state like systemd's: it restarts a daemon that exits
@@ -173,8 +183,9 @@ program directory and the update directory.
   manage units, and through it a compromised daemon can already start unsandboxed root
   processes. The checks on the exchange, the staged file and the request are defence in depth
   against a daemon that is only partly compromised, not a boundary against one that is fully.
-- A committed build becomes the update job's own copy, in development mode as well. An unsigned
-  build that confirms is from then on the program that carries out updates and rollbacks.
+- On Linux a committed build becomes the update job's own copy, in development mode as well. An
+  unsigned build that confirms is from then on the program that carries out updates and
+  rollbacks. On macOS only a signed build does (see Its own copy above).
 - Between pointing `current` at the new build and restarting the daemon, any helper that runs
   `current/fleetd` (for example one the old daemon starts) already runs the new build.
 - The path unit starts the job when `request` or `confirmed` exists. A job that keeps failing
@@ -182,14 +193,14 @@ program directory and the update directory.
   trigger limit and stops; it stays stopped until it is restarted or the machine reboots. The
   timer still runs the job every minute, so pending updates still commit or roll back. Files the
   daemon puts there can only make the job run more often.
-- macOS is weaker than Linux. The daemon's profile is a denylist (see the README), and it keeps
-  the daemon out of the update directory and the loader's copy, but not out of the program
-  directory or `/etc/fleetd`. A compromised daemon can change the build in `current` directly,
-  without the updater, until the next update or install; and it can create
-  `/etc/fleetd/development-mode`, which the loader trusts as root's, so in development mode it
-  can have any build installed and committed, and so become the loader's own copy. Signed builds
-  close the second; the first is the posture the daemon's profile already has (it can rewrite
-  its own plist too).
+- macOS is weaker than Linux. The daemon's profile is a denylist (see the README). It keeps the
+  daemon out of the update directory and the loader's copy, and denies it writing
+  `/private/etc/fleetd`, so it cannot create the development mode file; but not out of the
+  program directory. A compromised daemon can change the build in `current` directly, without
+  the updater, until the next update or install, and can rewrite its own and the loader's plist
+  in `/Library/LaunchDaemons` for the next boot. In development mode it can have any build
+  installed and committed as `current`, but not made the loader's copy. That is the posture the
+  daemon's profile already has; only the owner signature closes it.
 - On macOS the confirmation can come only from a daemon that reached Fleet; a build that never
   does is rolled back at the deadline, within about a minute after it, by the loader's
   `StartInterval` start. launchd may start the loader later than that while the machine sleeps.

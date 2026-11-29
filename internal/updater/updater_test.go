@@ -53,6 +53,9 @@ type rig struct {
 	loaderSelf bool
 	// noFollow opens the directories by walking their paths (Config.NoFollow).
 	noFollow bool
+	// signedOnly is Config.SelfSignedOnly; signed makes the signature check pass, as a manifest
+	// signed by the owner will.
+	signedOnly, signed bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -84,12 +87,13 @@ func (r *rig) updater() *Updater {
 		paths.Self, selfMode = r.loaderDir(), 0o500
 	}
 	u, err := New(Config{
-		Paths:    paths,
-		SelfMode: selfMode,
-		NoFollow: r.noFollow,
-		Platform: testPlatform,
-		UID:      os.Getuid(),
-		SelfCopy: true,
+		Paths:          paths,
+		SelfMode:       selfMode,
+		NoFollow:       r.noFollow,
+		SelfSignedOnly: r.signedOnly,
+		Platform:       testPlatform,
+		UID:            os.Getuid(),
+		SelfCopy:       true,
 		Restart: func(context.Context) error {
 			if r.restartErr != nil {
 				return r.restartErr
@@ -109,6 +113,12 @@ func (r *rig) updater() *Updater {
 	if r.devFile != "" {
 		u.cfg.DevelopmentFile = r.devFile
 		u.devCheck = policy.DevelopmentMode
+	}
+	u.sigCheck = func(Manifest) error {
+		if r.signed {
+			return nil
+		}
+		return Unsigned
 	}
 	u.fault = r.fault
 	u.at = func(step string) error {
@@ -1240,7 +1250,7 @@ func TestCheck(t *testing.T) {
 // does not; the directory's other files are left alone.
 func TestLoaderSelfCopy(t *testing.T) {
 	r := newRig(t)
-	r.loaderSelf, r.noFollow = true, true
+	r.loaderSelf, r.noFollow, r.signedOnly, r.signed = true, true, true, true
 	other := filepath.Join(r.loaderDir(), ".xyz.privatehosting.fleet-x.tmp-1")
 	os.WriteFile(other, nil, 0o600)
 	r.install(buildA)
@@ -1270,8 +1280,88 @@ func TestLoaderSelfCopy(t *testing.T) {
 	}
 }
 
+// TestLoaderSelfUnsigned: with SelfSignedOnly, a build taken unsigned in development mode is
+// committed and runs as the daemon, but the update job keeps the copy install wrote; so does a
+// marker from before markers said whether the build was signed. A signed build, outside
+// development mode too, replaces the copy.
+func TestLoaderSelfUnsigned(t *testing.T) {
+	r := newRig(t)
+	r.loaderSelf, r.noFollow, r.signedOnly = true, true, true
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	if p, ok := r.pending(); !ok || p.Signed {
+		t.Fatalf("marker %+v %v", p, ok)
+	}
+	r.confirm(buildB)
+	r.mustRun()
+	if res := r.result(); res.Outcome != OutcomeCommitted || r.current() != SHA256(buildB) || r.self() != SHA256(buildA) {
+		t.Fatalf("%+v, current %s, self %s", res, r.current(), r.self())
+	}
+	// A signed request whose marker lost the field, as an older updater wrote it.
+	r.signed = true
+	r.ask(buildC, 3)
+	r.mustRun()
+	b, _ := os.ReadFile(filepath.Join(r.paths.Update, pendingFile))
+	old := strings.Replace(string(b), `"signed":true,`, "", 1)
+	old = strings.Replace(old, `,"signed":true`, "", 1)
+	if old == string(b) {
+		t.Fatalf("marker %s has no signed field", b)
+	}
+	os.WriteFile(filepath.Join(r.paths.Update, pendingFile), []byte(old), 0o600)
+	r.confirm(buildC)
+	r.mustRun()
+	if r.current() != SHA256(buildC) || r.self() != SHA256(buildA) {
+		t.Fatal("an old marker replaced the copy")
+	}
+	// Signed, and development mode off: taken, and the copy follows at the commit.
+	r.dev = false
+	r.ask(buildB, 4)
+	r.mustRun()
+	r.confirm(buildB)
+	r.mustRun()
+	if r.current() != SHA256(buildB) || r.self() != SHA256(buildB) {
+		t.Fatalf("current %s, self %s", r.current(), r.self())
+	}
+	// Unsigned with development mode off is refused, as before.
+	r.signed = false
+	r.ask(buildC, 5)
+	r.mustRun()
+	if res := r.result(); res.Outcome != OutcomeRefused || res.Reason != string(Unsigned) {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// TestSelfUnsignedLinux: without SelfSignedOnly (Linux) an unsigned commit replaces the copy, as
+// before.
+func TestSelfUnsignedLinux(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	r.confirm(buildB)
+	r.mustRun()
+	if r.self() != SHA256(buildB) {
+		t.Fatal("not replaced")
+	}
+}
+
+func TestKillDuringLoaderUnsignedCommit(t *testing.T) {
+	mac := func(r *rig) { r.loaderSelf, r.noFollow, r.signedOnly = true, true, true }
+	killAt(t,
+		func(r *rig) { mac(r); r.install(buildA); r.ask(buildB, 3); r.mustRun(); r.confirm(buildB) },
+		func(r *rig) error { return r.run() },
+		func(r *rig) {
+			r.mustRun()
+			if r.current() != SHA256(buildB) || r.self() != SHA256(buildA) {
+				r.t.Fatal("not committed to B with the copy kept")
+			}
+		},
+		buildA, buildB)
+}
+
 func TestKillDuringLoaderCommit(t *testing.T) {
-	mac := func(r *rig) { r.loaderSelf, r.noFollow = true, true }
+	mac := func(r *rig) { r.loaderSelf, r.noFollow, r.signedOnly, r.signed = true, true, true, true }
 	killAt(t,
 		func(r *rig) { mac(r); r.install(buildA); r.ask(buildB, 3); r.mustRun(); r.confirm(buildB) },
 		func(r *rig) error { return r.run() },

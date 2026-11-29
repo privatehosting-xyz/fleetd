@@ -77,7 +77,7 @@ func UpdateConfig(run func(ctx context.Context, argv []string) ([]byte, int, err
 		},
 		UID:      0,
 		SelfCopy: true,
-		SelfMode: BinaryMode,
+		SelfMode: BinaryMode, SelfSignedOnly: true,
 		NoFollow: true,
 		Restart: func(ctx context.Context) error {
 			// kickstart -k kills the daemon and starts it again, on what current names now.

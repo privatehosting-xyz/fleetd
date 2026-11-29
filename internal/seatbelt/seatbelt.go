@@ -64,16 +64,35 @@ var Queues = []string{
 	"/System/Volumes/Data/private/var/at",
 }
 
+// WriteDenied are paths both profiles may read but not write: fleetd's policy directory, whose
+// development mode file the macOS update job trusts as root's (the daemon only reads it; install,
+// outside the sandbox, writes it), and what cron, at and periodic run as root on a schedule: the
+// cron and at queues, /etc/crontab, and the periodic scripts and their configuration.
+var WriteDenied = []string{
+	"/private/etc/fleetd",
+	"/private/etc/crontab",
+	"/private/etc/periodic",
+	"/private/etc/periodic.conf",
+	"/private/etc/defaults/periodic.conf",
+	"/System/Volumes/Data/private/etc/fleetd",
+	"/System/Volumes/Data/private/etc/crontab",
+	"/System/Volumes/Data/private/etc/periodic",
+	"/System/Volumes/Data/private/etc/periodic.conf",
+	"/System/Volumes/Data/private/etc/defaults/periodic.conf",
+}
+
 // DaemonProfile allows everything but reading the contents of, or the extended attributes of,
-// and writing anything in, the Denied directories and the raw disks. Metadata (file-read-metadata:
-// names in a listing of a parent, sizes, times) is not denied. Every process started under it
-// inherits it, children too. The daemon itself needs launchctl, so it is not kept from it.
+// and writing anything in, the Denied directories and the raw disks, and writing the WriteDenied
+// paths and the cron and at Queues. Metadata (file-read-metadata: names in a listing of a parent,
+// sizes, times) is not denied. Every process started under it inherits it, children too. The
+// daemon itself needs launchctl, so it is not kept from it.
 var DaemonProfile = daemonProfile()
 
-// ServiceProfile is DaemonProfile with three more rules for the services recipes start, which run
-// code fleetd did not write: no job may be submitted to launchd from it (job-creation), the
-// Spawners may not be run, and the cron and at queues may not be written. Without these a service
-// could have launchd, cron or atrun start a program for it with no profile at all.
+// ServiceProfile is DaemonProfile with more rules for the services recipes start, which run code
+// fleetd did not write: no job may be submitted to launchd from it (job-creation), the Spawners
+// may not be run, and (again, as in DaemonProfile) the cron and at queues may not be written.
+// Without these a service could have launchd, cron or atrun start a program for it with no
+// profile at all.
 var ServiceProfile = serviceProfile()
 
 func daemonProfile() string {
@@ -81,7 +100,11 @@ func daemonProfile() string {
 	for _, d := range Denied {
 		s += ` (subpath "` + d + `")`
 	}
-	return s + ` (regex #"` + RawDisks + `"))`
+	s += ` (regex #"` + RawDisks + `"))(deny file-write*`
+	for _, p := range append(append([]string{}, WriteDenied...), Queues...) {
+		s += ` (subpath "` + p + `")`
+	}
+	return s + ")"
 }
 
 func serviceProfile() string {

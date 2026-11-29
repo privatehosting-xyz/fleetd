@@ -141,3 +141,54 @@ func TestServiceCannotSubmitJobs(t *testing.T) {
 		t.Fatalf("crontab changed: %s", out)
 	}
 }
+
+// TestDaemonCannotWriteSchedules: as root, under either profile, nothing can be written in
+// fleetd's policy directory, the cron and at queues or the periodic scripts, though root writes
+// them fine without it; reading the policy directory still works. It needs root, so it runs on the
+// CI runner only, through sudo -n, and removes what its control writes made.
+func TestDaemonCannotWriteSchedules(t *testing.T) {
+	needSandbox(t)
+	if os.Getenv("FLEETD_DARWIN_TESTS") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
+		t.Skip("writes as root in system directories: CI only")
+	}
+	if exec.Command("/usr/bin/sudo", "-n", "/usr/bin/true").Run() != nil {
+		t.Fatal("no passwordless sudo on the runner")
+	}
+	sudo := func(argv ...string) ([]byte, error) {
+		return exec.Command("/usr/bin/sudo", append([]string{"-n"}, argv...)...).CombinedOutput()
+	}
+	// The policy directory may not be there on the runner; it is made, and removed after.
+	if _, err := os.Lstat("/private/etc/fleetd"); os.IsNotExist(err) {
+		if out, err := sudo("/bin/mkdir", "-m", "755", "/private/etc/fleetd"); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		t.Cleanup(func() { sudo("/bin/rm", "-rf", "/private/etc/fleetd") })
+	}
+	probe := "fleetd-seatbelt-probe-" + strconv.Itoa(os.Getpid())
+	for _, d := range []string{"/private/etc/fleetd", "/etc/fleetd", "/private/var/at", "/usr/lib/cron", "/private/etc/periodic/daily"} {
+		target := filepath.Join(d, probe)
+		if d == "/etc/fleetd" {
+			target = filepath.Join(d, "development-mode")
+		}
+		for name, p := range map[string]string{"daemon": DaemonProfile, "service": ServiceProfile} {
+			out, err := sudo(SandboxExec, "-p", p, "/usr/bin/touch", target)
+			if err == nil || !strings.Contains(string(out), "Operation not permitted") {
+				sudo("/bin/rm", "-f", target)
+				t.Errorf("%s: wrote %s: %v %s", name, target, err, out)
+			}
+		}
+		if _, err := os.Stat(d); err != nil {
+			continue
+		}
+		// Without the profile root writes there, so the refusal is the profile's.
+		if out, err := sudo("/usr/bin/touch", target); err != nil {
+			t.Errorf("touch %s without the sandbox: %v %s", target, err, out)
+		}
+		sudo("/bin/rm", "-f", target)
+	}
+	for _, p := range []string{DaemonProfile, ServiceProfile} {
+		if out, err := sudo(SandboxExec, "-p", p, "/bin/ls", "/private/etc/fleetd"); err != nil {
+			t.Errorf("reading the policy directory: %v %s", err, out)
+		}
+	}
+}

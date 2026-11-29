@@ -68,6 +68,11 @@ type Config struct {
 	SelfCopy bool
 	// SelfMode is the mode of that copy; 0 means 0755.
 	SelfMode fs.FileMode
+	// SelfSignedOnly replaces that copy, on commit, only with a build whose manifest was signed:
+	// one taken in development mode, unsigned, is run by the daemon's job but never becomes the
+	// update job's own. The macOS loader needs it: there the daemon can turn development mode on
+	// itself, and the loader's copy runs as root with no sandbox.
+	SelfSignedOnly bool
 	// NoFollow opens every directory by walking its path from / one name at a time, refusing a link
 	// at any of them, not only at the last. The macOS loader needs it: the daemon it guards against
 	// can write some of the directories those paths go through.
@@ -99,6 +104,8 @@ type Updater struct {
 	fault func(step string) error
 	// devCheck checks the development mode file: policy.DevelopmentMode, which tests replace.
 	devCheck func(path string) (bool, error)
+	// sigCheck checks a manifest's signature: verifySignature, which tests replace.
+	sigCheck func(Manifest) error
 }
 
 // New returns an Updater for cfg.
@@ -118,7 +125,7 @@ func New(cfg Config) (*Updater, error) {
 	if cfg.SelfMode == 0 {
 		cfg.SelfMode = 0o755
 	}
-	return &Updater{cfg: cfg, devCheck: policy.DevelopmentMode}, nil
+	return &Updater{cfg: cfg, devCheck: policy.DevelopmentMode, sigCheck: verifySignature}, nil
 }
 
 // errStopped is a step a test stopped at. Nothing reacts to it but by returning, as after a kill.
@@ -160,6 +167,9 @@ type pending struct {
 	Sequence uint64 `json:"sequence"`
 	Phase    string `json:"phase"`
 	Reason   string `json:"reason,omitempty"` // why it is rolled back
+	// Signed is set when the manifest's signature was checked and good. A marker without it, as
+	// older updaters wrote them, is of an unsigned build.
+	Signed bool `json:"signed,omitempty"`
 }
 
 func (p pending) valid() bool {
@@ -783,10 +793,13 @@ func (s *session) recover(ctx context.Context) error {
 }
 
 // commit makes the confirmed build the installed one: the update job's own copy is replaced only
-// now, then the sequence recorded, and the marker cleared.
+// now (with SelfSignedOnly, only for a signed build), then the sequence recorded, and the marker
+// cleared.
 func (s *session) commit(p pending) error {
-	if err := s.refreshSelf(p.To); err != nil {
-		return err
+	if p.Signed || !s.u.cfg.SelfSignedOnly {
+		if err := s.refreshSelf(p.To); err != nil {
+			return err
+		}
 	}
 	rec, err := s.readRecord()
 	if err != nil {
@@ -945,8 +958,14 @@ func (s *session) apply(ctx context.Context, r Request) error {
 	} else if ok {
 		return Busy
 	}
-	if err := Verify(m, s.u.cfg.Platform, s.u.cfg.Now(), s.u.developmentMode()); err != nil {
+	// Everything but the signature first, so a request is refused for the same reason in either
+	// mode; then the signature, which only development mode may go without.
+	if err := Verify(m, s.u.cfg.Platform, s.u.cfg.Now(), true); err != nil {
 		return err
+	}
+	sigErr := s.u.sigCheck(m)
+	if sigErr != nil && !s.u.developmentMode() {
+		return sigErr
 	}
 	cur, err := s.current()
 	if err != nil || cur == "" || s.checkBuild(cur) != nil {
@@ -1004,7 +1023,7 @@ func (s *session) apply(ctx context.Context, r Request) error {
 			return err
 		}
 	}
-	p := pending{From: cur, To: m.SHA256, Sequence: m.Sequence, Phase: phaseSwitching,
+	p := pending{From: cur, To: m.SHA256, Sequence: m.Sequence, Phase: phaseSwitching, Signed: sigErr == nil,
 		Deadline: s.u.cfg.Now().Add(s.u.cfg.Deadline).UTC().Format(time.RFC3339Nano)}
 	if err := s.writePending(p, "apply: marked"); err != nil {
 		return err
