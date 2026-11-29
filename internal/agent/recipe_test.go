@@ -88,7 +88,7 @@ func newRecipeRig(t *testing.T, withKey bool) *recipeRig {
 	r.cfg.Recipes = recipe.NewEngine(cfg)
 	// A slow runner under the race detector can miss a 30ms heartbeat while an apply runs; the
 	// server would then close the session in the middle of the test.
-	r.cfg.MinHeartbeat, r.cfg.MaxHeartbeat = time.Second, time.Second
+	slowHeartbeat(r.rig)
 	return r
 }
 
