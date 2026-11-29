@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/privatehosting-xyz/fleetd/internal/seatbelt"
 )
 
@@ -77,6 +79,7 @@ func checkSystem(t *testing.T) {
 	if _, err := sys.CPUTime(context.Background(), pid); err != nil {
 		t.Fatalf("CPUTime: %v", err)
 	}
+	checkOwnCPUTime(t, sys)
 
 	if err := sys.Signal(pid, syscall.SIGSTOP); err != nil {
 		t.Fatalf("SIGSTOP: %v", err)
@@ -113,5 +116,30 @@ func waitStopped(t *testing.T, sys System, pid int, want bool) {
 			t.Fatalf("stopped = %v, want %v", p.Stopped, want)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// checkOwnCPUTime burns CPU in this process and compares CPUTime of it with getrusage, which
+// proves the timebase conversion.
+func checkOwnCPUTime(t *testing.T, sys System) {
+	t.Helper()
+	usage := func() time.Duration {
+		var ru unix.Rusage
+		if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
+			t.Fatal(err)
+		}
+		return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+	}
+	for x, end := 0, time.Now().Add(300*time.Millisecond); time.Now().Before(end); x++ {
+		_ = x * x
+	}
+	before := usage()
+	got, err := sys.CPUTime(context.Background(), os.Getpid())
+	after := usage()
+	if err != nil {
+		t.Fatalf("CPUTime of self: %v", err)
+	}
+	if got < before*8/10 || got > after*12/10+50*time.Millisecond {
+		t.Fatalf("CPUTime of self = %v, getrusage %v..%v", got, before, after)
 	}
 }

@@ -754,3 +754,11 @@ func ResumeRecorded(sys System, store Store, reason string, spare bool, log *slo
 	}
 	return out, failed
 }
+
+// ticks converts n ticks of a clock of hz ticks a second to a duration, without overflowing for
+// any CPU time a process can have.
+func ticks(n, hz uint64) time.Duration {
+	sec := n / hz
+	rem := n % hz
+	return time.Duration(sec)*time.Second + time.Duration(rem*uint64(time.Second)/hz)
+}

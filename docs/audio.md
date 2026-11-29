@@ -20,7 +20,8 @@ when all of these hold:
   it at exec, is `/usr/libexec/audiomxd`, whose parent is launchd (pid 1), and whose pid is not 1.
   A process that is merely named `audiomxd`, one at another path, or one started by anything but
   launchd is never a target. With two or more targets the daemon does nothing (`ambiguous`).
-- **It is hot.** Its CPU time, read with `/bin/ps -o time=`, rose by at least 30% of one core
+- **It is hot.** Its CPU time (user and system, read with the `proc_info` system call and
+  converted from timebase ticks with `hw.tbfrequency`; no program is run) rose by at least 30% of one core
   (`audiomit.Threshold`) over each of 3 consecutive samples (`audiomit.Samples`). The first
   sample after start, after the audio daemon restarts, or after its CPU time goes down is only a
   base. A sample taken less than half an interval after the last one is not counted.
@@ -145,8 +146,10 @@ with `event=audio_mitigation`.
 
 The daemon runs under its Seatbelt profile, which allows signals and reading the process table
 (`(allow default)` with only file denies; see The macOS sandbox in the README). No allowance was
-added and the loader job is not used. The macOS tests run the process checks and both signals,
-under the daemon's profile, on a `sleep` the test starts itself.
+added and the loader job is not used. `ps` is not used either: it is set-user-id, and the
+sandbox refuses to run it. The macOS tests run the process checks, the CPU time reading and both
+signals under the daemon's profile, on a `sleep` the test starts itself, and check the CPU time
+of the test's own process against `getrusage`.
 
 ## What only a real Mac can show
 

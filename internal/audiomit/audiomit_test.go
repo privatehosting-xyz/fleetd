@@ -820,24 +820,19 @@ func TestStatusFitsTheLateMargin(t *testing.T) {
 	}
 }
 
-func TestParsePSTime(t *testing.T) {
-	good := map[string]time.Duration{
-		"0:00.00":     0,
-		"  0:01.50\n": 1500 * time.Millisecond,
-		"12:34.56":    12*time.Minute + 34*time.Second + 560*time.Millisecond,
-		"1234:05.01":  1234*time.Minute + 5*time.Second + 10*time.Millisecond,
-		"1:02:03":     time.Hour + 2*time.Minute + 3*time.Second,
-		"2-01:02:03":  49*time.Hour + 2*time.Minute + 3*time.Second,
-	}
-	for in, want := range good {
-		got, err := parsePSTime(in)
-		if err != nil || got != want {
-			t.Errorf("parsePSTime(%q) = %v, %v; want %v", in, got, err, want)
-		}
-	}
-	for _, in := range []string{"", "5", "a:b", "1:60", "1:2:3:4", "-1:00", "1:-5", "x-1:00:00", "1:00.1234567", "1:02:60"} {
-		if _, err := parsePSTime(in); err == nil {
-			t.Errorf("parsePSTime(%q) accepted", in)
+func TestTicks(t *testing.T) {
+	for _, tc := range []struct {
+		n, hz uint64
+		want  time.Duration
+	}{
+		{0, 24_000_000, 0},
+		{24_000_000, 24_000_000, time.Second},
+		{36_000_000, 24_000_000, 1500 * time.Millisecond},
+		{1_000_000_007, 1_000_000_000, time.Second + 7},
+		{24_000_000 * 86400 * 365, 24_000_000, 365 * 24 * time.Hour},
+	} {
+		if got := ticks(tc.n, tc.hz); got != tc.want {
+			t.Errorf("ticks(%d, %d) = %v, want %v", tc.n, tc.hz, got, tc.want)
 		}
 	}
 }

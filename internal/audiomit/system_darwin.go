@@ -6,27 +6,23 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"strconv"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/privatehosting-xyz/fleetd/internal/facts"
 )
 
 // Console is the device whose owner is the user signed in at the screen: root while the login
 // window shows, the user once someone signs in.
 const Console = "/dev/console"
 
-// ps is the fixed path of the tool CPU time is read with.
-const ps = "/bin/ps"
-
 // sstop is the kernel's p_stat for a process stopped by a signal.
 const sstop = 4
 
-// NewSystem returns the real System. Every call reads the kernel's process table with sysctl;
-// CPUTime runs ps, which reads it as root too.
+// NewSystem returns the real System. Every call reads the kernel's process table with sysctl,
+// or a process's CPU time with proc_info. No program is run: ps is set-user-id, and a sandboxed
+// process may not run one.
 func NewSystem() System { return darwinSystem{} }
 
 type darwinSystem struct{}
@@ -129,14 +125,57 @@ func execPath(pid int) string {
 	return string(rest[:i])
 }
 
-func (darwinSystem) CPUTime(ctx context.Context, pid int) (time.Duration, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	out, err := facts.Exec(ctx, ps, "-o", "time=", "-p", strconv.Itoa(pid))
+// proc_info's call and flavor for a process's task information (sys/proc_info.h).
+const (
+	procInfoCallPIDInfo = 2
+	procPIDTaskInfo     = 4
+)
+
+// taskInfo is struct proc_taskinfo.
+type taskInfo struct {
+	VirtualSize, ResidentSize, TotalUser, TotalSystem, ThreadsUser, ThreadsSystem uint64
+	Policy, Faults, Pageins, CowFaults, MessagesSent, MessagesReceived            int32
+	SyscallsMach, SyscallsUnix, Csw, Threadnum, Numrunning, Priority              int32
+}
+
+// CPUTime returns the user and system time pid has used, from proc_info's task information. Its
+// times are in the timebase's ticks (nanoseconds on Intel, not on Apple silicon), which
+// hw.tbfrequency gives per second.
+func (darwinSystem) CPUTime(_ context.Context, pid int) (time.Duration, error) {
+	if pid <= 0 {
+		return 0, ErrGone
+	}
+	var ti taskInfo
+	n, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDInfo, uintptr(pid), procPIDTaskInfo, 0,
+		uintptr(unsafe.Pointer(&ti)), unsafe.Sizeof(ti))
+	switch {
+	case errno == unix.ESRCH:
+		return 0, ErrGone
+	case errno != 0:
+		return 0, errno
+	case n != unsafe.Sizeof(ti):
+		return 0, errors.New("audiomit: short task information")
+	}
+	hz, err := tbFrequency()
 	if err != nil {
 		return 0, err
 	}
-	return parsePSTime(string(out))
+	return ticks(ti.TotalUser+ti.TotalSystem, hz), nil
+}
+
+// tbFrequency is the timebase's ticks per second.
+func tbFrequency() (uint64, error) {
+	if v, err := unix.SysctlUint64("hw.tbfrequency"); err == nil && v > 0 {
+		return v, nil
+	}
+	v, err := unix.SysctlUint32("hw.tbfrequency")
+	if err != nil {
+		return 0, err
+	}
+	if v == 0 {
+		return 0, errors.New("audiomit: no timebase frequency")
+	}
+	return uint64(v), nil
 }
 
 func (darwinSystem) Signal(pid int, sig syscall.Signal) error {
