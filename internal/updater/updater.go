@@ -960,7 +960,7 @@ func (s *session) apply(ctx context.Context, r Request) error {
 	}
 	// Everything but the signature first, so a request is refused for the same reason in either
 	// mode; then the signature, which only development mode may go without.
-	if err := Verify(m, s.u.cfg.Platform, s.u.cfg.Now(), true); err != nil {
+	if err := Verify(m, s.u.cfg.Platform, s.u.cfg.Now()); err != nil {
 		return err
 	}
 	sigErr := s.u.sigCheck(m)

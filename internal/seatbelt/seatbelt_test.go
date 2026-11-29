@@ -3,6 +3,8 @@ package seatbelt
 import (
 	"io/fs"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -23,6 +25,26 @@ func TestProfile(t *testing.T) {
 		}
 		// Written by neither: the policy directory, and what cron, at and periodic run as root.
 		for _, w := range append(append([]string{}, WriteDenied...), Queues...) {
+			if !strings.Contains(p, `(subpath "`+w+`")`) {
+				t.Errorf("%s: %s writable", name, w)
+			}
+		}
+		// The directories above them may not be renamed or replaced, only written in.
+		for _, a := range Ancestors {
+			if !strings.Contains(p, `(literal "`+a+`")`) || strings.Contains(p, `(subpath "`+a+`")`) {
+				t.Errorf("%s: %s not denied as a literal", name, a)
+			}
+		}
+		for _, w := range append(append([]string{}, WriteDenied...), Queues...) {
+			for d := filepath.Dir(w); d != "/" && d != "/System/Volumes/Data" && d != "/System/Volumes" && d != "/System"; d = filepath.Dir(d) {
+				if !slices.Contains(Ancestors, d) {
+					t.Errorf("%s: %s above %s may be renamed", name, d, w)
+				}
+			}
+		}
+		for _, w := range []string{"/private/etc/ssh", "/private/etc/pam.d", "/private/etc/zshrc", "/private/etc/zprofile",
+			"/private/etc/zshenv", "/private/etc/profile", "/private/etc/bashrc", "/private/etc/sudoers", "/private/etc/sudoers.d",
+			"/Library/Security/SecurityAgentPlugins", "/System/Volumes/Data/private/etc/sudoers.d"} {
 			if !strings.Contains(p, `(subpath "`+w+`")`) {
 				t.Errorf("%s: %s writable", name, w)
 			}

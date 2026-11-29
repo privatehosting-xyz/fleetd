@@ -6,9 +6,10 @@ and to put the previous build back when the new one does not come up. On Linux t
 `fleetd apply-update`, run by systemd; on macOS it is the loader job (`fleetd loader`, run by
 launchd), which the daemon asks with the `update` operation.
 
-Nothing in fleetd asks for an update yet: the daemon does not download builds and Fleet sends no
-update action. Until signed builds exist, the update job takes a request only in development mode
-(see Development mode in the README). This page is what is in place for those to build on.
+Fleet asks for an update with the `daemon.update@1` action (see [daemon.update@1](#daemonupdate1)
+below): the daemon downloads the build from its own server, stages it in the exchange directory
+and hands it to the update job. Until signed builds exist, the daemon offers the action, and the
+update job takes a request, only in development mode (see Development mode in the README).
 
 ## Builds
 
@@ -154,6 +155,115 @@ same checks, development mode rule and outcomes, with these differences:
   it answers any request, it commits or rolls back a pending update and removes a confirmation
   that is not the pending build's own, then exits once the queue is empty.
 
+## daemon.update@1
+
+The daemon lists `daemon.update@1` in its hello, which is how Fleet tells which machines can be
+updated, only when all of these hold: it runs as root on Linux or macOS, the exchange directory
+is in place, is a directory and is closed to group and others, on macOS the loader is installed,
+and development mode is on. Without these, the command is refused with `unsupported` or `unsigned`.
+
+### Arguments
+
+The arguments name the build and nothing else. Unknown fields are refused, so a URL, a path or
+a command in them is refused with `bad_args`:
+
+| Field | What it is |
+|---|---|
+| `platform` | `GOOS/GOARCH`, such as `linux/amd64` |
+| `sha256` | the binary's SHA-256, 64 lower-case hex digits |
+| `size` | the binary's size in bytes, 1 to 128 MiB (the server's own cap) |
+| `sequence` | the build pin's sequence, 1 to 2^53 |
+| `commit` | the commit it was built from, 40 or 64 lower-case hex digits |
+| `token` | the download token, `<machine id>.<secret>`; the id must be this machine's, the secret the unpadded base64url of 32 bytes |
+
+The daemon downloads `GET <its server>/fleetd/builds/<sha256>` with the header
+`Authorization: Fleetd-Build <token>`. The server is the one the daemon is enrolled with, the
+download uses the daemon's own HTTP client (the same pinned roots as its connection, no proxy),
+and no redirect is followed. Nothing in the command can point it anywhere else.
+
+### Refusals
+
+These come back as the command's result, before anything is downloaded and with nothing
+written. Each is a fixed word, never text from the command:
+
+| Code | Word | When |
+|---|---|---|
+| `bad_args` | `bad_args` | the arguments are malformed or have other fields, or the token is not for this machine |
+| `refused` | `unsupported` | no update job here (see above) |
+| `refused` | `unsigned` | development mode is off |
+| `refused` | `wrong_platform` | the build is for another OS or architecture |
+| `refused` | `sequence` | the sequence is not above the last one this daemon saw committed |
+| `refused` | `already_current` | the build is the one running |
+| `refused` | `no_space` | too little free space (below) |
+| `refused` | `state_error` | the daemon's update record cannot be written |
+| `busy` | `update_pending` | another update is in progress, or the exchange already holds a request or a pending result |
+| `busy` | `apply_running` | a recipe is being applied |
+| `busy` | `model_running` | a `model.fetch` or `model.remove` is running |
+
+The other way round, while an update is in progress (from the command until its outcome is
+final), `recipe.apply`, `model.fetch` and `model.remove` are refused `busy` with
+`update_running`. No chat starts while the daemon downloads and hands over a build.
+
+**Space.** The build needs room once in the exchange directory and twice in the program
+directory (the build, and the update job's own copy at commit), plus 16 MiB. When both are on
+one file system it needs three times its size there. A file system that cannot be asked does
+not stop the update; each copy is checked as it is written anyway.
+
+### Download
+
+The build is streamed into `staging` (0600) while its size and SHA-256 are worked out. Once the
+download ends, the size must be the one given, the body's length must match the response's
+`Content-Length`, and the hash must match; otherwise the staged file is removed and the update
+fails. The words, as `failed` results and reports:
+
+| Word | When |
+|---|---|
+| `not_served` | the server answered 404: the token is used, expired, or not for this build |
+| `download` | any other status, a redirect, a cut connection, or a server that stayed busy |
+| `size_mismatch` | the server sent another length, or no length |
+| `hash_mismatch` | the bytes do not have the SHA-256 given |
+| `timeout` | no headers within 4 minutes, nothing received for 60 seconds, or more than 15 minutes in all |
+| `io` | the exchange directory cannot be written |
+
+A 503 is asked again after its `Retry-After` (at most a minute), for up to 4 minutes 30 seconds
+from the first try, inside the token's five minutes. Once the build is staged, the daemon writes
+`request` (the manifest, with an expiry 15 minutes ahead) and the command's result says
+`handed_over`. On Linux the path unit then starts the update job. On macOS the daemon asks the
+loader's `update` operation. If the loader cannot be asked and the request is still there, the
+daemon takes it back and the update fails with `handover`.
+
+### Reports and restarts
+
+How the update goes after the result is sent in `daemon_update` messages, signed by the machine
+key over the same kind of fixed purpose string as its other messages. Each carries the machine,
+the session it is sent in, the `daemon.update` command's id, the build, the phase, a fixed reason
+word where there is one, the build the update started from, and the time in Unix milliseconds.
+The phases are `downloading`, `handed_over` and `pending`, then one final phase: `committed`,
+`rolled_back`, `rollback_failed`, `refused` (the update job's reason word), `interrupted`,
+`superseded` or `failed`.
+
+The daemon keeps a record of the update in its state directory (`update.json`, 0600),
+written before each step is taken. A daemon stopped or killed at any instant finds the record at
+its next start:
+
+- stopped while downloading: the staged file is removed and the update ends `interrupted` with
+  `restarted`;
+- stopped while writing the request, or after: the request may be written or not, and the job
+  may have taken it, so the update job's result decides. On macOS a request still in the exchange
+  is handed to the loader again. A result older than the handover is not taken. With no final
+  result within 30 minutes, which is also what a request never written comes to, the update
+  ends `failed` with `no_result`.
+
+The outcome is known only to the daemon the update job restarted: the new build when the update
+commits, the old one when it rolls back. That daemon reads the record and the job's result, and
+reports the outcome at its first session after the restart (the new build reports `pending`
+first, then `committed` once its confirmation is taken). A report is sent at the start of every
+session and again at each change, until the server acks a heartbeat sent after it. The server
+reads a connection in order, so that ack shows it read the report. A report that is never acked
+is given up after it was sent in eight sessions, so a server that does not know the message
+cannot keep the daemon reconnecting for ever. The record also keeps the highest sequence
+committed, which is what `sequence` refuses against.
+
 ## fleetd install
 
 Install puts its binary in through the same package, under the same lock. A person installing a
@@ -167,6 +277,10 @@ Uninstall stops and removes the update units (on macOS the loader job and its co
 program directory and the update directory.
 
 ## Limits
+
+- The daemon trusts the server it is enrolled with for the build. Until builds are signed, the
+  size and SHA-256 in the command are what the download is checked against, and both come from
+  that server.
 
 - No signatures yet. Outside development mode every request is refused (`unsigned`). In
   development mode a request is taken unsigned, and whoever controls the daemon (and so the

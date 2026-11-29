@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/install"
+	"github.com/privatehosting-xyz/fleetd/internal/selfupdate"
+	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/internal/updater"
 )
 
@@ -175,4 +178,46 @@ func (h *updateHooks) writeConfirmed() error {
 		return err
 	}
 	return updater.WriteConfirmed(h.exchange, sha)
+}
+
+// updateEngine runs daemon.update: it downloads a build Fleet pinned from the enrolled server,
+// stages it in the exchange directory and hands it to the update job (see internal/selfupdate).
+// It is nil where there is no update job (not Linux or macOS, or no layout). It is offered only
+// as root, with the exchange directory in place and root's, on macOS with the loader installed,
+// and in development mode, as builds are not signed yet.
+func (e *env) updateEngine(log *slog.Logger, dir state.Dir, machine, url string, client *http.Client, h *updateHooks, development func() bool) *selfupdate.Engine {
+	if h == nil {
+		return nil
+	}
+	l, err := e.layout()
+	if err != nil {
+		return nil
+	}
+	cfg := selfupdate.Config{
+		Machine: machine, URL: url, HTTPClient: client, Exchange: h.exchange, Programs: l.ProgramDir,
+		Store: dir, Development: development, Logger: log,
+		Available: func() bool {
+			if e.geteuid() != 0 {
+				return false
+			}
+			r, err := updater.OpenExchange(h.exchange)
+			if err != nil {
+				return false
+			}
+			r.Close()
+			return e.goos != "darwin" || e.loaderPresent()
+		},
+		Self: func() (string, error) {
+			p, err := h.self()
+			if err != nil {
+				return "", err
+			}
+			return updater.HashExecutable(p)
+		},
+	}
+	if e.goos == "darwin" {
+		// The loader's update op runs the update job; its restart of the daemon ends this process.
+		cfg.Handover = loaderUpdate
+	}
+	return selfupdate.New(cfg)
 }

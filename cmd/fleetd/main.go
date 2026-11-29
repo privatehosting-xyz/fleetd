@@ -430,10 +430,18 @@ func (e *env) run(ctx context.Context, args []string) int {
 	if e.agentConfig != nil {
 		e.agentConfig(&cfg)
 	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = agent.NewHTTPClient(nil, nil)
+	}
+	if cfg.Updates == nil {
+		// A new build comes from the enrolled server only, over the daemon's own client.
+		cfg.Updates = e.updateEngine(log, dir, cfg.Machine, cfg.URL, cfg.HTTPClient, updates, development)
+	}
 	a, err := agent.New(cfg)
 	if err != nil {
 		return configErr("%v", err)
 	}
+	cfg.Updates.Start(ctx)
 	log.Info("starting", "version", version, "machine", enr.Name, "server", enr.URL, "development_mode", devOn)
 	err = a.Run(ctx)
 	switch {

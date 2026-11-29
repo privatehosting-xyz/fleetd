@@ -11,3 +11,5 @@ import (
 func serveLoader(context.Context, *slog.Logger) error { return errors.New("macOS only") }
 
 func loaderInstalled() bool { return false }
+
+func loaderUpdate(context.Context) error { return errors.New("macOS only") }

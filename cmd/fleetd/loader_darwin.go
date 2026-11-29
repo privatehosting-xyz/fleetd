@@ -12,3 +12,8 @@ func serveLoader(ctx context.Context, log *slog.Logger) error {
 }
 
 func loaderInstalled() bool { return loader.NewClient().Present() }
+
+// loaderUpdate asks the loader to run the update job on the daemon's request.
+func loaderUpdate(ctx context.Context) error {
+	return loader.NewClient().Do(ctx, loader.OpUpdate, "")
+}

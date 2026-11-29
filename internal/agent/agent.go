@@ -27,6 +27,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/inference"
 	models "github.com/privatehosting-xyz/fleetd/internal/model"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
+	"github.com/privatehosting-xyz/fleetd/internal/selfupdate"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
@@ -71,6 +72,10 @@ type Config struct {
 
 	// Models runs model.fetch and model.remove commands. Nil means the daemon does not know them.
 	Models *models.Engine
+
+	// Updates runs daemon.update commands and reports how each update goes, in every session
+	// until the server has read it. Nil means the daemon does not know the action.
+	Updates *selfupdate.Engine
 
 	// Writer timings; tests shorten them. Zero means BackpressureTimeout and MinDeltaInterval.
 	backpressure  time.Duration
@@ -149,12 +154,15 @@ var (
 	refInferenceChat = proto.ActionRef(proto.ActionInferenceChat, 1)
 	refModelFetch    = proto.ActionRef(proto.ActionModelFetch, 1)
 	refModelRemove   = proto.ActionRef(proto.ActionModelRemove, 1)
+	refDaemonUpdate  = proto.ActionRef(proto.ActionDaemonUpdate, 1)
 )
 
 // actions lists Actions, recipe.apply@1 when this daemon applies recipes (as root under its
 // sandbox on Linux or macOS, with an owner key built in), inference.chat@1 when it runs chats and
-// model.fetch@1 and model.remove@1 when it loads models (on Linux or macOS, where it applies recipes). The server sends only what the
-// hello lists, so an older daemon is never sent an action it does not know.
+// model.fetch@1 and model.remove@1 when it loads models (on Linux or macOS, where it applies
+// recipes), and daemon.update@1 when an update job is here to hand a build to and development
+// mode is on. The server sends only what the hello lists, so an older daemon is never sent an
+// action it does not know.
 func (c *Config) actions() []string {
 	out := append([]string(nil), Actions...)
 	if c.Recipes != nil && c.Recipes.Advertise() {
@@ -166,6 +174,9 @@ func (c *Config) actions() []string {
 	if c.Models != nil && c.Models.Advertise() {
 		out = append(out, refModelFetch, refModelRemove)
 	}
+	if c.Updates.Advertise() {
+		out = append(out, refDaemonUpdate)
+	}
 	return out
 }
 
@@ -174,7 +185,32 @@ type Agent struct {
 	cfg      Config
 	started  time.Time
 	sessions atomic.Int64
+
+	// gate keeps an update apart from recipe applies and model actions, which span sessions: an
+	// update is not begun while one of them runs, and none begins while an update is in progress.
+	gate      sync.Mutex
+	applying  int
+	modelling int
 }
+
+// enter counts in a recipe apply or model action, unless an update is in progress.
+func (a *Agent) enter(n *int) bool {
+	a.gate.Lock()
+	defer a.gate.Unlock()
+	if a.cfg.Updates.Active() {
+		return false
+	}
+	*n++
+	return true
+}
+
+func (a *Agent) leave(n *int) {
+	a.gate.Lock()
+	*n--
+	a.gate.Unlock()
+}
+
+var errUpdateRunning = &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.UpdateRunning}
 
 // New returns an Agent. The config is checked here.
 func New(cfg Config) (*Agent, error) {
@@ -415,7 +451,13 @@ type session struct {
 	mu      sync.Mutex
 	seen    map[string]*proto.SignedResult // nil value: still running
 	order   []string
+	sent    atomic.Int64 // the last heartbeat number given out
 	lastAck int64
+	// An update report sent and not yet known read: its revision, and the heartbeat whose ack
+	// says the server read it.
+	ackWant bool
+	ackRev  uint64
+	ackN    int64
 }
 
 const maxSeen = 1024
@@ -450,7 +492,11 @@ func (s *session) run(parent context.Context) error {
 		}()
 	}
 
-	var sent atomic.Int64
+	if s.a.cfg.Updates != nil {
+		go s.reportUpdates(ctx, s.a.cfg.Updates)
+	}
+
+	sent := &s.sent
 	go func() {
 		t := time.NewTicker(s.hb)
 		defer t.Stop()
@@ -496,7 +542,15 @@ func (s *session) run(parent context.Context) error {
 				return errors.New("heartbeat ack out of order")
 			}
 			s.lastAck = ack.N
+			read := s.ackWant && ack.N >= s.ackN
+			rev := s.ackRev
+			if read {
+				s.ackWant = false
+			}
 			s.mu.Unlock()
+			if read {
+				s.a.cfg.Updates.Reported(rev)
+			}
 		case proto.TypeCommand:
 			var sc proto.SignedCommand
 			if err := proto.DecodeBody(m, m.Type, &sc); err != nil {
@@ -567,6 +621,9 @@ func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<
 	if ref := proto.ActionRef(cmd.Action, cmd.Version); (ref == refModelFetch || ref == refModelRemove) && s.a.cfg.Models != nil {
 		return s.acceptModel(ctx, cmd)
 	}
+	if proto.ActionRef(cmd.Action, cmd.Version) == refDaemonUpdate && s.a.cfg.Updates != nil {
+		return s.acceptUpdate(ctx, cmd)
+	}
 	s.mu.Lock()
 	s.remember(cmd.ID, nil)
 	s.mu.Unlock()
@@ -615,13 +672,18 @@ func (s *session) runCommand(ctx context.Context, cmd proto.Command) {
 	var rerr *proto.ResultError
 	if proto.ActionRef(cmd.Action, cmd.Version) == refRecipeApply && s.a.cfg.Recipes != nil {
 		// The engine bounds the apply itself: ApplyTimeout, plus what the recipe's file.fetch
-		// steps need for the sizes the owner signed. No chat runs while it does.
-		if s.a.cfg.Inference != nil {
+		// steps need for the sizes the owner signed. No chat runs while it does, and it does not
+		// run while an update is in progress.
+		if !s.a.enter(&s.a.applying) {
+			rerr = errUpdateRunning
+		} else if s.a.cfg.Inference != nil {
 			end := s.a.cfg.Inference.BeginApply()
 			data, rerr = s.applyRecipe(ctx, cmd)
 			end()
+			s.a.leave(&s.a.applying)
 		} else {
 			data, rerr = s.applyRecipe(ctx, cmd)
+			s.a.leave(&s.a.applying)
 		}
 	} else {
 		actx, cancel := context.WithTimeout(ctx, s.a.cfg.ActionTimeout)
@@ -835,8 +897,12 @@ func (s *session) runChat(ctx context.Context, cmd proto.Command, job *inference
 // action is bound to the session: when the session ends it is cancelled, and the same command
 // sent again resumes from what the staging folder and the model server hold.
 func (s *session) acceptModel(ctx context.Context, cmd proto.Command) error {
+	if !s.a.enter(&s.a.modelling) {
+		return s.reply(ctx, cmd.ID, nil, errUpdateRunning)
+	}
 	job, rerr := s.a.cfg.Models.Reserve()
 	if rerr != nil {
+		s.a.leave(&s.a.modelling)
 		return s.reply(ctx, cmd.ID, nil, rerr)
 	}
 	s.mu.Lock()
@@ -856,10 +922,91 @@ func (s *session) runModel(ctx context.Context, cmd proto.Command, job *models.J
 	}
 	// The slot is free before the result is sent, so the next model command may follow it.
 	job.Release()
+	s.a.leave(&s.a.modelling)
 	if ctx.Err() != nil {
 		return
 	}
 	if err := s.reply(ctx, cmd.ID, data, rerr); err != nil {
 		s.a.cfg.Logger.Warn("sending result", "id", cmd.ID, "err", err)
+	}
+}
+
+// acceptUpdate checks a daemon.update and runs it in its own goroutine. Its arguments are only
+// the build's identity and the download token: the build is downloaded from this daemon's own
+// server and nowhere else. It is refused while a recipe applies or a model action runs, and
+// while another update is in progress; a refused command is not remembered, so it may be sent
+// again. The download is the engine's, not the session's: it goes on if the session ends, and
+// what comes of it reaches the server in an update report (see reportUpdates).
+func (s *session) acceptUpdate(ctx context.Context, cmd proto.Command) error {
+	var args proto.DaemonUpdateArgs
+	if err := proto.UnmarshalStrict(cmd.Args, &args); err != nil || args.Check(s.a.cfg.Machine) != nil {
+		return s.reply(ctx, cmd.ID, nil, &proto.ResultError{Code: proto.ErrCodeBadArgs, Message: proto.UpdateBadArgs})
+	}
+	a := s.a
+	a.gate.Lock()
+	var job *selfupdate.Job
+	var rerr *proto.ResultError
+	switch {
+	case a.applying > 0:
+		rerr = &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.UpdateApplyRunning}
+	case a.modelling > 0:
+		rerr = &proto.ResultError{Code: proto.ErrCodeBusy, Message: proto.UpdateModelRunning}
+	default:
+		job, rerr = a.cfg.Updates.Begin(args, cmd.ID)
+	}
+	a.gate.Unlock()
+	if rerr != nil {
+		return s.reply(ctx, cmd.ID, nil, rerr)
+	}
+	s.mu.Lock()
+	s.remember(cmd.ID, nil)
+	s.mu.Unlock()
+	go func() {
+		// No chat starts while the daemon is about to be replaced.
+		end := func() {}
+		if a.cfg.Inference != nil {
+			end = a.cfg.Inference.BeginApply()
+		}
+		defer end()
+		job.Run(func(data json.RawMessage, rerr *proto.ResultError) {
+			if ctx.Err() != nil {
+				return // the session is gone; the report tells the next one
+			}
+			if err := s.reply(ctx, cmd.ID, data, rerr); err != nil {
+				a.cfg.Logger.Warn("sending result", "id", cmd.ID, "err", err)
+			}
+		})
+	}()
+	return nil
+}
+
+// reportUpdates sends the update record's report whenever it has one the server has not read:
+// once at the start of each session, and again at each change. A report is known read when the
+// server acks a heartbeat sent after it (the server reads a connection in order); until then it
+// is sent again in the next session, a bounded number of times (see selfupdate.Engine.Sent).
+func (s *session) reportUpdates(ctx context.Context, u *selfupdate.Engine) {
+	for {
+		changed := u.Changed()
+		if r, rev, ok := u.Report(); ok {
+			r.Session = s.id
+			sr, err := proto.SignDaemonUpdateReport(s.a.cfg.Key, r)
+			if err != nil {
+				s.a.cfg.Logger.Warn("signing update report", "err", err)
+			} else if err := s.w.send(ctx, proto.TypeDaemonUpdate, sr); err != nil {
+				return
+			} else {
+				u.Sent(rev)
+				// Read after the send returned: a heartbeat with this number or more is written
+				// after the report.
+				s.mu.Lock()
+				s.ackWant, s.ackRev, s.ackN = true, rev, s.sent.Load()+1
+				s.mu.Unlock()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
 	}
 }

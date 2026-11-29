@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -36,8 +37,12 @@ type Server struct {
 	Connect func(c *websocket.Conn) bool
 	// Welcome may change the Welcome before it is sent.
 	Welcome func(w *proto.Welcome)
-	// NoAck stops heartbeat acks.
+	// NoAck stops heartbeat acks. Set it before the daemon connects, or use SetNoAck.
 	NoAck bool
+	noAck atomic.Bool
+	// Builds, if set, answers GET proto.BuildsPath+<sha256>, as Fleet serves a pinned build to a
+	// daemon.update. Nil answers 404. Set it before the daemon connects.
+	Builds http.HandlerFunc
 	// PublicURL, if set, is the URL the server believes it is reached at, as behind a TLS
 	// terminator; NewCode issues codes under it. Set it before issuing codes.
 	PublicURL string
@@ -94,10 +99,20 @@ func New() *Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc(proto.PathConnect, s.connect)
 	mux.HandleFunc(proto.PathEnroll, s.enroll)
+	mux.HandleFunc(proto.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
+		if s.Builds == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.Builds(w, r)
+	})
 	s.srv = httptest.NewUnstartedServer(mux)
 	s.srv.StartTLS()
 	return s
 }
+
+// SetNoAck stops (or restarts) heartbeat acks while sessions run.
+func (s *Server) SetNoAck(v bool) { s.noAck.Store(v) }
 
 // Close stops the fake, dropping every connection.
 func (s *Server) Close() {
@@ -347,6 +362,7 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
 		Steps:      make(chan proto.RecipeStep, 256),
 		Deltas:     make(chan proto.InferenceDelta, 4096),
 		Dones:      make(chan proto.InferenceDone, 16),
+		Updates:    make(chan proto.DaemonUpdateReport, 64),
 		Heartbeats: make(chan int64, 64),
 		Done:       make(chan struct{}),
 	}
@@ -363,9 +379,10 @@ type Session struct {
 	Hello      proto.Hello
 	Key        ed25519.PublicKey
 	Results    chan proto.SignedResult
-	Steps      chan proto.RecipeStep     // recipe step reports, checked
-	Deltas     chan proto.InferenceDelta // inference deltas, checked; dropped when full
-	Dones      chan proto.InferenceDone  // inference dones, verified
+	Steps      chan proto.RecipeStep         // recipe step reports, checked
+	Deltas     chan proto.InferenceDelta     // inference deltas, checked; dropped when full
+	Dones      chan proto.InferenceDone      // inference dones, verified
+	Updates    chan proto.DaemonUpdateReport // daemon update reports, verified; dropped when full
 	Heartbeats chan int64
 	Done       chan struct{}
 	Err        error
@@ -391,7 +408,7 @@ func (ss *Session) loop(ctx context.Context) {
 			case ss.Heartbeats <- hb.N:
 			default:
 			}
-			if !ss.srv.NoAck {
+			if !ss.srv.NoAck && !ss.srv.noAck.Load() {
 				_ = Send(ctx, ss.Conn, proto.TypeHeartbeatAck, proto.HeartbeatAck{N: hb.N})
 			}
 		case proto.TypeResult:
@@ -444,6 +461,20 @@ func (ss *Session) loop(ctx context.Context) {
 				return
 			}
 			ss.Dones <- sd.Done
+		case proto.TypeDaemonUpdate:
+			var su proto.SignedDaemonUpdateReport
+			if err := proto.DecodeBody(m, m.Type, &su); err != nil {
+				ss.Err = err
+				return
+			}
+			if err := proto.VerifyDaemonUpdateReport(ss.Key, ss.Machine, ss.ID, su); err != nil {
+				ss.Err = err
+				return
+			}
+			select {
+			case ss.Updates <- su.Report:
+			default:
+			}
 		case proto.TypeGoodbye:
 			return
 		default:

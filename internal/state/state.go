@@ -29,6 +29,8 @@ const (
 	ModelLock   = "models.lock"
 	// ModelStaging is the folder model.fetch downloads blobs to before it uploads them.
 	ModelStaging = "models"
+	// UpdateFile is the daemon's record of the daemon.update it was last sent.
+	UpdateFile = "update.json"
 )
 
 const maxFileBytes = 16 << 10
@@ -223,6 +225,19 @@ func (d Dir) ModelLockPath() string { return filepath.Join(d.Path, ModelLock) }
 // ModelStagingPath is the folder model.fetch stages blobs in. The model package makes it and
 // opens it without following links.
 func (d Dir) ModelStagingPath() string { return filepath.Join(d.Path, ModelStaging) }
+
+// ReadUpdateState returns the update record, or nil when there is none yet. The selfupdate
+// package owns its format.
+func (d Dir) ReadUpdateState() ([]byte, error) {
+	b, err := d.read(UpdateFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+// WriteUpdateState replaces the update record atomically.
+func (d Dir) WriteUpdateState(b []byte) error { return d.write(UpdateFile, b, 0o600) }
 
 func (d Dir) writeState(e *Enrollment) error {
 	b, err := proto.Canonical(e)
