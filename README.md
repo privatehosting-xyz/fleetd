@@ -70,8 +70,17 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   `iogpu.wired_limit_mb` sysctl, left out when that is 0 since the default macOS applies then
   cannot be read. The facts also carry the `class` the daemon stored at enrollment, for display:
   Fleet keeps its own record and never takes the class from the facts. A Mac also sends
-  `mac_memory`, its memory in detail (see [docs/memory.md](docs/memory.md)). Every newer field is
+  `mac_memory`, its memory in detail (see [docs/memory.md](docs/memory.md)), and
+  `audio_mitigation`, the state of the audio daemon mitigation below. Every newer field is
   optional, so an older Fleet ignores it.
+- **Audio daemon (macOS).** On a Mac with no one signed in at the screen, the daemon stops
+  `/usr/libexec/audiomxd` with `SIGSTOP` when it has taken 30% or more of a core over three
+  10-second samples, and resumes it with `SIGCONT` when someone signs in, when the mitigation is
+  switched off, and when the daemon exits. It signals that one process only, after checking its
+  pid, start time and path, and records each stop on disk before making it, so a daemon killed at
+  any point resumes it at its next start. It is on by default; root switches it off with
+  `/etc/fleetd/audio-mitigation-off`, and `sudo fleetd audio-resume` resumes by hand. See
+  [docs/audio.md](docs/audio.md).
 - **Model server.** The facts carry `model_server`, whether a local Ollama server answers and
   what it holds. The daemon makes two read-only GETs, `/api/version` and `/api/tags`, to
   `127.0.0.1:11434`: the address, port and paths are constants, nothing from Fleet, the policy or
@@ -93,7 +102,7 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   the `model_server` part by `up: false` with reason `oversize`. That limit is 2 KiB
   (`LateMargin`) under what an enrollment allows (`MaxFactsBytes`, 62 KiB, less than a result may
   carry), which leaves room for the fields the daemon adds afterwards (`privileged`, `sandbox`,
-  `development_mode`, `class`, one `sandbox_` error word). So the model part is never why the facts are too large;
+  `development_mode`, `class`, `audio_mitigation`, one `sandbox_` error word). So the model part is never why the facts are too large;
   the other facts are bounded by their own limits, not by this check.
   Any local user could answer on that port when no model server runs, so Fleet must treat
   `model_server` as display-only, self-reported data and never as proof of what runs there.
@@ -317,12 +326,18 @@ It also denies writing, though not reading:
   SSH server's configuration, `/private/etc/ssh`; PAM's, `/private/etc/pam.d`; the shells'
   system startup files, `/private/etc/zshrc`, `zprofile`, `zshenv`, `zlogin`, `zlogout`,
   `profile` and `bashrc`; sudo's rules, `/private/etc/sudoers` and `/private/etc/sudoers.d`; and
-  the authorization plugins, `/Library/Security/SecurityAgentPlugins`.
+  the authorization plugins, `/Library/Security/SecurityAgentPlugins`;
+- the authorization database, `/private/var/db/auth.db` and its SQLite journal files
+  (`auth.db-wal`, `auth.db-shm`), whose rules decide who may do what the system asks an
+  administrator's approval for;
+- the system `PATH`: its list, `/private/etc/paths` and `/private/etc/paths.d`, and
+  `/usr/local/bin`, the one directory on it outside the sealed system volume, whose programs a
+  person or a root shell would run by name.
 
 Each of these is named again under `/System/Volumes/Data`. A rule on a path holds only while the
 path keeps its name, so the directories above them, `/private`, `/private/etc`,
-`/private/etc/defaults`, `/private/var`, `/Library` and `/Library/Security` (and their
-`/System/Volumes/Data` twins), may not themselves be written: not renamed, removed or replaced,
+`/private/etc/defaults`, `/private/var`, `/private/var/db`, `/Library`, `/Library/Security`,
+`/usr` and `/usr/local` (and their `/System/Volumes/Data` twins), may not themselves be written: not renamed, removed or replaced,
 though files may still be made in them.
 
 ```
@@ -336,9 +351,10 @@ though files may still be made in them.
 
 The macOS tests check, as root on the CI runner and under both profiles, that a file cannot be
 made in each of these directories (`/private/etc/fleetd`, the cron and at queues, the periodic
-scripts, `ssh`, `pam.d`, `sudoers.d` and the authorization plugins, at both paths where it has
-two) and that the startup files and `sudoers` cannot be touched, while root outside the profile
-can do both. They also check that `/private/etc/defaults`, `/Library/Security` and the data
+scripts, `ssh`, `pam.d`, `sudoers.d`, the authorization plugins, `paths.d` and
+`/usr/local/bin`, at both paths where it has two) and that the startup files, `sudoers`,
+`/private/etc/paths` and, where it exists, `auth.db` cannot be touched, while root outside the
+profile can do both. The daemon's profile still writes in `/usr/local` itself. They also check that `/private/etc/defaults`, `/Library/Security` and the data
 volume's `/private/etc/defaults` cannot be renamed, while root outside the profile can rename
 `/private/etc/defaults`. Renaming `/private`, `/private/etc` or `/private/var` is not tried, since
 a runner where one went through could not put it back. That those rules are in both profiles is
@@ -473,7 +489,12 @@ signed with that in mind:
   boot. The profile denies only what is listed above; anything else that a root process can
   have run outside it (a login hook, a kernel or system extension, an installer package) is not
   denied by name, and is limited only by System Integrity Protection and by what macOS asks a
-  person to approve. As on Linux, the control is the owner signature.
+  person to approve. Denying the files is not denying the services that write them: the daemon
+  can still ask `authd` to change the authorization database (`security authorizationdb write`
+  talks to it over XPC, and `authd` writes `auth.db` itself). Other directories a person's or
+  root's `PATH` may name stay writable: `/usr/local/sbin`, `/opt/homebrew/bin` and `sbin` on Apple
+  silicon, and anything a shell startup file in a home folder adds. So do the apps in
+  `/Applications`. As on Linux, the control is the owner signature.
 - **Not yet proved on a real Mac.** The CI runner checks the profile rules above, but these
   are untested outside it: that launchd honours the loader's `StartInterval` and `RunAtLoad`
   next to `QueueDirectories`, how `launchctl kickstart -k` behaves while a daemon is stopping,
@@ -594,6 +615,7 @@ unit and policy come from the same code that the tests check.
 fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
 fleetd uninstall [--dry-run]
 fleetd fingerprint        # this machine's name and key fingerprint, to compare in Fleet
+fleetd audio-resume       # macOS, as root: resume the audio daemon the daemon stopped
 fleetd version
 ```
 
@@ -602,7 +624,8 @@ fleetd version
 state, the service file, policy, state and logs, the
 directories listed in `created-dirs` that are empty by then (the recipe roots only if no recipe
 left files there), and on macOS the loader job (unloaded after the daemon), its queue and
-`/private/var/root/.fleetd-loader` with its binary and checked copies, and the user `_fleetd` if an older install created it. The machine stays listed in Fleet until it is removed there.
+`/private/var/root/.fleetd-loader` with its binary and checked copies, and the user `_fleetd` if an older install created it. On macOS it first resumes the audio daemon if the daemon left it stopped
+(see [docs/audio.md](docs/audio.md)). The machine stays listed in Fleet until it is removed there.
 
 | | Linux | macOS |
 |---|---|---|
@@ -713,6 +736,19 @@ with any build. On macOS the daemon's
 profile denies it writing `/private/etc/fleetd`, so the daemon cannot turn development mode on
 itself. Even with development mode on, an unsigned build is never made the loader's own copy:
 until signatures exist, the loader's copy changes only by `install.sh` or `fleetd install`.
+
+### Audio mitigation switch
+
+The macOS daemon's audio daemon mitigation (see [docs/audio.md](docs/audio.md)) is on by default.
+Root switches it off with a file beside the development mode file:
+
+```sh
+sudo install -m 0644 -o root -g root /dev/null /etc/fleetd/audio-mitigation-off   # off
+sudo rm /etc/fleetd/audio-mitigation-off                                          # on
+```
+
+Any entry at that path switches it off, even one that would fail the development mode file's
+checks, and a stop the daemon holds is resumed within 10 seconds. The daemon never writes it.
 
 ## Releases
 

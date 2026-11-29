@@ -27,7 +27,7 @@ import (
 )
 
 // Manifest names one build of fleetd for one platform. A signature over it will be checked once
-// signed builds exist; until then only development mode takes a manifest (see Verify and
+// signed builds exist; until then only development mode takes a manifest (see checkClaims and
 // verifySignature).
 type Manifest struct {
 	Platform  string `json:"platform"` // GOOS/GOARCH, such as "linux/amd64"
@@ -98,7 +98,7 @@ func ParseRequest(b []byte) (Request, error) {
 	return r, nil
 }
 
-// check checks the form of each field; Verify checks what they say.
+// check checks the form of each field; checkClaims checks what they say.
 func (m Manifest) check() error {
 	goos, arch, ok := strings.Cut(m.Platform, "/")
 	switch {
@@ -121,11 +121,12 @@ func (m Manifest) check() error {
 	return nil
 }
 
-// Verify checks what a manifest says, all but its signature: it is for this platform, not expired
-// and not the reserved rollback. The signature is checked after it, on its own (verifySignature),
-// and only development mode, which the updater reads itself from root's development mode file and
-// never from the request, lets a manifest through without one.
-func Verify(m Manifest, platform string, now time.Time) error {
+// checkClaims checks what a manifest says, all but its signature: it is for this platform, not
+// expired and not the reserved rollback. It does not check the signature, so it is not a
+// verification on its own and is not exported: the signature is checked after it
+// (verifySignature), and only development mode, which the updater reads itself from root's
+// development mode file and never from the request, lets a manifest through without one.
+func checkClaims(m Manifest, platform string, now time.Time) error {
 	if err := m.check(); err != nil {
 		return err
 	}

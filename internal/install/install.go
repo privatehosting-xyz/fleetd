@@ -68,6 +68,9 @@ type Layout struct {
 	// DevelopmentFile, while root keeps it there, turns development mode on (see
 	// policy.DevelopmentMode). Install never writes it; uninstall removes it with PolicyDir.
 	DevelopmentFile string
+	// AudioOffFile, while anything is at that path, switches the macOS audio daemon mitigation
+	// off (see internal/audiomit). Install never writes it; uninstall removes it with PolicyDir.
+	AudioOffFile string
 }
 
 // Linux is the layout on Linux. The daemon runs as root so recipes can change the machine; the
@@ -93,9 +96,10 @@ var Darwin = Layout{
 	OldBinary: "/usr/local/libexec/fleetd/fleetd",
 	UpdateDir: loader.UpdateDir, OldUpdateDir: "/private/var/db/fleetd-update",
 	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
-	StateDir: "/var/db/fleetd",
-	LogDir:   "/var/log/fleetd",
-	Service:  "/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist", Label: "xyz.privatehosting.fleetd",
+	AudioOffFile: "/etc/fleetd/audio-mitigation-off",
+	StateDir:     "/var/db/fleetd",
+	LogDir:       "/var/log/fleetd",
+	Service:      "/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist", Label: "xyz.privatehosting.fleetd",
 	NewsysConf:  "/etc/newsyslog.d/fleetd.conf",
 	RecipeDirs:  []string{"/opt/fleet"},
 	LoaderLabel: loader.Label, LoaderService: loader.Plist, LoaderQueue: loader.Queue, LoaderCopies: loader.CopyDir,
@@ -160,6 +164,11 @@ type Options struct {
 	// Sandbox is the daemon's sandbox on Linux: "full" (the default) or "minimal". Only the
 	// full one lets the daemon apply recipes (see sandboxConf).
 	Sandbox string
+
+	// Uninstall only. ResumeAudio, on macOS, resumes the stops the audio daemon mitigation
+	// recorded, once the daemon's job is gone and before its state directory is: the daemon
+	// resumes them as it stops, but one killed first leaves only the record. nil skips it.
+	ResumeAudio func() error
 
 	// made are the directories this run made on the way to install's own (see parents).
 	made []string
@@ -823,6 +832,21 @@ func (o *Options) logFile(p, owner string) error {
 	return o.fchown(f, owner)
 }
 
+// resumeAudio runs ResumeAudio, or says it would.
+func (o *Options) resumeAudio() error {
+	if o.ResumeAudio == nil {
+		return nil
+	}
+	o.say("  resume the audio daemon if the daemon left it stopped (%s)", filepath.Join(o.Layout.StateDir, state.AudioFile))
+	if o.DryRun {
+		return nil
+	}
+	if err := o.ResumeAudio(); err != nil {
+		return fmt.Errorf("uninstall: resuming the audio daemon: %w; it stays stopped until it is sent SIGCONT or the Mac restarts", err)
+	}
+	return nil
+}
+
 // Uninstall stops and removes fleetd and everything it wrote, and on macOS the user _fleetd when an
 // older install made it (a marker in the policy directory says so). On Linux the account older
 // installs ran the daemon as is left in place, as is, everywhere, whatever recipes made (files
@@ -854,6 +878,7 @@ func Uninstall(ctx context.Context, o Options) error {
 		// loaded until the next boot, and their files stay; the loader's copies of them go.
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.Label}, MayFail: true})
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.LoaderLabel}, MayFail: true})
+		errs = append(errs, o.resumeAudio())
 		errs = append(errs, o.remove(l.Service), o.remove(l.LoaderService), o.remove(l.LoaderQueue), o.remove(l.LoaderCopies),
 			o.remove(l.ProgramDir), o.remove(l.UpdateDir), o.removeNoFollow(l.OldUpdateDir), o.remove(l.LogDir), o.remove(l.NewsysConf))
 	}

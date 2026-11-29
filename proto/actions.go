@@ -54,7 +54,28 @@ type Facts struct {
 	// MacMemory is the detailed memory reading of a Mac, in addition to Memory. Absent on Linux
 	// and from an older daemon.
 	MacMemory *MacMemory `json:"mac_memory,omitempty"`
-	Errors    []string   `json:"errors,omitempty"`
+	// AudioMitigation is the state of the macOS daemon's audio daemon mitigation (see
+	// docs/audio.md). Absent on Linux and from an older daemon.
+	AudioMitigation *AudioMitigation `json:"audio_mitigation,omitempty"`
+	Errors          []string         `json:"errors,omitempty"`
+}
+
+// AudioMitigation is the state of the audio daemon mitigation. State and the reasons are fixed
+// words, never error text.
+type AudioMitigation struct {
+	// Enabled is false while the switch file is there.
+	Enabled bool `json:"enabled"`
+	// Headless says whether no one is signed in at the screen; absent when it could not be read.
+	Headless *bool `json:"headless,omitempty"`
+	// State is "idle", "watching" or "stopped".
+	State string `json:"state"`
+	// Reason says why the mitigation is in State, when there is more to say.
+	Reason string `json:"reason,omitempty"`
+	// LastAction is the last "stop", "resume" or "forget", LastActionMS when it was taken (Unix
+	// milliseconds) and LastReason why. Absent before the first.
+	LastAction   string `json:"last_action,omitempty"`
+	LastActionMS int64  `json:"last_action_ms,omitempty"`
+	LastReason   string `json:"last_reason,omitempty"`
 }
 
 // Sandbox levels.

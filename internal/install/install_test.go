@@ -1442,3 +1442,51 @@ func TestResolveThroughAFile(t *testing.T) {
 		t.Fatalf("through a file: %v", err)
 	}
 }
+
+// TestUninstallResumesAudio: on macOS uninstall resumes what the audio mitigation stopped once
+// the daemon is booted out (so it cannot stop it again) and before the state directory, which
+// holds the record, is removed. A failure is reported and the rest is still removed.
+func TestUninstallResumesAudio(t *testing.T) {
+	h, o, out := setup(t, Darwin)
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	h.ran = nil
+	calls := 0
+	o.ResumeAudio = func() error {
+		calls++
+		got := h.commands()
+		if len(got) < 2 || got[0] != launchctl+" bootout system/"+Darwin.Label || got[1] != launchctl+" bootout system/"+Darwin.LoaderLabel {
+			t.Errorf("resumed before the bootouts: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(o.Root, Darwin.StateDir)); err != nil {
+			t.Errorf("state directory gone before the resume: %v", err)
+		}
+		return errors.New("SIGCONT refused")
+	}
+	err := Uninstall(context.Background(), o)
+	if calls != 1 || err == nil || !strings.Contains(err.Error(), "resuming the audio daemon") {
+		t.Fatalf("calls %d, err %v", calls, err)
+	}
+	if _, err := os.Lstat(filepath.Join(o.Root, Darwin.Service)); err == nil {
+		t.Error("a failed resume left the service behind")
+	}
+	if !strings.Contains(out.String(), "resume the audio daemon") {
+		t.Errorf("not said:\n%s", out)
+	}
+
+	// A dry run says it and does not call it.
+	h, o, out = setup(t, Darwin)
+	if err := Install(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	o.DryRun = true
+	o.ResumeAudio = func() error { t.Error("called in a dry run"); return nil }
+	if err := Uninstall(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "resume the audio daemon") {
+		t.Errorf("dry run did not say it:\n%s", out)
+	}
+	_ = h
+}

@@ -31,6 +31,10 @@ const (
 	ModelStaging = "models"
 	// UpdateFile is the daemon's record of the daemon.update it was last sent.
 	UpdateFile = "update.json"
+	// AudioFile records the stops the audio daemon mitigation made, and AudioLock is locked
+	// while it or a fleetd command reads and writes it.
+	AudioFile = "audio-stops.json"
+	AudioLock = "audio-stops.lock"
 )
 
 const maxFileBytes = 16 << 10
@@ -238,6 +242,22 @@ func (d Dir) ReadUpdateState() ([]byte, error) {
 
 // WriteUpdateState replaces the update record atomically.
 func (d Dir) WriteUpdateState(b []byte) error { return d.write(UpdateFile, b, 0o600) }
+
+// ReadAudioState returns the audio mitigation record, or nil when there is none yet. The
+// audiomit package owns its format.
+func (d Dir) ReadAudioState() ([]byte, error) {
+	b, err := d.read(AudioFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+// WriteAudioState replaces the audio mitigation record atomically and durably.
+func (d Dir) WriteAudioState(b []byte) error { return d.write(AudioFile, b, 0o600) }
+
+// AudioLockPath is the file locked while the audio mitigation record is read and written.
+func (d Dir) AudioLockPath() string { return filepath.Join(d.Path, AudioLock) }
 
 func (d Dir) writeState(e *Enrollment) error {
 	b, err := proto.Canonical(e)

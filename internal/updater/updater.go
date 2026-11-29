@@ -50,7 +50,7 @@ type Paths struct {
 	Programs        string // builds, current and SelfDir
 	Update          string // the pending marker, the state and the lock; mode 0700
 	Exchange        string // the daemon's side, in its state directory; mode 0700; "" for none
-	DevelopmentFile string // read by the updater itself (see Verify)
+	DevelopmentFile string // read by the updater itself (see checkClaims)
 	// Self is the directory of the update job's own copy, Program in it, when that is not SelfDir
 	// in Programs: on macOS, the loader's copy in its own directory. Mode 0700.
 	Self string
@@ -960,7 +960,7 @@ func (s *session) apply(ctx context.Context, r Request) error {
 	}
 	// Everything but the signature first, so a request is refused for the same reason in either
 	// mode; then the signature, which only development mode may go without.
-	if err := Verify(m, s.u.cfg.Platform, s.u.cfg.Now()); err != nil {
+	if err := checkClaims(m, s.u.cfg.Platform, s.u.cfg.Now()); err != nil {
 		return err
 	}
 	sigErr := s.u.sigCheck(m)

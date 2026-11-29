@@ -8,6 +8,7 @@
 //	fleetd fingerprint [--state DIR]
 //	fleetd snapshot
 //	fleetd apply-update
+//	fleetd audio-resume [--state DIR]
 //	fleetd version
 //
 // fleetd snapshot is run by the daemon itself, in a transient unit (see internal/snapshot); it
@@ -28,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -37,6 +39,7 @@ import (
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/agent"
+	"github.com/privatehosting-xyz/fleetd/internal/audiomit"
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/inference"
 	"github.com/privatehosting-xyz/fleetd/internal/install"
@@ -104,6 +107,10 @@ type env struct {
 	updateExchange string
 	selfPath       func() (string, error)
 	confirmDone    func(error)
+	// audioSys and audioSwitch replace the audio mitigation's view of the processes and its
+	// switch file. For tests.
+	audioSys    audiomit.System
+	audioSwitch func() (bool, error)
 }
 
 // loaderMissing is the facts error of a Mac whose install has no loader job.
@@ -242,6 +249,8 @@ func (e *env) main(ctx context.Context, args []string) int {
 		return e.loader(ctx, args[1:])
 	case "apply-update":
 		return e.applyUpdate(ctx, args[1:])
+	case "audio-resume":
+		return e.audioResume(args[1:])
 	case "version", "--version", "-v":
 		fmt.Fprintln(e.stdout, versionLine())
 		return exitOK
@@ -278,6 +287,7 @@ func (e *env) usage() {
   fleetd apply-update              (Linux: the update job, started by systemd, not by hand)
   fleetd enroll [--policy FILE] [--state DIR] < code
   fleetd fingerprint [--state DIR]
+  fleetd audio-resume [--state DIR] (macOS, root: resume the audio daemon the daemon stopped)
   fleetd version
 `)
 }
@@ -354,6 +364,10 @@ func (e *env) run(ctx context.Context, args []string) int {
 	// As root, every state file must be root's: one left by the daemon user of an older install
 	// is moved to root by fleetd install, not trusted here.
 	dir := state.Dir{Path: stateDir, SkipModeCheck: e.skipModeCheck, RootOwned: root && !e.skipOwnerCheck}
+	// The audio mitigation runs whatever happens to the enrollment, so that the record of a
+	// daemon killed while it held a stop is reconciled at once, and every return below resumes.
+	audioStatus, stopAudio := e.startAudio(ctx, log, dir, root)
+	defer stopAudio()
 	key, enr, err := dir.Load()
 	if errors.Is(err, state.ErrRemoved) {
 		// Exit 0 so the service manager does not start it again.
@@ -410,6 +424,10 @@ func (e *env) run(ctx context.Context, args []string) int {
 			// record and never acts on it.
 			f.Class = enr.Class
 			f.DevelopmentMode = development()
+			if audioStatus != nil {
+				st := audioStatus()
+				f.AudioMitigation = &st
+			}
 			if why != "" {
 				// Why the full sandbox is not in force, as a fixed word: sandbox_processes and so on.
 				f.Errors = append(f.Errors, "sandbox_"+why)
@@ -796,6 +814,9 @@ func (e *env) uninstall(ctx context.Context, args []string) int {
 	}
 	if e.installOpts != nil {
 		e.installOpts(&o)
+	}
+	if e.goos == "darwin" && o.ResumeAudio == nil {
+		o.ResumeAudio = e.audioUninstall(filepath.Join(o.Root, o.Layout.StateDir))
 	}
 	if err := install.Uninstall(ctx, o); err != nil {
 		return e.fail(exitFail, "%v", err)

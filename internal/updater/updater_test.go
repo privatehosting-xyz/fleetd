@@ -831,24 +831,24 @@ func TestKillDuringFirstInstall(t *testing.T) {
 		buildA)
 }
 
-func TestVerify(t *testing.T) {
+func TestCheckClaims(t *testing.T) {
 	now := time.Now()
 	m := manifestFor(buildA, 1, now)
-	if err := Verify(m, testPlatform, now); err != nil {
+	if err := checkClaims(m, testPlatform, now); err != nil {
 		t.Fatalf("a good manifest: %v", err)
 	}
-	if err := Verify(m, "plan9/mips", now); !errors.Is(err, WrongPlatform) {
+	if err := checkClaims(m, "plan9/mips", now); !errors.Is(err, WrongPlatform) {
 		t.Fatalf("another platform: %v", err)
 	}
-	if err := Verify(m, testPlatform, now.Add(time.Hour)); !errors.Is(err, Expired) {
+	if err := checkClaims(m, testPlatform, now.Add(time.Hour)); !errors.Is(err, Expired) {
 		t.Fatalf("expired: %v", err)
 	}
 	r := m
 	r.Rollback = true
-	if err := Verify(r, testPlatform, now); !errors.Is(err, RollbackUnsupported) {
+	if err := checkClaims(r, testPlatform, now); !errors.Is(err, RollbackUnsupported) {
 		t.Fatalf("rollback: %v", err)
 	}
-	// The signature is not Verify's: verifySignature refuses every manifest, signed or not, until
+	// The signature is not checkClaims': verifySignature refuses every manifest, signed or not, until
 	// signed builds exist.
 	if err := verifySignature(m); !errors.Is(err, Unsigned) {
 		t.Fatalf("unsigned: %v", err)

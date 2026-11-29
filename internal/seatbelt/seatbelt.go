@@ -70,7 +70,10 @@ var Queues = []string{
 // and at queues, /etc/crontab, and the periodic scripts and their configuration; and what has
 // code or a rule take effect as soon as a person or a root process next signs in or starts a
 // shell: the SSH server's configuration, PAM's, the shells' system startup files, sudo's rules,
-// and the authorization and security agent plugins.
+// the authorization and security agent plugins and the authorization database (auth.db, with
+// its SQLite journal files), and the system PATH: its list (/etc/paths and paths.d) and
+// /usr/local/bin, the one directory on it outside the sealed system volume. Other routes stay
+// open; the README lists them.
 var WriteDenied = twins(
 	"/private/etc/fleetd",
 	"/private/etc/crontab",
@@ -89,6 +92,12 @@ var WriteDenied = twins(
 	"/private/etc/sudoers",
 	"/private/etc/sudoers.d",
 	"/Library/Security/SecurityAgentPlugins",
+	"/private/var/db/auth.db",
+	"/private/var/db/auth.db-wal",
+	"/private/var/db/auth.db-shm",
+	"/private/etc/paths",
+	"/private/etc/paths.d",
+	"/usr/local/bin",
 )
 
 // Ancestors are the directories above the WriteDenied paths and the Queues. Both profiles deny
@@ -99,8 +108,11 @@ var Ancestors = twins(
 	"/private/etc",
 	"/private/etc/defaults",
 	"/private/var",
+	"/private/var/db",
 	"/Library",
 	"/Library/Security",
+	"/usr",
+	"/usr/local",
 )
 
 // twins names each path under / and again under /System/Volumes/Data, the data volume's own

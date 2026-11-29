@@ -1,7 +1,8 @@
 # Mac memory facts
 
 On a Mac the facts carry a `mac_memory` object next to `memory`, so Fleet can tell how much room a
-model has. It is read-only measurement: nothing is tuned, signalled or changed. Linux and an older
+model has. It is read-only measurement: nothing is tuned, signalled or changed. (The audio daemon
+mitigation, which does signal one process, is separate; see [audio.md](audio.md).) Linux and an older
 daemon send no `mac_memory`, and an older Fleet ignores it.
 
 ## What is read
