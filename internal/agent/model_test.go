@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	models "github.com/privatehosting-xyz/fleetd/internal/model"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
@@ -61,8 +62,15 @@ func modelEngine(t *testing.T, supported bool) *models.Engine {
 	})
 }
 
+// slowHeartbeat gives the session a 1 s heartbeat: the rig's 30 ms one ends a session after a
+// 90 ms stall, which a loaded runner under the race detector can take.
+func slowHeartbeat(r *rig) {
+	r.cfg.MinHeartbeat, r.cfg.MaxHeartbeat = time.Second, time.Second
+}
+
 func TestModelActions(t *testing.T) {
 	r := newRig(t)
+	slowHeartbeat(r)
 	r.cfg.Models = modelEngine(t, true)
 	r.start()
 	s := r.session()
@@ -89,6 +97,7 @@ func TestModelActions(t *testing.T) {
 
 func TestModelActionsNotAdvertised(t *testing.T) {
 	r := newRig(t)
+	slowHeartbeat(r)
 	r.cfg.Models = modelEngine(t, false)
 	r.start()
 	s := r.session()
