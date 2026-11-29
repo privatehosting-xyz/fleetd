@@ -163,13 +163,14 @@ func refuse(code, word string) *proto.ResultError {
 	return &proto.ResultError{Code: code, Message: word}
 }
 
-// Decode decodes and checks the args of an inference.chat command, without any I/O.
-func Decode(raw json.RawMessage) (proto.InferenceChatArgs, *proto.ResultError) {
+// Decode decodes and checks the args of an inference.chat command of the given version, without
+// any I/O. Version 1 does not have think, so a command of version 1 that sets it is bad_args.
+func Decode(raw json.RawMessage, version int) (proto.InferenceChatArgs, *proto.ResultError) {
 	var a proto.InferenceChatArgs
 	if t := bytes.TrimSpace(raw); len(t) == 0 || string(t) == "null" {
 		return a, refuse(proto.ErrCodeBadArgs, proto.InferenceMissingArgs)
 	}
-	if proto.UnmarshalStrict(raw, &a) != nil {
+	if proto.UnmarshalStrict(raw, &a) != nil || (version < 2 && a.Think) {
 		return a, refuse(proto.ErrCodeBadArgs, proto.InferenceBadArgs)
 	}
 	if w := a.Check(); w != "" {
@@ -374,8 +375,9 @@ type upstreamRequest struct {
 	KeepAlive string            `json:"keep_alive"`
 	Options   upstreamOptions   `json:"options"`
 	// Think is false to ask a reasoning model not to reason, so that the token limit goes to the
-	// answer. Ollama accepts it for every model; it is left out of the one retry made for another
-	// or older server that rejects the request with a 400 that names it.
+	// answer, or true when the chat asked for reasoning. Ollama accepts false for every model; it
+	// is left out of the last retry made for another or older server that rejects the request with
+	// a 400 that names it.
 	Think *bool `json:"think,omitempty"`
 }
 
@@ -395,7 +397,8 @@ type upstreamOptions struct {
 type upstreamChunk struct {
 	Message *struct {
 		Content string `json:"content"`
-		// Thinking is the model's reasoning text. It is only noticed, never passed on.
+		// Thinking is the model's reasoning text. It is passed on only when the chat asked to think
+		// and the model server accepted that; otherwise it is only noticed.
 		Thinking string `json:"thinking"`
 	} `json:"message"`
 	Done               bool   `json:"done"`
@@ -409,7 +412,21 @@ type upstreamChunk struct {
 	EvalDuration       int64  `json:"eval_duration"`
 }
 
-func (j *Job) body(noThink bool) ([]byte, error) {
+// thinkMode is how a request sets think: on and off send the field, omit leaves it out.
+type thinkMode int
+
+const (
+	thinkOn thinkMode = iota
+	thinkOff
+	thinkOmit
+)
+
+const (
+	thinkOpen  = "<think>"
+	thinkClose = "</think>"
+)
+
+func (j *Job) body(mode thinkMode) ([]byte, error) {
 	a := j.args
 	req := upstreamRequest{
 		Model:     j.model,
@@ -423,7 +440,11 @@ func (j *Job) body(noThink bool) ([]byte, error) {
 	if req.Options.NumCtx == 0 {
 		req.Options.NumCtx = proto.DefaultChatContext
 	}
-	if noThink {
+	switch mode {
+	case thinkOn:
+		t := true
+		req.Think = &t
+	case thinkOff:
 		f := false
 		req.Think = &f
 	}
@@ -454,11 +475,18 @@ func (j *Job) Run(emit func(text string) error) Outcome {
 	e.mu.Unlock()
 	out := Outcome{Started: j.start}
 	ctx := j.ctx
-	stop, errCode := j.stream(ctx, emit, &out, true)
-	if errCode == errRetryWithoutThink {
-		// Another or older server refused the request with a 400 that names think (Ollama itself
-		// accepts the field for every model); nothing was emitted, so ask once more without it.
-		stop, errCode = j.stream(ctx, emit, &out, false)
+	mode := thinkOff
+	if j.args.Think {
+		mode = thinkOn
+	}
+	stop, errCode := j.stream(ctx, emit, &out, mode)
+	for errCode == errRetryWithoutThink && mode != thinkOmit {
+		// The server refused the request with a 400 that names think (a model that does not
+		// support thinking, or another or older server); nothing was emitted, so ask again with
+		// less: a chat that asked to think is asked once more with think false (no reasoning), and
+		// a request with think false is asked once more without the field.
+		mode++
+		stop, errCode = j.stream(ctx, emit, &out, mode)
 	}
 	if errCode != "" {
 		// The cause says why the context ended; it wins over what the read saw as a result.
@@ -487,8 +515,8 @@ func (j *Job) Run(emit func(text string) error) Outcome {
 // body mentions think.
 const errRetryWithoutThink = "retry_without_think"
 
-func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome, noThink bool) (stop, errCode string) {
-	body, err := j.body(noThink)
+func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome, mode thinkMode) (stop, errCode string) {
+	body, err := j.body(mode)
 	if err != nil {
 		return "", proto.InferenceErrFailed
 	}
@@ -502,7 +530,7 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 		return "", proto.InferenceErrUnreachable
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest && noThink {
+	if resp.StatusCode == http.StatusBadRequest && mode != thinkOmit {
 		// Only a 400 that names think is a reason to ask again; any other is the answer.
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		if strings.Contains(strings.ToLower(string(b)), "think") {
@@ -516,7 +544,46 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 4096), MaxLineBytes)
 	var total int
-	thought, answered := false, false
+	thought, answered, open := false, false, false
+	// failed is set when emit refused text; the chat is then over and nothing more is sent.
+	failed := false
+	put := func(text string) bool {
+		if err := emit(text); err != nil {
+			j.cancel(err)
+			failed = true
+			return false
+		}
+		total += len(text)
+		return true
+	}
+	// send passes text on, up to limit bytes of the reply in all; capped is true when text was cut.
+	send := func(text string, limit int) (capped, ok bool) {
+		if total+len(text) > limit {
+			text = cutUTF8(text, limit-total)
+			capped = true
+		}
+		if text != "" && !put(text) {
+			return false, false
+		}
+		return capped, true
+	}
+	// closeThink ends the reasoning block, if one is open. Its room is kept back from the
+	// reasoning text, so the block always closes within the limit.
+	closeThink := func() bool {
+		if !open {
+			return true
+		}
+		open = false
+		return put(thinkClose)
+	}
+	// However the stream ends (a read error, a line too long, no final line, a cancellation or
+	// any other failure), an open block is closed, so the reply never ends inside one. If the
+	// chat is already over for the connection this send fails and is not reported.
+	defer func() {
+		if !failed {
+			closeThink()
+		}
+	}()
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -531,23 +598,43 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 		}
 		if c.Message != nil && c.Message.Thinking != "" {
 			thought = true
+			if mode == thinkOn {
+				if !open {
+					if total+len(thinkOpen)+len(thinkClose) >= proto.MaxChatOutputBytes {
+						return proto.InferenceStopOutputCap, ""
+					}
+					if !put(thinkOpen) {
+						return "", proto.InferenceErrFailed
+					}
+					open = true
+				}
+				capped, ok := send(c.Message.Thinking, proto.MaxChatOutputBytes-len(thinkClose))
+				if !ok {
+					return "", proto.InferenceErrFailed
+				}
+				if capped {
+					if !closeThink() {
+						return "", proto.InferenceErrFailed
+					}
+					return proto.InferenceStopOutputCap, ""
+				}
+			}
 		}
 		if c.Message != nil && c.Message.Content != "" {
 			piece := c.Message.Content
+			limit := proto.MaxChatOutputBytes
 			if strings.TrimSpace(piece) != "" {
 				answered = true
-			}
-			capped := false
-			if total+len(piece) > proto.MaxChatOutputBytes {
-				piece = cutUTF8(piece, proto.MaxChatOutputBytes-total)
-				capped = true
-			}
-			if piece != "" {
-				if err := emit(piece); err != nil {
-					j.cancel(err)
+				if !closeThink() {
 					return "", proto.InferenceErrFailed
 				}
-				total += len(piece)
+			} else if open {
+				// Whitespace between reasoning pieces does not end the block.
+				limit -= len(thinkClose)
+			}
+			capped, ok := send(piece, limit)
+			if !ok {
+				return "", proto.InferenceErrFailed
 			}
 			if capped {
 				return proto.InferenceStopOutputCap, ""
@@ -560,8 +647,11 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 			}
 			out.PromptTokens, out.OutputTokens = c.PromptEvalCount, c.EvalCount
 			out.LoadNS, out.PromptNS, out.GenerateNS, out.TotalNS = c.LoadDuration, c.PromptEvalDuration, c.EvalDuration, c.TotalDuration
-			if !answered && thought && (c.DoneReason == "stop" || c.DoneReason == "length" || c.DoneReason == "") {
-				// Only reasoning came back; its text is not passed on.
+			if !closeThink() {
+				return "", proto.InferenceErrFailed
+			}
+			if !answered && thought && mode != thinkOn && (c.DoneReason == "stop" || c.DoneReason == "length" || c.DoneReason == "") {
+				// Only reasoning came back, and it was not asked for, so its text is not passed on.
 				return proto.InferenceStopEmptyAnswer, ""
 			}
 			switch c.DoneReason {

@@ -93,7 +93,7 @@ func TestInferenceChatArgsCheck(t *testing.T) {
 func TestInferenceChatArgsStrict(t *testing.T) {
 	// Fields the model server would act on are not part of the args at all.
 	for _, extra := range []string{`"images":[]`, `"tools":[]`, `"format":"json"`, `"template":"x"`,
-		`"raw":true`, `"think":true`, `"system":"x"`, `"options":{}`, `"stream":false`, `"keep_alive":-1`} {
+		`"raw":true`, `"system":"x"`, `"options":{}`, `"stream":false`, `"keep_alive":-1`} {
 		raw := `{"model":"llama3","messages":[{"role":"user","content":"hi"}],` + extra + `}`
 		var a InferenceChatArgs
 		if UnmarshalStrict([]byte(raw), &a) == nil {
@@ -204,5 +204,16 @@ func TestInferenceDoneFixedSets(t *testing.T) {
 		if _, err := SignInferenceDone(k, d); err != nil {
 			t.Errorf("%s: %v", e, err)
 		}
+	}
+}
+
+func TestInferenceChatArgsThink(t *testing.T) {
+	var a InferenceChatArgs
+	if err := UnmarshalStrict([]byte(`{"model":"llama3","messages":[{"role":"user","content":"hi"}],"think":true}`), &a); err != nil || !a.Think {
+		t.Fatalf("think true: %v %+v", err, a)
+	}
+	a = InferenceChatArgs{}
+	if err := UnmarshalStrict([]byte(`{"model":"llama3","messages":[{"role":"user","content":"hi"}]}`), &a); err != nil || a.Think {
+		t.Fatalf("think absent: %v %+v", err, a)
 	}
 }

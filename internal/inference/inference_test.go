@@ -555,12 +555,12 @@ func TestDecode(t *testing.T) {
 		`{"model":"llama3","model":"x","messages":[{"role":"user","content":"x"}]}`:      proto.InferenceBadArgs,
 		`{"model":"llama3","messages":[{"role":"user","content":"x"}],"max_tokens":1.5}`: proto.InferenceBadArgs,
 	} {
-		_, rerr := Decode(json.RawMessage(raw))
+		_, rerr := Decode(json.RawMessage(raw), 1)
 		if rerr == nil || rerr.Code != proto.ErrCodeBadArgs || rerr.Message != want {
 			t.Errorf("%s: %+v, want %s", raw, rerr, want)
 		}
 	}
-	if _, rerr := Decode(json.RawMessage(`{"model":"llama3","messages":[{"role":"user","content":"x"}],"timeout_ms":5000}`)); rerr != nil {
+	if _, rerr := Decode(json.RawMessage(`{"model":"llama3","messages":[{"role":"user","content":"x"}],"timeout_ms":5000}`), 1); rerr != nil {
 		t.Errorf("good args: %+v", rerr)
 	}
 }
@@ -762,4 +762,214 @@ func TestWhitespaceAfterReasoningIsEmpty(t *testing.T) {
 	if text != "\n\n" || out.Stop != proto.InferenceStopEmptyAnswer {
 		t.Fatalf("got %q %+v", text, out)
 	}
+}
+
+func thinkArgs() proto.InferenceChatArgs {
+	a := args("llama3")
+	a.Think = true
+	return a
+}
+
+func TestThinkOnPassedOn(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("hmm "), thinkPiece("well"), piece("yes"), doneLine))
+	text, out := f.run(t, thinkArgs())
+	if text != "<think>hmm well</think>yes" || out.Stop != proto.InferenceStopStop || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.Contains(string(f.body), `"think":true`) {
+		t.Errorf("body %s", f.body)
+	}
+}
+
+func TestThinkOnOnlyReasoningIsNotEmptyAnswer(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("hmm"),
+		`{"done":true,"done_reason":"length","eval_count":64,"eval_duration":500}`))
+	text, out := f.run(t, thinkArgs())
+	if text != "<think>hmm</think>" || out.Stop != proto.InferenceStopLength || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+}
+
+func TestThinkOnNoReasoningSendsPlainText(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(piece("yes"), doneLine))
+	text, out := f.run(t, thinkArgs())
+	if text != "yes" || out.Stop != proto.InferenceStopStop {
+		t.Fatalf("got %q %+v", text, out)
+	}
+}
+
+func TestThinkRejectedFallsBackToOff(t *testing.T) {
+	f := newFake(t)
+	var bodies []string
+	f.chat.Store(handler(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		bodies = append(bodies, string(f.body))
+		n := len(bodies)
+		f.mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"\"llama3:latest\" does not support thinking"}`)
+			return
+		}
+		lines(thinkPiece("ignored"), piece("ok"), doneLine)(w, r)
+	}))
+	text, out := f.run(t, thinkArgs())
+	if text != "ok" || out.Stop != proto.InferenceStopStop || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(bodies) != 2 || !strings.Contains(bodies[0], `"think":true`) || !strings.Contains(bodies[1], `"think":false`) {
+		t.Fatalf("bodies %q", bodies)
+	}
+}
+
+func TestThinkCountsAgainstCap(t *testing.T) {
+	f := newFake(t)
+	chunk := strings.Repeat("€", 1000)
+	var ls []string
+	for n := 0; n <= proto.MaxChatOutputBytes; n += len(chunk) {
+		ls = append(ls, thinkPiece(chunk))
+	}
+	ls = append(ls, piece("never"), doneLine)
+	f.chat.Store(lines(ls...))
+	text, out := f.run(t, thinkArgs())
+	if out.Stop != proto.InferenceStopOutputCap || out.Error != "" {
+		t.Fatalf("outcome %+v", out)
+	}
+	if len(text) > proto.MaxChatOutputBytes || !strings.HasSuffix(text, "</think>") || !utf8.ValidString(text) || strings.Contains(text, "never") {
+		t.Fatalf("%d bytes, tail %q", len(text), text[len(text)-20:])
+	}
+}
+
+func TestDecodeThinkNeedsVersion2(t *testing.T) {
+	raw := json.RawMessage(`{"model":"llama3","messages":[{"role":"user","content":"x"}],"think":true}`)
+	if _, rerr := Decode(raw, 1); rerr == nil || rerr.Message != proto.InferenceBadArgs {
+		t.Fatalf("v1: %+v", rerr)
+	}
+	if a, rerr := Decode(raw, 2); rerr != nil || !a.Think {
+		t.Fatalf("v2: %+v %+v", a, rerr)
+	}
+	if _, rerr := Decode(json.RawMessage(`{"model":"llama3","messages":[{"role":"user","content":"x"}]}`), 2); rerr != nil {
+		t.Fatalf("v2 without think: %+v", rerr)
+	}
+}
+
+func TestThreeStepRetry(t *testing.T) {
+	f := newFake(t)
+	var bodies []string
+	f.chat.Store(handler(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		bodies = append(bodies, string(f.body))
+		n := len(bodies)
+		f.mu.Unlock()
+		if n <= 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"think is not supported"}`)
+			return
+		}
+		lines(piece("ok"), doneLine)(w, r)
+	}))
+	text, out := f.run(t, thinkArgs())
+	if text != "ok" || out.Stop != proto.InferenceStopStop || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(bodies) != 3 || !strings.Contains(bodies[0], `"think":true`) || !strings.Contains(bodies[1], `"think":false`) || strings.Contains(bodies[2], "think") {
+		t.Fatalf("bodies %q", bodies)
+	}
+}
+
+func TestThreeStepRetryStops(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(handler(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":"think"}`)
+	}))
+	_, out := f.run(t, thinkArgs())
+	if out.Error != proto.InferenceErrStatus || f.chatHits.Load() != 3 {
+		t.Fatalf("%+v hits %d", out, f.chatHits.Load())
+	}
+}
+
+func TestThinkCapOnOpeningTag(t *testing.T) {
+	room := len(thinkOpen) + len(thinkClose)
+	// No room for the tags: no block is opened.
+	f := newFake(t)
+	f.chat.Store(lines(append(fill(proto.MaxChatOutputBytes-room), thinkPiece("x"), doneLine)...))
+	text, out := f.run(t, thinkArgs())
+	if out.Stop != proto.InferenceStopOutputCap || len(text) != proto.MaxChatOutputBytes-room || strings.Contains(text, "<think>") {
+		t.Fatalf("%d bytes %+v", len(text), out)
+	}
+	// Room for the tags and one byte: the block opens, holds it and closes, within the limit.
+	f = newFake(t)
+	f.chat.Store(lines(append(fill(proto.MaxChatOutputBytes-room-1), thinkPiece("xyz"), doneLine)...))
+	text, out = f.run(t, thinkArgs())
+	if out.Stop != proto.InferenceStopOutputCap || len(text) != proto.MaxChatOutputBytes || !strings.HasSuffix(text, "<think>x</think>") {
+		t.Fatalf("%d bytes %q %+v", len(text), text[len(text)-20:], out)
+	}
+}
+
+func TestThinkClosedOnBrokenStream(t *testing.T) {
+	for name, tail := range map[string][]string{
+		"no final line": {},
+		"bad line":      {"not json"},
+		"upstream":      {`{"error":"boom"}`},
+	} {
+		f := newFake(t)
+		f.chat.Store(lines(append([]string{thinkPiece("hmm")}, tail...)...))
+		text, out := f.run(t, thinkArgs())
+		if out.Error == "" || text != "<think>hmm</think>" {
+			t.Errorf("%s: %q %+v", name, text, out)
+		}
+	}
+}
+
+func TestThinkClosedOnCancel(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(handler(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, thinkPiece("hmm")+"\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	j := f.reserve(t, thinkArgs())
+	defer j.Release()
+	if rerr := j.CheckModel(); rerr != nil {
+		t.Fatal(rerr)
+	}
+	var got strings.Builder
+	out := j.Run(func(s string) error {
+		got.WriteString(s)
+		if got.String() == "<think>hmm" {
+			j.Cancel(ErrCancelled)
+		}
+		return nil
+	})
+	if out.Error != proto.InferenceErrCancelled || got.String() != "<think>hmm</think>" {
+		t.Fatalf("%q %+v", got.String(), out)
+	}
+}
+
+func TestThinkWhitespaceKeepsBlockOpen(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("a"), piece("\n"), thinkPiece("b"), piece("yes"), thinkPiece("late"), doneLine))
+	text, out := f.run(t, thinkArgs())
+	if text != "<think>a\nb</think>yes<think>late</think>" || out.Stop != proto.InferenceStopStop {
+		t.Fatalf("%q %+v", text, out)
+	}
+}
+
+// fill is n bytes of answer text, in pieces small enough for one line each.
+func fill(n int) []string {
+	var ls []string
+	for ; n > 0; n -= 1000 {
+		ls = append(ls, piece(strings.Repeat("a", min(n, 1000))))
+	}
+	return ls
 }
