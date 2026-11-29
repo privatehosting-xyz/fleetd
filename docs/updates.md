@@ -1,9 +1,10 @@
 # Updates
 
 fleetd replaces its own binary through one package, `internal/updater`. `fleetd install` uses it
-to put a build in place, and on Linux the update job (`fleetd apply-update`, run by systemd)
-uses it to carry out an update the daemon asks for, and to put the previous build back when the
-new one does not come up.
+to put a build in place, and the update job uses it to carry out an update the daemon asks for,
+and to put the previous build back when the new one does not come up. On Linux the update job is
+`fleetd apply-update`, run by systemd; on macOS it is the loader job (`fleetd loader`, run by
+launchd), which the daemon asks with the `update` operation.
 
 Nothing in fleetd asks for an update yet: the daemon does not download builds and Fleet sends no
 update action. Until signed builds exist, the update job takes a request only in development mode
@@ -18,6 +19,7 @@ The program directory (`/usr/lib/fleetd` on Linux, `/usr/local/libexec/fleetd` o
 | `builds/<sha256>/fleetd` | one directory per build, named by the binary's SHA-256; `builds` is root's, 0700 |
 | `current` | a symbolic link to `builds/<sha256>`, the build the service manager runs |
 | `updater/fleetd` | Linux: the update job's own copy, the last build that came up (0700) |
+| `/private/var/root/.fleetd-loader/fleetd` | macOS, outside the program directory: the loader's own copy, the last build that came up (0500, in a directory of root's at 0700) |
 | `sys` | Linux: the empty `/sys` skeleton of the sandbox |
 
 The unit runs `/usr/lib/fleetd/current/fleetd` and the plist `/usr/local/libexec/fleetd/current/fleetd`.
@@ -29,13 +31,16 @@ committed or rolled back only the build `current` then names is kept (a rolled-b
 removed). A run killed at any of these steps leaves a build that the next run removes, so a
 daemon that keeps asking for builds that fail cannot fill the disk with them.
 
-The update directory (`/var/lib/fleetd-update` on Linux, `/var/db/fleetd-update` on macOS, root's,
-0700) holds the updater's own state: the marker of an update in progress, the last committed
-sequence and the builds that were rolled back, and the lock every run and `fleetd install` take.
-The daemon's sandbox on Linux does not have it.
+The update directory (`/var/lib/fleetd-update` on Linux, `/private/var/root/.fleetd-update` on
+macOS, root's, 0700) holds the updater's own state: the marker of an update in progress, the last
+committed sequence and the builds that were rolled back, and the lock every run and `fleetd
+install` take. The daemon's sandbox does not have it: on Linux it is outside the paths the daemon
+may write, and on macOS it is in root's home folder, which the daemon's profile denies. Older
+macOS installs kept it at `/var/db/fleetd-update`, where the daemon could write; install and
+upgrade remove that directory and do not carry over what is in it.
 
-The exchange directory, `update` in the daemon's state directory (`/var/lib/fleetd/update`, Linux
-only), is the one place the daemon and the update job share:
+The exchange directory, `update` in the daemon's state directory (`/var/lib/fleetd/update` on
+Linux, `/var/db/fleetd/update` on macOS), is the one place the daemon and the update job share:
 
 | Name | Written by | What it is |
 |---|---|---|
@@ -55,7 +60,9 @@ only), is the one place the daemon and the update job share:
   directory itself is not named: systemd follows links in those paths, and the daemon could
   replace the exchange with a link to widen what the job may write. The state directory is
   root's and sits in a directory the daemon cannot write, and the job opens the exchange inside
-  it without following a link. It reaches systemd through
+  it without following a link. So the job may write all of the daemon's state directory (the
+  machine key and enrollment among it), not only the exchange; only the updater's own code,
+  which opens nothing there but the exchange, keeps it to that. It reaches systemd through
   its private socket to restart the daemon. Its sandbox drop-in is
   `fleetd-update.service.d/zzzz-fleetd-sandbox.conf`, which resets every setting first, as the
   daemon's does.
@@ -89,9 +96,13 @@ Each run, under the lock:
    the copy in the root-only build directory, not the file the daemon can still change. The job
    then writes the marker, points `current` at the new build, restarts the daemon and writes
    `pending` as the result. A request that is refused gets `refused` and a fixed reason word,
-   never text from the request. If pointing `current` or restarting the daemon fails once the
-   marker is written, the result is `pending` with the reason `unfinished` or `restart_failed`,
-   not a refusal: the update is in progress, and the next run restarts the daemon or rolls back.
+   never text from the request. If pointing `current` fails once the marker is written and
+   `current` still names the old build, the result is `interrupted` with the reason `unfinished`:
+   the daemon still runs the old build and is not restarted, the marker is cleared, and the same
+   request may be sent again. If `current` already names the new build (the link was renamed but
+   the directory not synced), or restarting the daemon fails, the result is `pending` with the
+   reason `unfinished` or `restart_failed`, not a refusal: the update is in progress, and the next
+   run restarts the daemon or rolls back.
 
 Writing the result is best effort. A result the job cannot write (the exchange full, or a
 directory in its place) does not stop a commit or rollback from finishing; the run reports the
@@ -101,17 +112,49 @@ The process may be killed at any instant: the marker is written before `current`
 every run first finishes or undoes what the marker says.
 
 The daemon, once its first session with Fleet is up, writes `confirmed` with the SHA-256 of the
-binary it runs (`/proc/self/exe`).
+binary it runs: `/proc/self/exe` on Linux, and on macOS the path it was started by with every link
+in it resolved at start, so the build it hashes is the one `current` named then.
+
+## The update job (macOS)
+
+The daemon runs under a Seatbelt profile and cannot replace its own build safely, so on macOS the
+loader job is the update job. The daemon leaves the request and the staged binary in the
+exchange and writes the request `{"op":"update"}` to the loader's queue (see The loader job in the
+README). The update operation takes no unit and nothing else: any other field, a unit, or a
+second object is refused with `bad_request`, and a loader built without an updater answers
+`no_updater`. The loader then runs the same updater as the Linux job, step for step and with the
+same checks, development mode rule and outcomes, with these differences:
+
+- **Paths.** The loader uses the real paths, without the links `/var` and `/etc` are on macOS:
+  `/usr/local/libexec/fleetd`, `/private/var/root/.fleetd-update`, the exchange
+  `/private/var/db/fleetd/update` and the development mode file
+  `/private/etc/fleetd/development-mode`. It opens each of these directories from `/` one name at
+  a time, refusing a link or anything but a directory at every name, then checks the last one is
+  root's and of its mode. A link the daemon puts in place of the exchange, or of any directory
+  above it, is refused, not followed.
+- **Its own copy.** The loader runs `/private/var/root/.fleetd-loader/fleetd`, where the daemon
+  cannot write. That copy is replaced, at mode 0500, only when an update is committed, so only by
+  a build that came up and confirmed, and checked against the build's hash first.
+- **Restart.** The loader restarts the daemon with `launchctl kickstart -k
+  system/xyz.privatehosting.fleetd`.
+- **Rollback.** launchd has no "failed" state like systemd's: it restarts a daemon that exits
+  whatever happens. A build that does not come up is rolled back at the deadline only.
+- **Deadline.** The loader's plist has `RunAtLoad` and `StartInterval` 60, so launchd starts it
+  at boot and at least once a minute as well as when the queue has a request. Each start, before
+  it answers any request, it commits or rolls back a pending update and removes a confirmation
+  that is not the pending build's own, then exits once the queue is empty.
 
 ## fleetd install
 
 Install puts its binary in through the same package, under the same lock. A person installing a
 build takes over from any pending update, whose marker it clears, and the build is no longer
-refused. Install also replaces the update job's own copy with the build it installs. An older install, whose binary sat at `/usr/lib/fleetd/fleetd` or
+refused. Install also replaces the update job's own copy with the build it installs (on macOS,
+the loader's copy). An older install, whose binary sat at `/usr/lib/fleetd/fleetd` or
 `/usr/local/libexec/fleetd/fleetd`, gets the build layout on upgrade; the old binary is removed
 only once systemd or launchd runs the unit or plist that names `current`, so an upgrade that
 fails before then leaves the old daemon its binary, and running install again finishes it.
-Uninstall stops and removes the update units, the program directory and the update directory.
+Uninstall stops and removes the update units (on macOS the loader job and its copy), the
+program directory and the update directory.
 
 ## Limits
 
@@ -139,8 +182,16 @@ Uninstall stops and removes the update units, the program directory and the upda
   trigger limit and stops; it stays stopped until it is restarted or the machine reboots. The
   timer still runs the job every minute, so pending updates still commit or roll back. Files the
   daemon puts there can only make the job run more often.
-- macOS has no update job yet: install uses the build layout, but nothing carries out a request
-  or rolls back, and the daemon there is not kept from writing the program and update
-  directories by a sandbox of the job's own.
+- macOS is weaker than Linux. The daemon's profile is a denylist (see the README), and it keeps
+  the daemon out of the update directory and the loader's copy, but not out of the program
+  directory or `/etc/fleetd`. A compromised daemon can change the build in `current` directly,
+  without the updater, until the next update or install; and it can create
+  `/etc/fleetd/development-mode`, which the loader trusts as root's, so in development mode it
+  can have any build installed and committed, and so become the loader's own copy. Signed builds
+  close the second; the first is the posture the daemon's profile already has (it can rewrite
+  its own plist too).
+- On macOS the confirmation can come only from a daemon that reached Fleet; a build that never
+  does is rolled back at the deadline, within about a minute after it, by the loader's
+  `StartInterval` start. launchd may start the loader later than that while the machine sleeps.
 - The units and sandbox are checked by tests against the text install writes; how systemd runs
   them is not tested in CI.

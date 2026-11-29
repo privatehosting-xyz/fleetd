@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/cmdrun"
+	"github.com/privatehosting-xyz/fleetd/internal/updater"
 )
 
 // The bounds of the loader's work.
@@ -48,6 +49,9 @@ type Server struct {
 	Run   func(ctx context.Context, argv []string) ([]byte, int, error)
 	Log   *slog.Logger
 	Sleep func(time.Duration)
+	// Update runs the updater on the daemon's request (OpUpdate), and Check only moves a pending
+	// update on, each time the loader starts. nil refuses updates, and checks nothing.
+	Update, Check func(ctx context.Context) error
 	// at is called at each point a kill could leave things half done. Tests only: one that
 	// panics there is a kill.
 	at func(string)
@@ -55,7 +59,38 @@ type Server struct {
 
 // NewServer is the loader as launchd starts it.
 func NewServer(log *slog.Logger) *Server {
-	return &Server{Queue: Queue, JobDir: JobDir, CopyDir: CopyDir, Log: log, Sleep: time.Sleep, Run: runCommand}
+	s := &Server{Queue: Queue, JobDir: JobDir, CopyDir: CopyDir, Log: log, Sleep: time.Sleep, Run: runCommand}
+	if u, err := updater.New(UpdateConfig(s.Run)); err == nil {
+		s.Update, s.Check = u.Run, u.Check
+	}
+	return s
+}
+
+// UpdateConfig is the updater as the loader runs it: the macOS paths, each opened without
+// following a link anywhere in it, root as the trusted owner, the loader's own copy refreshed at
+// each commit, and launchctl to restart the daemon. Only the deadline rolls an update back: launchd
+// restarts a daemon that exits, so there is no state of having given up on it to ask for.
+func UpdateConfig(run func(ctx context.Context, argv []string) ([]byte, int, error)) updater.Config {
+	return updater.Config{
+		Paths: updater.Paths{
+			Programs: ProgramDir, Update: UpdateDir, Exchange: Exchange, DevelopmentFile: DevelopmentFile, Self: CopyDir,
+		},
+		UID:      0,
+		SelfCopy: true,
+		SelfMode: BinaryMode,
+		NoFollow: true,
+		Restart: func(ctx context.Context) error {
+			// kickstart -k kills the daemon and starts it again, on what current names now.
+			out, code, err := run(ctx, []string{launchctlPath, "kickstart", "-k", "system/" + DaemonLabel})
+			if err != nil {
+				return err
+			}
+			if code != 0 {
+				return fmt.Errorf("launchctl kickstart exited %d: %s", code, cmdrun.Clean(out, cmdrun.MaxStderr))
+			}
+			return nil
+		},
+	}
 }
 
 var loaderEnv = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"}
@@ -81,6 +116,15 @@ func (s *Server) point(p string) {
 // removes is resolved through those, which refuse a link or ".." that leads out. Nothing outside
 // the queue is touched however its directories change, and nothing in it is removed recursively.
 func (s *Server) Serve(ctx context.Context) error {
+	if s.Check != nil {
+		// A pending update is committed or rolled back first, whether or not a request is waiting.
+		// Its failure is logged and keeps no request from being answered.
+		cctx, cancel := context.WithTimeout(ctx, opTimeout)
+		if err := s.Check(cctx); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			s.Log.Warn("loader: checking the pending update", "err", cmdrun.Clean([]byte(err.Error()), cmdrun.MaxStderr))
+		}
+		cancel()
+	}
 	q, err := s.openQueue()
 	if err != nil {
 		return err
@@ -385,6 +429,16 @@ func (s *Server) do(ctx context.Context, op, label string) Response {
 		}
 		s.point("unloaded")
 		return s.load(ctx, label)
+	case OpUpdate:
+		if s.Update == nil {
+			return Response{Refused: RefuseNoUpdater}
+		}
+		// What became of the request (a refusal too) is in the result the updater writes for the
+		// daemon; an error here is one of the updater's own.
+		if err := s.Update(ctx); err != nil {
+			return failed(err)
+		}
+		return Response{OK: true}
 	}
 	return Response{Refused: RefuseRequest}
 }

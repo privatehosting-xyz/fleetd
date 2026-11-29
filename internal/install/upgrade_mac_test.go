@@ -29,8 +29,20 @@ func TestUpgradeDarwin(t *testing.T) {
 		return h.run(ctx, c)
 	}
 	before := readFile(t, o.Root, filepath.Join(Darwin.StateDir, state.StateFile))
+	// Where older installs kept the updater's record, which the daemon could write.
+	old := filepath.Join(o.Root, Darwin.OldUpdateDir)
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(old, "installed.json"), []byte(`{"sequence":99}`), 0o600)
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := os.Lstat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the old update directory is left: %v", err)
+	}
+	if perm(t, o.Root, Darwin.UpdateDir) != 0o700 || perm(t, o.Root, Darwin.Exchange()) != 0o700 {
+		t.Fatal("update directories")
 	}
 	// The old install has no loader: it is written and loaded before the daemon.
 	want := []string{launchctl + " bootout system/" + Darwin.Label,

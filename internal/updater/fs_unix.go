@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -38,6 +39,49 @@ func openDir(p string, uid int, private bool) (*os.Root, error) {
 	if err != nil || !os.SameFile(fi, rfi) {
 		r.Close()
 		return nil, fmt.Errorf("updater: %s changed while it was opened", p)
+	}
+	return r, nil
+}
+
+// openDirNoFollow is openDir for a path none of whose names may be a link: it walks p from / one
+// name at a time, each looked at in the directory before it, opened, and checked to be what was
+// looked at. Only the last is checked as openDir checks it; the others need only be directories.
+func openDirNoFollow(p string, uid int, private bool) (*os.Root, error) {
+	if !strings.HasPrefix(p, "/") || filepath.Clean(p) != p || p == "/" {
+		return nil, fmt.Errorf("updater: %s is not a clean absolute path", p)
+	}
+	r, err := os.OpenRoot("/")
+	if err != nil {
+		return nil, err
+	}
+	names := strings.Split(p[1:], "/")
+	for i, n := range names {
+		fi, err := r.Lstat(n)
+		if err != nil {
+			r.Close()
+			return nil, err
+		}
+		if !fi.IsDir() {
+			r.Close()
+			return nil, fmt.Errorf("updater: %s: %s is a link or not a directory", p, n)
+		}
+		if i == len(names)-1 {
+			if err := checkDirInfo(fi, uid, private); err != nil {
+				r.Close()
+				return nil, fmt.Errorf("updater: %s %w", p, err)
+			}
+		}
+		next, err := r.OpenRoot(n)
+		r.Close()
+		if err != nil {
+			return nil, err
+		}
+		nfi, err := next.Stat(".")
+		if err != nil || !os.SameFile(fi, nfi) {
+			next.Close()
+			return nil, fmt.Errorf("updater: %s changed while it was opened", p)
+		}
+		r = next
 	}
 	return r, nil
 }

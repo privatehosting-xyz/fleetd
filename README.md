@@ -329,13 +329,16 @@ of the binary, `/private/var/root/.fleetd-loader/fleetd` (root:wheel, mode 0500,
 of root's at 0700), which the daemon profile keeps the daemon out of, so the daemon cannot change
 what the loader runs. `fleetd install` and an upgrade write that copy and the job's plist to
 `/Library/LaunchDaemons` and load it before the daemon; `fleetd uninstall` unloads it after the
-daemon and removes the plist and the directory with the copy. It does one thing: load, unload or reload one recipe's
-job in the system domain.
+daemon and removes the plist and the directory with the copy. It does two things: load, unload
+or reload one recipe's job in the system domain, and, as the macOS update job, carry out the
+update the daemon left in its exchange (see [docs/updates.md](docs/updates.md)).
 
 - **Requests.** The daemon writes a request to `/var/db/fleetd-loader` (root's, mode 0700): a
-  file in `tmp/` renamed into `req/`, holding an operation (`load`, `unload` or `reload`) and a
-  unit name, never a path or a command. launchd starts the loader while `req/` is not empty
-  (`QueueDirectories`), so nothing runs or polls between requests. The loader opens the queue
+  file in `tmp/` renamed into `req/`, holding an operation (`load`, `unload`, `reload` or
+  `update`) and a unit name (none for `update`), never a path or a command. launchd starts the
+  loader while `req/` is not empty (`QueueDirectories`), and also at load and every 60 seconds
+  (`RunAtLoad`, `StartInterval`) so a pending update commits or rolls back at its deadline; each
+  start does that first, and the loader exits once `req/` is empty. The loader opens the queue
   once, checks on the open directory that it is root's and 0700, and does every later step
   through that open directory, so a link put in place of `req/`, `res/`, `tmp/` or the queue
   itself is not followed. It removes an entry only with a single unlink that does not follow a
@@ -463,8 +466,11 @@ root daemon. In order:
 2. `launchctl bootout` unloads the old job (a failure, such as nothing loaded, is carried on
    from).
 3. The binary is installed as a new build (see [docs/updates.md](docs/updates.md); the old
-   `/usr/local/libexec/fleetd/fleetd` is removed only after step 5), the loader's copy is replaced, `/opt/fleet` is made, the state directory is moved to root as on
-   Linux, and the log file is given back to root.
+   `/usr/local/libexec/fleetd/fleetd` is removed only after step 5), the updater's state moves
+   from `/var/db/fleetd-update` to `/private/var/root/.fleetd-update` (what was in the old
+   directory is not kept), the loader's copy is replaced, `/opt/fleet` is made, the state
+   directory is moved to root as on Linux, the update exchange `/var/db/fleetd/update` is made,
+   and the log file is given back to root.
 4. The enrollment is read again as root.
 5. Only then are the loader's plist and queue written and the loader loaded (an install from
    before the loader gets it here), then the new daemon plist, with no `UserName`, followed by
@@ -538,7 +544,7 @@ fleetd version
 ```
 
 `--dry-run` prints every file and command without changing anything, and never prints the code.
-`uninstall` stops the service (and on Linux the update job) and removes the builds, the update
+`uninstall` stops the service and the update job and removes the builds, the update
 state, the service file, policy, state and logs, the
 directories listed in `created-dirs` that are empty by then (the recipe roots only if no recipe
 left files there), and on macOS the loader job (unloaded after the daemon), its queue and
@@ -547,7 +553,7 @@ left files there), and on macOS the loader job (unloaded after the daemon), its 
 | | Linux | macOS |
 |---|---|---|
 | Binary | `/usr/lib/fleetd/current/fleetd`, a link to `builds/<sha256>` (see [docs/updates.md](docs/updates.md)) | `/usr/local/libexec/fleetd/current/fleetd`, the same |
-| Update job | `fleetd-update.service`, `.path` and `.timer`, binary `/usr/lib/fleetd/updater/fleetd`, state `/var/lib/fleetd-update`, exchange `/var/lib/fleetd/update` | none yet; state `/var/db/fleetd-update` |
+| Update job | `fleetd-update.service`, `.path` and `.timer`, binary `/usr/lib/fleetd/updater/fleetd`, state `/var/lib/fleetd-update`, exchange `/var/lib/fleetd/update` | the loader job, binary `/private/var/root/.fleetd-loader/fleetd`, state `/private/var/root/.fleetd-update`, exchange `/var/db/fleetd/update` |
 | Service | `/etc/systemd/system/fleetd.service` | `/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist` |
 | Loader | none | `/Library/LaunchDaemons/xyz.privatehosting.fleetd-loader.plist`, binary `/private/var/root/.fleetd-loader/fleetd`, queue `/var/db/fleetd-loader` |
 | Policy | `/etc/fleetd/policy.json` | `/etc/fleetd/policy.json` |
@@ -645,9 +651,11 @@ source a recipe or model list names, can install and run software as root on tha
 only on machines you would rebuild if that server were taken over.
 
 The daemon does not update itself yet: upgrades go through `install.sh` with a pinned hash (see
-Upgrade on macOS and Upgrade on Linux above). On Linux the update job (see
-[docs/updates.md](docs/updates.md)) takes an unsigned update request only in development mode;
-nothing in the daemon writes one yet.
+Upgrade on macOS and Upgrade on Linux above). The update job, on Linux `fleetd-update.service`
+and on macOS the loader job (see [docs/updates.md](docs/updates.md)), takes an unsigned update
+request only in development mode; nothing in the daemon writes one yet. On macOS the daemon can
+create this file itself, since `/etc` is not denied to it, so there a compromised daemon can turn
+development mode on and have any build installed.
 
 ## Releases
 

@@ -51,6 +51,9 @@ type Paths struct {
 	Update          string // the pending marker, the state and the lock; mode 0700
 	Exchange        string // the daemon's side, in its state directory; mode 0700; "" for none
 	DevelopmentFile string // read by the updater itself (see Verify)
+	// Self is the directory of the update job's own copy, Program in it, when that is not SelfDir
+	// in Programs: on macOS, the loader's copy in its own directory. Mode 0700.
+	Self string
 }
 
 // Config sets up an Updater.
@@ -60,8 +63,15 @@ type Config struct {
 	Platform string
 	// UID owns everything the updater trusts: 0. Tests use their own.
 	UID int
-	// SelfCopy keeps a copy of the confirmed build in SelfDir for the update job to run (Linux).
+	// SelfCopy keeps a copy of the confirmed build for the update job to run: in SelfDir (Linux),
+	// or in Self (macOS, the loader's own copy).
 	SelfCopy bool
+	// SelfMode is the mode of that copy; 0 means 0755.
+	SelfMode fs.FileMode
+	// NoFollow opens every directory by walking its path from / one name at a time, refusing a link
+	// at any of them, not only at the last. The macOS loader needs it: the daemon it guards against
+	// can write some of the directories those paths go through.
+	NoFollow bool
 	// Restart restarts the daemon, without waiting for it to come up. Run needs it.
 	Restart func(context.Context) error
 	// DaemonFailed reports whether the service manager gave up on the daemon; nil means never. A
@@ -84,11 +94,11 @@ type Updater struct {
 	// at is called at each step that changes something; tests make it fail there, as a kill
 	// would. Nothing is cleaned up after it fails.
 	at func(step string) error
-	// development overrides the development mode file, for tests.
-	development func() bool
-	// developmentTop is the highest directory the development mode file's check climbs to; "" is
-	// "/". Tests use their own.
-	developmentTop string
+	// fault, when set, is called at each step as at is, but what it returns is a real failure
+	// there, which the updater handles as it would any other. Tests only.
+	fault func(step string) error
+	// devCheck checks the development mode file: policy.DevelopmentMode, which tests replace.
+	devCheck func(path string) (bool, error)
 }
 
 // New returns an Updater for cfg.
@@ -105,7 +115,10 @@ func New(cfg Config) (*Updater, error) {
 	if cfg.Deadline <= 0 {
 		cfg.Deadline = DefaultDeadline
 	}
-	return &Updater{cfg: cfg}, nil
+	if cfg.SelfMode == 0 {
+		cfg.SelfMode = 0o755
+	}
+	return &Updater{cfg: cfg, devCheck: policy.DevelopmentMode}, nil
 }
 
 // errStopped is a step a test stopped at. Nothing reacts to it but by returning, as after a kill.
@@ -115,23 +128,20 @@ func (u *Updater) step(name string) error {
 	if u.at != nil && u.at(name) != nil {
 		return errStopped
 	}
+	if u.fault != nil {
+		return u.fault(name)
+	}
 	return nil
 }
 
+// developmentMode is the daemon's own check of the development mode file (root's, writable by no
+// one else, one link, not a link), made again here; a file that fails it is off.
 func (u *Updater) developmentMode() bool {
-	if u.development != nil {
-		return u.development()
-	}
 	if u.cfg.DevelopmentFile == "" {
 		return false
 	}
-	top := u.developmentTop
-	if top == "" {
-		top = "/"
-	}
-	// Owned by UID, which is root but in tests; the same check the daemon makes.
-	on, _ := policy.DevelopmentModeOwnedBy(u.cfg.DevelopmentFile, uint32(u.cfg.UID), top)
-	return on
+	on, err := u.devCheck(u.cfg.DevelopmentFile)
+	return on && err == nil
 }
 
 // Phases of a pending update.
@@ -201,6 +211,7 @@ type session struct {
 	prog *os.Root
 	upd  *os.Root
 	ex   *os.Root // nil when there is no exchange directory, or it could not be opened
+	self *os.Root // Paths.Self, when it is set
 	lock *os.File
 	// exErr is why the exchange directory could not be opened. A pending update is still committed
 	// or rolled back without it (rolled back, as no confirmation can be read); Run returns it after.
@@ -217,10 +228,10 @@ func (u *Updater) open(ctx context.Context) (*session, error) {
 	uid := u.cfg.UID
 	s := &session{u: u}
 	var err error
-	if s.prog, err = openDir(u.cfg.Programs, uid, false); err != nil {
+	if s.prog, err = u.openDir(u.cfg.Programs, false); err != nil {
 		return nil, err
 	}
-	if s.upd, err = openDir(u.cfg.Update, uid, true); err != nil {
+	if s.upd, err = u.openDir(u.cfg.Update, true); err != nil {
 		s.close()
 		return nil, err
 	}
@@ -236,8 +247,14 @@ func (u *Updater) open(ctx context.Context) (*session, error) {
 		s.close()
 		return nil, err
 	}
+	if u.cfg.SelfCopy && u.cfg.Self != "" {
+		if s.self, err = u.openDir(u.cfg.Self, true); err != nil {
+			s.close()
+			return nil, err
+		}
+	}
 	if u.cfg.Exchange != "" {
-		s.ex, err = openDir(u.cfg.Exchange, uid, true)
+		s.ex, err = u.openDir(u.cfg.Exchange, true)
 		if err != nil {
 			// The exchange directory is the daemon's to change. Nothing it does there may keep a
 			// pending update from being rolled back, so the run goes on without it.
@@ -248,6 +265,13 @@ func (u *Updater) open(ctx context.Context) (*session, error) {
 		}
 	}
 	return s, nil
+}
+
+func (u *Updater) openDir(p string, private bool) (*os.Root, error) {
+	if u.cfg.NoFollow {
+		return openDirNoFollow(p, u.cfg.UID, private)
+	}
+	return openDir(p, u.cfg.UID, private)
 }
 
 func flock(ctx context.Context, f *os.File) error {
@@ -269,7 +293,7 @@ func flock(ctx context.Context, f *os.File) error {
 }
 
 func (s *session) close() {
-	for _, r := range []*os.Root{s.ex, s.upd, s.prog} {
+	for _, r := range []*os.Root{s.ex, s.self, s.upd, s.prog} {
 		if r != nil {
 			r.Close()
 		}
@@ -285,7 +309,12 @@ func (s *session) sweep() error {
 	for _, d := range []struct {
 		r   *os.Root
 		dir string
-	}{{s.prog, "."}, {s.prog, BuildsDir}, {s.prog, SelfDir}, {s.upd, "."}, {s.ex, "."}} {
+		// only, when set, is the start of the only temporary names that are the updater's there.
+		only string
+	}{{s.prog, ".", ""}, {s.prog, BuildsDir, ""}, {s.prog, SelfDir, ""}, {s.upd, ".", ""},
+		// In the exchange directory only the update job's own temporary files are its to remove,
+		// and in the loader's directory only those of its copy.
+		{s.ex, ".", "." + ResultFile + tempMark}, {s.self, ".", "." + Program + tempMark}} {
 		if d.r == nil {
 			continue
 		}
@@ -304,8 +333,7 @@ func (s *session) sweep() error {
 			continue
 		}
 		for _, n := range names {
-			// In the exchange directory only the update job's own temporary files are its to remove.
-			if !isTemp(n) || (d.r == s.ex && !strings.HasPrefix(n, "."+ResultFile+tempMark)) {
+			if !isTemp(n) || !strings.HasPrefix(n, d.only) {
 				continue
 			}
 			errs = append(errs, d.r.RemoveAll(d.dir+"/"+n))
@@ -341,12 +369,12 @@ func (s *session) checkBuild(sha string) error {
 	if err := checkDirInfo(fi, s.u.cfg.UID, false); err != nil {
 		return fmt.Errorf("updater: build %s %w", sha, err)
 	}
-	return s.checkFile(dir+"/"+Program, sha)
+	return s.checkFile(s.prog, dir+"/"+Program, sha)
 }
 
-// checkFile checks that name in the program directory is a trusted file with hash sha.
-func (s *session) checkFile(name, sha string) error {
-	f, _, err := openTrusted(s.prog, name, s.u.cfg.UID, MaxBinary)
+// checkFile checks that name in r is a trusted file with hash sha.
+func (s *session) checkFile(r *os.Root, name, sha string) error {
+	f, _, err := openTrusted(r, name, s.u.cfg.UID, MaxBinary)
 	if err != nil {
 		return err
 	}
@@ -361,11 +389,11 @@ func (s *session) checkFile(name, sha string) error {
 	return nil
 }
 
-// copyFile writes what src holds, exactly size bytes, to the new file dst in the program
-// directory, syncs it, and hashes what was written, read back from dst. It is the copy that must
-// have the hash sha: src may be changed by someone else while it is read.
-func (s *session) copyFile(dst string, src io.Reader, size int64, sha string, step string) error {
-	f, err := s.prog.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o700)
+// copyFile writes what src holds, exactly size bytes, to the new file dst in r with mode, syncs
+// it, and hashes what was written, read back from dst. It is the copy that must have the hash sha:
+// src may be changed by someone else while it is read.
+func (s *session) copyFile(r *os.Root, dst string, src io.Reader, size int64, sha string, mode fs.FileMode, step string) error {
+	f, err := r.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o700)
 	if err != nil {
 		return err
 	}
@@ -384,7 +412,7 @@ func (s *session) copyFile(dst string, src io.Reader, size int64, sha string, st
 	if n, _ := src.Read(make([]byte, 1)); n != 0 {
 		return StagingSize
 	}
-	if err := f.Chmod(0o755); err != nil {
+	if err := f.Chmod(mode); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -396,7 +424,7 @@ func (s *session) copyFile(dst string, src io.Reader, size int64, sha string, st
 	if err := s.u.step(step + ": copied"); err != nil {
 		return err
 	}
-	return s.checkFile(dst, sha)
+	return s.checkFile(r, dst, sha)
 }
 
 func staged(err error) error {
@@ -428,7 +456,7 @@ func (s *session) stage(src io.Reader, size int64, sha string) error {
 	if err := s.u.step("stage: dir"); err != nil {
 		return err
 	}
-	if err := s.copyFile(tmp+"/"+Program, src, size, sha, "stage"); err != nil {
+	if err := s.copyFile(s.prog, tmp+"/"+Program, src, size, sha, 0o755, "stage"); err != nil {
 		if isRefusal(err) {
 			s.prog.RemoveAll(tmp)
 		}
@@ -473,7 +501,10 @@ func (s *session) refreshSelf(sha string) error {
 	if !s.u.cfg.SelfCopy {
 		return nil
 	}
-	if err := subDir(s.prog, SelfDir, 0o700, s.u.cfg.UID); err != nil {
+	dst, dir := s.prog, SelfDir
+	if s.self != nil {
+		dst, dir = s.self, "."
+	} else if err := subDir(s.prog, SelfDir, 0o700, s.u.cfg.UID); err != nil {
 		return err
 	}
 	src, _, err := openTrusted(s.prog, BuildsDir+"/"+sha+"/"+Program, s.u.cfg.UID, MaxBinary)
@@ -485,17 +516,17 @@ func (s *session) refreshSelf(sha string) error {
 	if err != nil {
 		return err
 	}
-	tmp := tempName(SelfDir + "/" + Program)
-	if err := s.copyFile(tmp, src, fi.Size(), sha, "self"); err != nil {
+	tmp := tempName(dir + "/" + Program)
+	if err := s.copyFile(dst, tmp, src, fi.Size(), sha, s.u.cfg.SelfMode, "self"); err != nil {
 		return err
 	}
-	if err := s.prog.Rename(tmp, SelfDir+"/"+Program); err != nil {
+	if err := dst.Rename(tmp, dir+"/"+Program); err != nil {
 		return err
 	}
 	if err := s.u.step("self: renamed"); err != nil {
 		return err
 	}
-	return syncDir(s.prog, SelfDir)
+	return syncDir(dst, dir)
 }
 
 // prune removes every build but those in keep.
@@ -643,7 +674,14 @@ func (s *session) removeExchange(name string) error {
 
 // Run is one run of the update job: it finishes or undoes what an earlier run left, commits or
 // rolls back a pending update, and carries out a request if there is one.
-func (u *Updater) Run(ctx context.Context) error {
+func (u *Updater) Run(ctx context.Context) error { return u.run(ctx, true) }
+
+// Check is Run without the request: it only moves a pending update on, committing it once the
+// daemon confirmed and rolling it back at its deadline. The macOS loader runs it each time launchd
+// starts it, which is at least once a minute.
+func (u *Updater) Check(ctx context.Context) error { return u.run(ctx, false) }
+
+func (u *Updater) run(ctx context.Context, withRequest bool) error {
 	if u.cfg.Restart == nil {
 		return errors.New("updater: no way to restart the daemon")
 	}
@@ -668,7 +706,9 @@ func (u *Updater) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	err = s.request(ctx)
+	if withRequest {
+		err = s.request(ctx)
+	}
 	return errors.Join(err, s.exErr, s.resultErr)
 }
 
@@ -852,8 +892,15 @@ func (s *session) request(ctx context.Context) error {
 	}
 	var started unfinished
 	if errors.As(err, &started) {
-		// The marker is written, so this is no refusal: the update is pending, and the next run
-		// finishes it (restarting the daemon) or undoes it.
+		if cur, cerr := s.current(); cerr == nil && cur == started.p.From {
+			// Current was never changed, so the daemon still runs the old build and is not restarted:
+			// nothing is pending. The marker goes, as the next run's recovery would remove it.
+			s.writeResult(Result{Outcome: OutcomeInterrupted, Reason: started.reason, From: started.p.From,
+				To: started.p.To, Sequence: started.p.Sequence}, "request: result")
+			return errors.Join(started.err, s.clearPending("request: cleared"))
+		}
+		// The marker is written and current names the new build, so this is no refusal: the update
+		// is pending, and the next run finishes it (restarting the daemon) or undoes it.
 		s.writeResult(Result{Outcome: OutcomePending, Reason: started.reason, From: started.p.From, To: started.p.To,
 			Sequence: started.p.Sequence}, "request: result")
 		return started.err
@@ -877,7 +924,7 @@ func (s *session) request(ctx context.Context) error {
 // unfinished is an error apply met after it wrote the marker: the update is pending, not refused.
 type unfinished struct {
 	p      pending
-	reason string // "restart_failed", or "unfinished"
+	reason string // "restart_failed", or "unfinished" (current could not be changed, or the marker rewritten)
 	err    error
 }
 

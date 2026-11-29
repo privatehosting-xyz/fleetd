@@ -108,14 +108,32 @@ func TestConfirmWithoutExchange(t *testing.T) {
 	}
 }
 
-// TestUpdateHooksOffLinux: only Linux has the update job; elsewhere the hooks are nil and safe.
-func TestUpdateHooksOffLinux(t *testing.T) {
-	h := (&env{goos: "darwin"}).updateHooks(quietLog())
+// TestUpdateHooksElsewhere: only Linux and macOS have an update job; elsewhere the hooks are nil
+// and safe.
+func TestUpdateHooksElsewhere(t *testing.T) {
+	h := (&env{goos: "windows"}).updateHooks(quietLog())
 	if h != nil {
-		t.Fatal("hooks on macOS")
+		t.Fatal("hooks on windows")
 	}
 	h.logLast()
-	h.confirm(func(error) { t.Error("confirmed on macOS") })
+	h.confirm(func(error) { t.Error("confirmed on windows") })
+}
+
+// TestUpdateHooksDarwin: on macOS the daemon confirms in the layout's exchange, and the binary it
+// hashes is the one it runs, its path resolved once, at start.
+func TestUpdateHooksDarwin(t *testing.T) {
+	h := (&env{goos: "darwin"}).updateHooks(quietLog())
+	if h == nil || h.exchange != install.Darwin.Exchange() {
+		t.Fatalf("%+v", h)
+	}
+	p, err := h.self()
+	want, _ := executable()
+	if err != nil || p != want || !filepath.IsAbs(p) {
+		t.Fatalf("self %q %v", p, err)
+	}
+	if r, _ := filepath.EvalSymlinks(p); r != p {
+		t.Fatalf("self %q goes through a link", p)
+	}
 }
 
 // TestUpdateConfig: the update job uses the Linux layout's root-owned paths, the fixed development
