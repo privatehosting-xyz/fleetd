@@ -155,14 +155,16 @@ var Actions = []string{proto.ActionRef(proto.ActionPing, 1), proto.ActionRef(pro
 var (
 	refRecipeApply   = proto.ActionRef(proto.ActionRecipeApply, 1)
 	refInferenceChat = proto.ActionRef(proto.ActionInferenceChat, 1)
-	refModelFetch    = proto.ActionRef(proto.ActionModelFetch, 1)
-	refModelRemove   = proto.ActionRef(proto.ActionModelRemove, 1)
-	refDaemonUpdate  = proto.ActionRef(proto.ActionDaemonUpdate, 1)
-	refDaemonPurge   = proto.ActionRef(proto.ActionDaemonPurge, 1)
+	// refInferenceChat2 is inference.chat with the think arg; version 1 refuses it.
+	refInferenceChat2 = proto.ActionRef(proto.ActionInferenceChat, 2)
+	refModelFetch     = proto.ActionRef(proto.ActionModelFetch, 1)
+	refModelRemove    = proto.ActionRef(proto.ActionModelRemove, 1)
+	refDaemonUpdate   = proto.ActionRef(proto.ActionDaemonUpdate, 1)
+	refDaemonPurge    = proto.ActionRef(proto.ActionDaemonPurge, 1)
 )
 
 // actions lists Actions, recipe.apply@1 when this daemon applies recipes (as root under its
-// sandbox on Linux or macOS, with an owner key built in), inference.chat@1 when it runs chats and
+// sandbox on Linux or macOS, with an owner key built in), inference.chat@1 and @2 (@2 adds think) when it runs chats and
 // model.fetch@1 and model.remove@1 when it loads models (on Linux or macOS, where it applies
 // recipes), and daemon.update@1 when an update job is here to hand a build to and development
 // mode is on. The server sends only what the hello lists, so an older daemon is never sent an
@@ -173,7 +175,7 @@ func (c *Config) actions() []string {
 		out = append(out, refRecipeApply)
 	}
 	if c.Inference != nil {
-		out = append(out, refInferenceChat)
+		out = append(out, refInferenceChat, refInferenceChat2)
 	}
 	if c.Models != nil && c.Models.Advertise() {
 		out = append(out, refModelFetch, refModelRemove)
@@ -631,7 +633,7 @@ func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<
 	if cmd.Seq != 0 && (proto.ActionRef(cmd.Action, cmd.Version) != refRecipeApply || s.a.cfg.Recipes == nil) {
 		return s.reply(ctx, cmd.ID, nil, &proto.ResultError{Code: proto.ErrCodeRefused, Message: "commands that change the machine are not supported"})
 	}
-	if proto.ActionRef(cmd.Action, cmd.Version) == refInferenceChat && s.a.cfg.Inference != nil {
+	if ref := proto.ActionRef(cmd.Action, cmd.Version); (ref == refInferenceChat || ref == refInferenceChat2) && s.a.cfg.Inference != nil {
 		return s.acceptChat(ctx, cmd)
 	}
 	if ref := proto.ActionRef(cmd.Action, cmd.Version); (ref == refModelFetch || ref == refModelRemove) && s.a.cfg.Models != nil {
@@ -808,7 +810,7 @@ func noArgs(raw json.RawMessage) bool {
 // come. No refusal is remembered, here or from the model check in runChat, so the same id may be
 // sent again once the reason is gone. A chat that is accepted is remembered.
 func (s *session) acceptChat(ctx context.Context, cmd proto.Command) error {
-	args, rerr := inference.Decode(cmd.Args)
+	args, rerr := inference.Decode(cmd.Args, cmd.Version)
 	if rerr != nil {
 		return s.reply(ctx, cmd.ID, nil, rerr)
 	}
