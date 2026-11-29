@@ -471,6 +471,69 @@ enters only directories owned by root and not writable by group or others, never
 does not enter the unpacked trees the state names or any recipe's data directory, and stops after
 65536 names.
 
+## Example: a local model server
+
+[`examples/ollama.json`](examples/ollama.json) installs the Ollama model server on an
+`inference` machine running Linux on `amd64` with an NVIDIA card, and
+[`examples/ollama-remove.json`](examples/ollama-remove.json) takes it out again. They are drafts
+for the owner to read, change and sign; this repository holds no signature for them. A test
+(`internal/recipe/examples_test.go`) reads every file in `docs/examples` through the daemon's own
+validator and checks the properties below, without reaching the network.
+
+The install recipe declares no values, so nothing Fleet sends can change what it does. Its steps:
+
+1. `account.ensure` makes `fleet-ollama`, with `/opt/fleet/ollama/data` as its home. Ollama makes
+   a key pair below `$HOME/.ollama` when it starts and will not serve without it, and the data
+   directory is the one place the service may write.
+2. `file.fetch` downloads the official release archive, `ollama-linux-amd64.tar.zst` of one pinned
+   release from `github.com/ollama/ollama/releases/download/<tag>/`, pinned by its exact size and
+   by the SHA-256 the release's `sha256sum.txt` gives. GitHub answers with a redirect to its
+   download host, which the fetch rules allow. The archive is kept at a fixed path,
+   `/opt/fleet/ollama/dl/ollama-linux-amd64.tar.zst`, so a later version replaces it instead of
+   leaving the old one behind. It is unpacked into `/opt/fleet/ollama/app`: `bin/ollama` and
+   `lib/ollama/` with the CUDA libraries, regular files, directories and relative symbolic links
+   only. `max_entries` and `max_bytes` are set a little above the archive's own counts, so the
+   free-space check asks for about what the tree needs.
+3. `unit.put` writes `fleet-ollama.service`, running `/opt/fleet/ollama/app/bin/ollama serve` as
+   `fleet-ollama` with `Restart=on-failure`, and with:
+   - `OLLAMA_HOST=127.0.0.1:11434`: Ollama listens on the loopback address only (its default too,
+     written out so the unit says it);
+   - `OLLAMA_MODELS=/opt/fleet/ollama/data/models`: models are kept in the data directory;
+   - `HOME=/opt/fleet/ollama/data`, the same as the account's home;
+   - `data_dir`, so the data directory is the one path the unit may write;
+   - `network: loopback`, so the kernel also drops the service's packets to and from anything but
+     `127.0.0.0/8` and `::1`. The service cannot be reached from the network even where systemd
+     skips those lines, because Ollama binds `127.0.0.1` itself.
+
+   Like every recipe unit it has no device or memory rule, so the service reaches the GPU's device
+   nodes and the CUDA runtime may generate code.
+4. `unit.enable` and `unit.restart` start it, and restart it after each change.
+
+An upgrade is the same recipe at a higher version with the new tag, size and hash: the archive is
+replaced, the new tree is swapped in for the old one atomically, and the unit restarts. The models
+stay in the data directory.
+
+The removal recipe is the same recipe (`ollama`) at a version above every install version applied,
+with one `unit.remove` step: the daemon refuses a version below one it has tried, and only the
+recipe that put a unit may take it out. It leaves the account, the data directory with its models,
+the unpacked tree and the archive in place, since no action deletes them.
+
+What the actions cannot yet express, so the recipe leaves out:
+
+- Models. `network: loopback` stops the service from reaching any registry, so `ollama pull`
+  fails, and `file.fetch` may not write into the data directory. The server starts with no models.
+- Supplementary groups. Ollama's own installer adds its account to `video` and `render`.
+  `account.ensure` has no field for them, and an account in any other group fails the step with
+  `account_mismatch`. NVIDIA's device nodes are usually mode `0666` and need neither; an AMD card's
+  `/dev/kfd` and render nodes would.
+- Kernel modules. When `/dev/nvidia-uvm` is missing, the CUDA library makes it by running the
+  setuid `nvidia-modprobe`, which `NoNewPrivileges=yes` and the empty capability set stop. The
+  NVIDIA driver must be installed and its modules, `nvidia-uvm` among them, loaded at boot, outside
+  the recipe.
+- A restart delay. `unit.put` has no `RestartSec=`, so systemd's 100 ms default and its start limit
+  apply, and a service that keeps failing at start is left failed after a few tries.
+- Clean removal: no action deletes a file, a tree, the data directory or an account.
+
 ## Wire messages
 
 The action is `recipe.apply@1`. The daemon lists it in its hello only when it can apply recipes

@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "ollama",
+  "class": "inference",
+  "os": "linux",
+  "arch": ["amd64"],
+  "version": 2,
+  "values": [],
+  "steps": [
+    {"id": "remove", "action": "unit.remove", "name": "fleet-ollama.service"}
+  ]
+}

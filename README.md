@@ -32,7 +32,8 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   that key signs (see [Owner key](#owner-key)). Fleet chooses which
   signed recipe to apply and supplies only the typed values it declares. Applying needs Linux,
   where the daemon runs as root (see Privilege); on macOS the daemon does not offer
-  `recipe.apply` and refuses it as `unsupported`. See [docs/recipes.md](docs/recipes.md).
+  `recipe.apply` and refuses it as `unsupported`. See [docs/recipes.md](docs/recipes.md), and
+  [docs/examples](docs/examples) for an unsigned example that installs a local model server.
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
   and whether a container is unprivileged), whether the daemon runs as root (`privileged`), which
