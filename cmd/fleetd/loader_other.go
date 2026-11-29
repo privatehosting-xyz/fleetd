@@ -1,0 +1,13 @@
+//go:build !darwin
+
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+)
+
+func serveLoader(context.Context, *slog.Logger) error { return errors.New("macOS only") }
+
+func loaderInstalled() bool { return false }

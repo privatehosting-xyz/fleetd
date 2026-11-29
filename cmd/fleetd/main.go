@@ -93,6 +93,28 @@ type env struct {
 	development func() (bool, error)
 	// readDir lists a directory for the macOS sandbox check; nil means os.ReadDir.
 	readDir func(string) ([]fs.DirEntry, error)
+	// hasLoader reports whether the macOS loader job is installed; nil means the real check.
+	hasLoader func() bool
+}
+
+// loaderMissing is the facts error of a Mac whose install has no loader job.
+const loaderMissing = "loader_missing"
+
+func (e *env) loaderPresent() bool {
+	if e.hasLoader != nil {
+		return e.hasLoader()
+	}
+	return loaderInstalled()
+}
+
+// loaderErrors adds loaderMissing to the facts errors of a Mac whose install has no loader job:
+// one from before it, on which unit.restart and unit.remove fail with loader_missing until fleetd
+// install is run again.
+func (e *env) loaderErrors(errs []string) []string {
+	if e.goos == "darwin" && !e.loaderPresent() {
+		return append(errs, loaderMissing)
+	}
+	return errs
 }
 
 // developmentMode reports whether root's development mode file is in place and passes its checks,
@@ -207,6 +229,8 @@ func (e *env) main(ctx context.Context, args []string) int {
 		return e.fingerprint(args[1:])
 	case "snapshot":
 		return e.snapshot(args[1:])
+	case "loader":
+		return e.loader(ctx, args[1:])
 	case "version", "--version", "-v":
 		fmt.Fprintln(e.stdout, versionLine())
 		return exitOK
@@ -239,6 +263,7 @@ func (e *env) usage() {
   fleetd install [--mount PATH]... [--service NAME]... [--sandbox full|minimal] [--dry-run] < code
   fleetd uninstall [--dry-run]
   fleetd run [--policy FILE] [--state DIR] [--launchd]
+  fleetd loader --launchd          (macOS: started by launchd, not by hand)
   fleetd enroll [--policy FILE] [--state DIR] < code
   fleetd fingerprint [--state DIR]
   fleetd version
@@ -374,8 +399,9 @@ func (e *env) run(ctx context.Context, args []string) int {
 			if why != "" {
 				// Why the full sandbox is not in force, as a fixed word: sandbox_processes and so on.
 				f.Errors = append(f.Errors, "sandbox_"+why)
-				sort.Strings(f.Errors)
 			}
+			f.Errors = e.loaderErrors(f.Errors)
+			sort.Strings(f.Errors)
 			return f
 		},
 		Logger:  log,
@@ -484,6 +510,21 @@ func (e *env) ownSandbox() (level, why string) {
 		}
 	}
 	return install.Linux.CheckSandbox(status, mountinfo, list)
+}
+
+// loader is the macOS loader job (see internal/loader): launchd starts it, as root and with no
+// sandbox, when the daemon puts a request in its queue, and it exits once the queue is empty.
+func (e *env) loader(ctx context.Context, args []string) int {
+	if len(args) != 1 || args[0] != "--launchd" || e.goos != "darwin" {
+		return e.fail(exitUsage, "fleetd loader is run by launchd on macOS, with --launchd")
+	}
+	if e.geteuid() != 0 {
+		return e.fail(exitFail, "loader: must run as root")
+	}
+	if err := serveLoader(ctx, slog.New(slog.NewTextHandler(e.stderr, nil))); err != nil {
+		return e.fail(exitFail, "loader: %v", err)
+	}
+	return exitOK
 }
 
 // snapshot is the helper the daemon runs in a transient unit: it writes what the sandbox hides

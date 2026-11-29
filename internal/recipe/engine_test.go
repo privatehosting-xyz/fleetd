@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/cmdrun"
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
 	"github.com/privatehosting-xyz/fleetd/internal/sshsig/sshsigtest"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
@@ -45,6 +47,7 @@ type fakeSystem struct {
 	events    *[]string
 	hook      func(string)
 	failOn    string // a method name that fails
+	failErr   error  // the error it fails with, if not "fake failure"
 	// unprivileged makes Privileged false, as for a daemon not running as root.
 	unprivileged bool
 	// hang makes CreateAccount wait for its context to end and then fail with an error of its
@@ -80,6 +83,9 @@ func (f *fakeSystem) event(s string) {
 
 func (f *fakeSystem) fail(m string) error {
 	if f.failOn == m {
+		if f.failErr != nil {
+			return f.failErr
+		}
 		return errors.New("fake failure")
 	}
 	return nil
@@ -1356,6 +1362,38 @@ func TestSystemFailure(t *testing.T) {
 	res, rerr = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
 	if rerr != nil || !strings.HasSuffix(statuses(res), "unchanged changed") {
 		t.Fatalf("rerun after a failed restart: %v %s", rerr, statuses(res))
+	}
+}
+
+// A failing step logs its index, id, action and real error at error level, on one line however
+// many lines the command wrote to standard error; the result carries the word only.
+func TestStepFailureLog(t *testing.T) {
+	r := newRig(t)
+	var buf bytes.Buffer
+	r.sys.failOn = "RestartUnit"
+	e := r.engine(nil)
+	e.cfg.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+	res, rerr := r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+	if strings.Contains(rerr.Message, "fake") || !strings.HasSuffix(statuses(res), "failed:system") {
+		t.Fatalf("%v %s", rerr, statuses(res))
+	}
+	line := strings.TrimSuffix(buf.String(), "\n")
+	for _, want := range []string{"level=ERROR", `msg="recipe step failed"`, "recipe=web", "index=", "step=", "action=",
+		"word=system", `err="fake failure"`} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("log %q lacks %q", line, want)
+		}
+	}
+
+	// A command's standard error that tries to forge a second log line stays on one.
+	buf.Reset()
+	r.sys.failErr = &cmdrun.ExitError{Name: "launchctl", Code: 5, Stderr: "first\nlevel=INFO msg=forged\x1b[2J"}
+	_, rerr = r.apply(e, r.args(encode(t, webRecipe(1)), goodValues))
+	refusedWith(t, rerr, proto.ErrCodeFailed, proto.RecipeStepFailed)
+	out := buf.String()
+	if strings.Count(out, "\n") != 1 || strings.Contains(out, "\x1b") || !strings.Contains(out, "first | level=INFO msg=forged?[2J") {
+		t.Fatalf("log %q", out)
 	}
 }
 

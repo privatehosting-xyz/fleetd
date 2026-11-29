@@ -3,12 +3,14 @@ package recipe
 import (
 	"context"
 	"testing"
+
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 )
 
 // TestMacSystemReal reads the real local directory and launchd, which needs no root: root is uid 0,
 // and a job that does not exist is not loaded.
 func TestMacSystemReal(t *testing.T) {
-	s := newMacSystem(execRunner)
+	s := newMacSystem(execRunner, loader.NewClient())
 	ctx := context.Background()
 	if err := s.Refresh(ctx); err != nil {
 		t.Fatal(err)

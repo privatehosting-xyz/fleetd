@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/internal/testguard"
@@ -425,15 +426,25 @@ func TestInstallDarwin(t *testing.T) {
 	}
 	// No account is made or used: the daemon and its enrollment are root's.
 	want := []string{Darwin.Binary + " enroll --policy " + Darwin.PolicyFile + " --state " + Darwin.StateDir + " < (enrollment code)",
+		launchctl + " bootout system/" + Darwin.LoaderLabel, launchctl + " enable system/" + Darwin.LoaderLabel,
+		launchctl + " bootstrap system " + Darwin.LoaderService,
 		launchctl + " bootout system/" + Darwin.Label, launchctl + " enable system/" + Darwin.Label,
 		launchctl + " bootstrap system " + Darwin.Service, launchctl + " print system/" + Darwin.Label}
 	if got := h.commands(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("ran %q", got)
 	}
-	if readFile(t, o.Root, Darwin.Binary) != "binary" || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) {
+	if readFile(t, o.Root, Darwin.Binary) != "binary" || readFile(t, o.Root, Darwin.Service) != LaunchdPlist(Darwin) ||
+		readFile(t, o.Root, Darwin.LoaderService) != LoaderPlist(Darwin) {
 		t.Fatal("files missing")
 	}
-	if c := readFile(t, o.Root, Darwin.NewsysConf); !strings.Contains(c, "/var/log/fleetd/fleetd.log\troot:wheel\t640") {
+	// The loader's queue: root's, 0700, all the way down.
+	for _, d := range []string{"", "/req", "/res", "/tmp"} {
+		if fi, err := os.Lstat(filepath.Join(o.Root, Darwin.LoaderQueue+d)); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("queue %q: %v %v", d, fi, err)
+		}
+	}
+	if c := readFile(t, o.Root, Darwin.NewsysConf); !strings.Contains(c, "/var/log/fleetd/fleetd.log\troot:wheel\t640") ||
+		!strings.Contains(c, "/var/log/fleetd/loader.log\troot:wheel\t640") {
 		t.Fatalf("newsyslog conf: %q", c)
 	}
 	for _, line := range []string{"dir   /var/log/fleetd 755 root", "file  /var/log/fleetd/fleetd.log 640 root", "dir   /opt/fleet 755 root"} {
@@ -537,11 +548,17 @@ func TestUninstall(t *testing.T) {
 		if err := Install(context.Background(), o); err != nil {
 			t.Fatal(err)
 		}
+		if l.OS == "darwin" {
+			// A copy the loader made, which uninstall removes with the loader.
+			os.MkdirAll(filepath.Join(o.Root, l.LoaderCopies), 0o700)
+			os.WriteFile(filepath.Join(o.Root, l.LoaderCopies, "xyz.privatehosting.fleet-web.plist"), []byte("x"), 0o644)
+		}
 		h.ran = nil
 		if err := Uninstall(context.Background(), o); err != nil {
 			t.Fatalf("%s: %v", l.OS, err)
 		}
-		left := append([]string{l.Service, l.Binary, filepath.Dir(l.Binary), l.StateDir, l.PolicyDir, l.LogDir, l.NewsysConf, l.Sysusers}, l.RecipeDirs...)
+		left := append([]string{l.Service, l.Binary, filepath.Dir(l.Binary), l.StateDir, l.PolicyDir, l.LogDir, l.NewsysConf, l.Sysusers,
+			l.LoaderService, l.LoaderQueue, l.LoaderCopies}, l.RecipeDirs...)
 		if l.OS == "linux" {
 			for _, d := range l.dropIns(true) {
 				left = append(left, d.path, filepath.Dir(d.path))
@@ -557,6 +574,13 @@ func TestUninstall(t *testing.T) {
 		}
 		if h.user {
 			t.Errorf("%s: user left behind", l.OS)
+		}
+		if l.OS == "darwin" {
+			// The daemon goes first, then the loader it uses.
+			want := []string{launchctl + " bootout system/" + l.Label, launchctl + " bootout system/" + l.LoaderLabel}
+			if got := h.commands(); len(got) < 2 || got[0] != want[0] || got[1] != want[1] {
+				t.Errorf("darwin uninstall ran %q", got)
+			}
 		}
 		if l.OS == "linux" {
 			// The daemon user of older installs is never removed, only named.
@@ -763,6 +787,45 @@ func TestLaunchdPlist(t *testing.T) {
 		if strings.Contains(p, no) {
 			t.Errorf("plist has %q", no)
 		}
+	}
+}
+
+// TestLoaderPlist: the loader runs the installed binary as root, with no sandbox (launchd loads no
+// job for a sandboxed caller), only while its queue has a request, and the daemon's plist stays
+// sandboxed.
+func TestLoaderPlist(t *testing.T) {
+	p := LoaderPlist(Darwin)
+	d := xml.NewDecoder(strings.NewReader(p))
+	d.Strict = true
+	for {
+		_, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("loader plist is not well-formed XML: %v", err)
+		}
+	}
+	for _, want := range []string{"<string>xyz.privatehosting.fleetd-loader</string>",
+		"<string>/usr/local/libexec/fleetd/fleetd</string>\n\t\t<string>loader</string>\n\t\t<string>--launchd</string>",
+		"<key>QueueDirectories</key>\n\t<array>\n\t\t<string>/var/db/fleetd-loader/req</string>", "/var/log/fleetd/loader.log",
+		"<key>Umask</key>\n\t<integer>63</integer>"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("loader plist lacks %q", want)
+		}
+	}
+	for _, no := range []string{"UserName", "GroupName", "sandbox-exec", "RunAtLoad", "KeepAlive", "Sockets"} {
+		if strings.Contains(p, no) {
+			t.Errorf("loader plist has %q", no)
+		}
+	}
+	if !strings.Contains(LaunchdPlist(Darwin), "<string>/usr/bin/sandbox-exec</string>") {
+		t.Error("daemon plist lost its sandbox")
+	}
+	// The installer and the loader agree on where things are.
+	if Darwin.LoaderLabel != loader.Label || Darwin.LoaderService != loader.Plist || Darwin.LoaderQueue != loader.Queue ||
+		Darwin.LoaderCopies != loader.CopyDir || Darwin.Label != loader.DaemonLabel || filepath.Dir(Darwin.Service) != loader.JobDir {
+		t.Errorf("layout %+v and loader disagree", Darwin)
 	}
 }
 

@@ -7,7 +7,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 )
 
 // fakeDS is the local directory and launchd as dscl and launchctl show them.
@@ -137,7 +138,7 @@ func TestParseDscl(t *testing.T) {
 
 func TestMacLookup(t *testing.T) {
 	ds := newFakeDS()
-	s := newMacSystem(ds.run)
+	s := newMacSystem(ds.run, &fakeLoader{})
 	if _, _, err := s.LookupAccount("root"); !errors.Is(err, errNoSnapshot) {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ func TestMacLookup(t *testing.T) {
 
 func TestMacCreateAccount(t *testing.T) {
 	ds := newFakeDS()
-	s := newMacSystem(ds.run)
+	s := newMacSystem(ds.run, &fakeLoader{})
 	ctx := context.Background()
 	s.Refresh(ctx)
 	ds.calls = nil
@@ -228,7 +229,7 @@ func TestMacCreateAccount(t *testing.T) {
 func TestMacCreateAccountResumes(t *testing.T) {
 	for n := 1; n <= 12; n++ {
 		ds := newFakeDS()
-		s := newMacSystem(ds.run)
+		s := newMacSystem(ds.run, &fakeLoader{})
 		ctx := context.Background()
 		s.Refresh(ctx)
 		ds.failAt = len(ds.calls) + n
@@ -275,7 +276,7 @@ func TestMacCreateAccountRefuses(t *testing.T) {
 	} {
 		ds := newFakeDS()
 		change(ds)
-		s := newMacSystem(ds.run)
+		s := newMacSystem(ds.run, &fakeLoader{})
 		s.Refresh(ctx)
 		n := len(ds.calls)
 		if err := s.CreateAccount(ctx, "fleet-web", "/opt/fleet/web"); err == nil {
@@ -289,7 +290,7 @@ func TestMacCreateAccountRefuses(t *testing.T) {
 
 func TestMacJobs(t *testing.T) {
 	ds := newFakeDS()
-	s := newMacSystem(ds.run)
+	s := newMacSystem(ds.run, &fakeLoader{})
 	ctx := context.Background()
 	if loaded, running, err := s.JobState(ctx, macLabel); loaded || running || err != nil {
 		t.Fatal(loaded, running, err)
@@ -307,31 +308,40 @@ func TestMacJobs(t *testing.T) {
 	if _, _, err := s.JobState(ctx, macLabel); err == nil {
 		t.Fatal("exit 5")
 	}
-	// BootoutJob waits for launchd to let go of the job, and gives up after bootoutWait.
-	ds.print["system/"+macLabel] = 0
-	var slept time.Duration
-	s.sleep = func(d time.Duration) {
-		if slept += d; slept >= 300*time.Millisecond {
-			delete(ds.print, "system/"+macLabel)
-		}
-	}
-	if err := s.BootoutJob(ctx, macLabel); err != nil || slept != 300*time.Millisecond {
-		t.Fatal(err, slept)
-	}
-	ds.print["system/"+macLabel] = 0
-	slept = 0
-	s.sleep = func(d time.Duration) { slept += d }
-	if err := s.BootoutJob(ctx, macLabel); err == nil || slept != bootoutWait {
-		t.Fatal(err, slept)
-	}
+	// Loading and unloading go through the loader, by unit name; disable and enable stay here.
+	fl := &fakeLoader{}
+	s.loader = fl
 	ds.calls = nil
 	s.DisableJob(ctx, macLabel)
 	s.EnableJob(ctx, macLabel)
-	s.BootstrapJob(ctx, macPlist)
-	if fmt.Sprint(ds.calls) != "[[/bin/launchctl disable system/"+macLabel+"] [/bin/launchctl enable system/"+macLabel+
-		"] [/bin/launchctl bootstrap system "+macPlist+"]]" {
+	if err := s.BootstrapJob(ctx, macLabel); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BootoutJob(ctx, macLabel+"-api"); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(ds.calls) != "[[/bin/launchctl disable system/"+macLabel+"] [/bin/launchctl enable system/"+macLabel+"]]" {
 		t.Fatal(ds.calls)
 	}
+	if fmt.Sprint(fl.calls) != "[load fleet-web.service unload fleet-web-api.service]" {
+		t.Fatal(fl.calls)
+	}
+	// The loader's error is the step's.
+	fl.err = loader.ErrMissing
+	if err := s.BootstrapJob(ctx, macLabel); !errors.Is(err, loader.ErrMissing) {
+		t.Fatal(err)
+	}
+}
+
+// fakeLoader stands for loader.Client: it records each request.
+type fakeLoader struct {
+	calls []string
+	err   error
+}
+
+func (f *fakeLoader) Do(_ context.Context, op, unit string) error {
+	f.calls = append(f.calls, op, unit)
+	return f.err
 }
 
 func TestParseDisabled(t *testing.T) {
@@ -346,7 +356,7 @@ func TestParseDisabled(t *testing.T) {
 }
 
 func TestMacSystemdRefused(t *testing.T) {
-	s := newMacSystem(newFakeDS().run)
+	s := newMacSystem(newFakeDS().run, &fakeLoader{})
 	if err := s.RestartUnit(context.Background(), "x.service"); !errors.Is(err, errSystem) {
 		t.Fatal(err)
 	}

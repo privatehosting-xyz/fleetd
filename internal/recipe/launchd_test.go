@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 	"github.com/privatehosting-xyz/fleetd/internal/seatbelt"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -69,15 +70,14 @@ func (f *fakeLaunchd) JobState(_ context.Context, l string) (bool, bool, error) 
 
 // BootstrapJob loads the job as launchd does: refused when disabled, when loaded already or when
 // the file is missing, and started at once (RunAtLoad).
-func (f *fakeLaunchd) BootstrapJob(_ context.Context, plist string) error {
+func (f *fakeLaunchd) BootstrapJob(_ context.Context, l string) error {
 	if err := f.fail("BootstrapJob"); err != nil {
 		return err
 	}
-	b, err := os.ReadFile(filepath.Join(f.root, plist))
+	b, err := os.ReadFile(filepath.Join(f.root, "/Library/LaunchDaemons", l+".plist"))
 	if err != nil {
 		return err
 	}
-	l := strings.TrimSuffix(filepath.Base(plist), ".plist")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.disabled[l] {
@@ -258,6 +258,28 @@ func TestRenderPlist(t *testing.T) {
 	// The XML is well formed: the profile's quotes and parentheses are escaped too.
 	if strings.Contains(strings.SplitN(b, "<dict>", 2)[1], `"`) {
 		t.Fatal("unescaped quote")
+	}
+}
+
+// The loader accepts every property list renderPlist writes, and loads it exactly as written,
+// less the comment.
+func TestRenderPlistPassesLoader(t *testing.T) {
+	for _, restart := range []string{"no", "on-failure", "always"} {
+		v := *macRecipe(1).Steps[3].Unit
+		v.Restart = restart
+		b := renderPlist("web", &v)
+		canon, word := loader.Check(b, macLabel)
+		if word != "" {
+			t.Fatalf("restart %s: refused %s", restart, word)
+		}
+		lines := strings.Split(string(b), "\n")
+		want := strings.Join(append(lines[:2:2], lines[3:]...), "\n")
+		if !strings.HasPrefix(lines[2], "<!-- ") || string(canon) != want {
+			t.Fatalf("restart %s:\n%s\nwant\n%s", restart, canon, want)
+		}
+		if lbl, ok := loader.UnitLabel(v.Name); !ok || lbl != macLabel {
+			t.Fatalf("label %q %v", lbl, ok)
+		}
 	}
 }
 

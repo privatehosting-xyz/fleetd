@@ -151,7 +151,7 @@ func (o *Options) checkAllParents() error {
 	l := o.Layout
 	paths := append([]string{l.PolicyDir, filepath.Dir(l.Binary), l.StateDir, l.Service}, l.RecipeDirs...)
 	if l.OS == "darwin" {
-		paths = append(paths, l.LogDir, l.NewsysConf)
+		paths = append(paths, l.LogDir, l.NewsysConf, l.LoaderService, l.LoaderQueue)
 	}
 	for _, p := range paths {
 		if _, err := o.planParents(filepath.Dir(p), filepath.Base(p)); err != nil {

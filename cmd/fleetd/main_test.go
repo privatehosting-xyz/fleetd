@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -611,6 +612,45 @@ func TestInstallGivesARealRunnerThatWorks(t *testing.T) {
 		e.main(context.Background(), []string{"install"})
 		if !checked {
 			t.Fatalf("%s: install did not reach the installer: %s", goos, b.errOut.String())
+		}
+	}
+}
+
+// TestLoaderFact: a Mac without the loader job says so in its facts; Linux never does.
+func TestLoaderFact(t *testing.T) {
+	for _, tc := range []struct {
+		goos    string
+		present bool
+		want    string
+	}{
+		{"darwin", false, "[other loader_missing]"},
+		{"darwin", true, "[other]"},
+		{"linux", false, "[other]"},
+	} {
+		e := &env{goos: tc.goos, hasLoader: func() bool { return tc.present }}
+		if got := fmt.Sprint(e.loaderErrors([]string{"other"})); got != tc.want {
+			t.Errorf("%s present=%v: %s", tc.goos, tc.present, got)
+		}
+	}
+}
+
+// TestLoaderCommand: fleetd loader runs only as launchd starts it on macOS, as root.
+func TestLoaderCommand(t *testing.T) {
+	var out bytes.Buffer
+	for _, tc := range []struct {
+		goos string
+		euid int
+		args []string
+		want int
+	}{
+		{"linux", 0, []string{"loader", "--launchd"}, exitUsage},
+		{"darwin", 0, []string{"loader"}, exitUsage},
+		{"darwin", 0, []string{"loader", "--launchd", "x"}, exitUsage},
+		{"darwin", 501, []string{"loader", "--launchd"}, exitFail},
+	} {
+		e := &env{goos: tc.goos, stdout: &out, stderr: &out, geteuid: func() int { return tc.euid }}
+		if st := e.main(context.Background(), tc.args); st != tc.want {
+			t.Errorf("%s %d %q: %d", tc.goos, tc.euid, tc.args, st)
 		}
 	}
 }

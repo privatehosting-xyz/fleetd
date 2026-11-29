@@ -41,3 +41,31 @@ func TestLaunchdPlistLints(t *testing.T) {
 		}
 	}
 }
+
+// TestLoaderPlistLints: plutil reads the loader's plist as launchd will.
+func TestLoaderPlistLints(t *testing.T) {
+	if _, err := os.Stat(plutilPath); err != nil {
+		if os.Getenv("FLEETD_DARWIN_TESTS") == "1" {
+			t.Fatal("no plutil")
+		}
+		t.Skip("no plutil")
+	}
+	p := filepath.Join(t.TempDir(), "loader.plist")
+	if err := os.WriteFile(p, []byte(LoaderPlist(Darwin)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(plutilPath, "-lint", p).CombinedOutput(); err != nil {
+		t.Fatalf("plutil -lint: %v %s", err, out)
+	}
+	for key, want := range map[string]string{
+		"Label":              Darwin.LoaderLabel,
+		"ProgramArguments.0": Darwin.Binary,
+		"ProgramArguments.1": "loader",
+		"QueueDirectories.0": Darwin.LoaderQueue + "/req",
+	} {
+		out, err := exec.Command(plutilPath, "-extract", key, "raw", "-o", "-", p).Output()
+		if got := strings.TrimSuffix(string(out), "\n"); err != nil || got != want {
+			t.Errorf("%s is %q (%v), want %q", key, got, err, want)
+		}
+	}
+}

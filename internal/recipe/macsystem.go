@@ -9,9 +9,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
+	"github.com/privatehosting-xyz/fleetd/internal/loader"
 )
 
 // The programs macSystem runs. Both ship with macOS at these paths.
@@ -32,22 +32,24 @@ const (
 	macMaxID = 499
 )
 
-// bootoutWait is how long BootoutJob waits for launchd to let go of a job, which it stops first.
-const bootoutWait = 15 * time.Second
-
 // macSystem is the real System on macOS: accounts in the local directory through dscl, services
 // through launchctl in the system domain. The daemon runs as root there, under a seatbelt
 // profile that leaves the directory service and launchd reachable.
 type macSystem struct {
-	run   runner
-	euid  func() int
-	sleep func(time.Duration)
-	users []dsRecord // as of the last Refresh; nil before
-	group []dsRecord
+	run    runner
+	loader jobLoader
+	euid   func() int
+	users  []dsRecord // as of the last Refresh; nil before
+	group  []dsRecord
 }
 
-func newMacSystem(run runner) *macSystem {
-	return &macSystem{run: run, euid: os.Geteuid, sleep: time.Sleep}
+// jobLoader is the loader job, as loader.Client asks it.
+type jobLoader interface {
+	Do(ctx context.Context, op, unit string) error
+}
+
+func newMacSystem(run runner, l jobLoader) *macSystem {
+	return &macSystem{run: run, loader: l, euid: os.Geteuid}
 }
 
 // dsRecord is one directory record as dscl -plist gives it: each attribute, without its
@@ -493,6 +495,9 @@ const launchctlNoService = 113
 
 func (s *macSystem) JobState(ctx context.Context, label string) (bool, bool, error) {
 	out, code, err := s.run(ctx, []string{launchctlPath, "print", "system/" + label})
+	if code == launchctlNoService {
+		err = exitOnly(err)
+	}
 	switch {
 	case err != nil:
 		return false, false, err
@@ -504,27 +509,17 @@ func (s *macSystem) JobState(ctx context.Context, label string) (bool, bool, err
 	return true, facts.ParseLaunchctlPrint(out) == "running", nil
 }
 
-func (s *macSystem) BootstrapJob(ctx context.Context, plist string) error {
-	return s.mustRun(ctx, launchctlPath, "bootstrap", "system", plist)
+// BootstrapJob and BootoutJob go through the loader job: launchd loads no job for a caller in a
+// sandbox. The loader checks the job's property list itself before it loads it.
+func (s *macSystem) BootstrapJob(ctx context.Context, label string) error {
+	return s.loader.Do(ctx, loader.OpLoad, unitOfLabel(label))
 }
 
-// BootoutJob asks launchd to unload the job, whatever its status says (a job that is not loaded
-// gives one), then waits until launchd no longer has it.
+// BootoutJob has the loader unload the job; it answers once launchd no longer has it. A job that
+// is not loaded is no error.
 func (s *macSystem) BootoutJob(ctx context.Context, label string) error {
-	if _, _, err := s.run(ctx, []string{launchctlPath, "bootout", "system/" + label}); err != nil {
-		return err
-	}
-	for waited := time.Duration(0); ; waited += 100 * time.Millisecond {
-		loaded, _, err := s.JobState(ctx, label)
-		if err != nil {
-			return err
-		}
-		if !loaded {
-			return nil
-		}
-		if waited >= bootoutWait || ctx.Err() != nil {
-			return errSystem
-		}
-		s.sleep(100 * time.Millisecond)
-	}
+	return s.loader.Do(ctx, loader.OpUnload, unitOfLabel(label))
 }
+
+// unitOfLabel is the unit name of a recipe's job label.
+func unitOfLabel(label string) string { return strings.TrimPrefix(label, launchdPrefix) + ".service" }

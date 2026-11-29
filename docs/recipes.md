@@ -267,7 +267,12 @@ nothing. A step reports only its status (`changed`, `unchanged` or `failed`) and
 that write a file, the SHA-256 of the file now in place. A failure is a fixed word: `symlink`,
 `not_directory`, `not_regular`, `unsafe_directory`, `missing_parent`, `io`, `no_account`,
 `account_mismatch`, `unit_exists`, `unit_changed`, `data_in_use`, `download`, `size_mismatch`,
-`hash_mismatch`, `no_space`, `bad_archive`, `archive_too_large`, `timeout` or `system`.
+`hash_mismatch`, `no_space`, `bad_archive`, `archive_too_large`, `timeout` or `system`, and on
+macOS `loader_missing` (the loader job is not installed) or `loader_refused` (it refused to load
+the job; its word is in the daemon's log). The word is all the fleet server gets: a failing step
+is logged on the machine at error level with its index, id and action and the real error,
+including up to 4 KiB of what a command wrote to standard error, on one line with control
+characters replaced.
 
 ### file.put
 
