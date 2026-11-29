@@ -24,8 +24,9 @@ server and answers a fixed set of versioned actions. It never listens on a port.
 - **Commands.** Every command is signed by the server identity, bound to this machine, this
   session and an expiry, and names an action and its version. Unknown fields, unknown actions and
   oversized messages are refused. There are two read-only actions, `daemon.ping@1` and
-  `facts.report@1`, one that changes the machine, `recipe.apply@1`, and `inference.chat@1`, which
-  streams a chat from the model server on the machine's loopback.
+  `facts.report@1`, three that change the machine, `recipe.apply@1`, `model.fetch@1` and
+  `model.remove@1`, and `inference.chat@1`, which streams a chat from the model server on the
+  machine's loopback.
 - **Inference.** `inference.chat@1` sends one chat at a time to `127.0.0.1:11434/api/chat` (a
   constant; no redirects, no proxy) with a body built from a fixed set of fields, and streams the
   answer back as `inference.delta` messages ending in a machine-signed `inference.done` that
@@ -41,6 +42,12 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   where the daemon runs as root (see Privilege); on macOS the daemon does not offer
   `recipe.apply` and refuses it as `unsupported`. See [docs/recipes.md](docs/recipes.md), and
   [docs/examples](docs/examples) for an unsigned example that installs a local model server.
+- **Models.** `model.fetch@1` loads one model into the local model server from an owner-signed
+  model list that pins each blob by size and SHA-256 and names the hosts it may come from. The
+  daemon downloads the blobs itself, inside its sandbox, into a root-only staging folder, checks
+  them, and uploads them only to `127.0.0.1:11434`; `model.remove@1` deletes one. Like recipes they
+  need Linux and the full sandbox. See [docs/models.md](docs/models.md), and
+  [docs/examples/models/example-list.json](docs/examples/models/example-list.json) for an example list.
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
   and whether a container is unprivileged), whether the daemon runs as root (`privileged`), which

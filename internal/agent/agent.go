@@ -25,6 +25,7 @@ import (
 
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/inference"
+	models "github.com/privatehosting-xyz/fleetd/internal/model"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -67,6 +68,9 @@ type Config struct {
 
 	// Inference runs inference.chat commands. Nil means the daemon does not know the action.
 	Inference *inference.Engine
+
+	// Models runs model.fetch and model.remove commands. Nil means the daemon does not know them.
+	Models *models.Engine
 
 	// Writer timings; tests shorten them. Zero means BackpressureTimeout and MinDeltaInterval.
 	backpressure  time.Duration
@@ -143,10 +147,13 @@ var Actions = []string{proto.ActionRef(proto.ActionPing, 1), proto.ActionRef(pro
 var (
 	refRecipeApply   = proto.ActionRef(proto.ActionRecipeApply, 1)
 	refInferenceChat = proto.ActionRef(proto.ActionInferenceChat, 1)
+	refModelFetch    = proto.ActionRef(proto.ActionModelFetch, 1)
+	refModelRemove   = proto.ActionRef(proto.ActionModelRemove, 1)
 )
 
 // actions lists Actions, recipe.apply@1 when this daemon applies recipes (on Linux, with an
-// owner key built in) and inference.chat@1 when it runs chats. The server sends only what the
+// owner key built in), inference.chat@1 when it runs chats and model.fetch@1 and model.remove@1
+// when it loads models (where it applies recipes). The server sends only what the
 // hello lists, so an older daemon is never sent an action it does not know.
 func (c *Config) actions() []string {
 	out := append([]string(nil), Actions...)
@@ -155,6 +162,9 @@ func (c *Config) actions() []string {
 	}
 	if c.Inference != nil {
 		out = append(out, refInferenceChat)
+	}
+	if c.Models != nil && c.Models.Advertise() {
+		out = append(out, refModelFetch, refModelRemove)
 	}
 	return out
 }
@@ -554,6 +564,9 @@ func (s *session) accept(ctx context.Context, sc proto.SignedCommand, jobs chan<
 	if proto.ActionRef(cmd.Action, cmd.Version) == refInferenceChat && s.a.cfg.Inference != nil {
 		return s.acceptChat(ctx, cmd)
 	}
+	if ref := proto.ActionRef(cmd.Action, cmd.Version); (ref == refModelFetch || ref == refModelRemove) && s.a.cfg.Models != nil {
+		return s.acceptModel(ctx, cmd)
+	}
 	s.mu.Lock()
 	s.remember(cmd.ID, nil)
 	s.mu.Unlock()
@@ -813,5 +826,40 @@ func (s *session) runChat(ctx context.Context, cmd proto.Command, job *inference
 	}
 	if err != nil {
 		log.Warn("sending inference done", "id", cmd.ID, "err", err)
+	}
+}
+
+// acceptModel takes the one model action slot for a model.fetch or model.remove and runs it in
+// its own goroutine, outside the workers: a fetch can take hours and must not hold a worker. A
+// command refused because the slot is taken is not remembered, so it may be sent again later. The
+// action is bound to the session: when the session ends it is cancelled, and the same command
+// sent again resumes from what the staging folder and the model server hold.
+func (s *session) acceptModel(ctx context.Context, cmd proto.Command) error {
+	job, rerr := s.a.cfg.Models.Reserve()
+	if rerr != nil {
+		return s.reply(ctx, cmd.ID, nil, rerr)
+	}
+	s.mu.Lock()
+	s.remember(cmd.ID, nil)
+	s.mu.Unlock()
+	go s.runModel(ctx, cmd, job)
+	return nil
+}
+
+func (s *session) runModel(ctx context.Context, cmd proto.Command, job *models.Job) {
+	var data json.RawMessage
+	var rerr *proto.ResultError
+	if cmd.Action == proto.ActionModelFetch {
+		data, rerr = job.Fetch(ctx, cmd.Args)
+	} else {
+		data, rerr = job.Remove(ctx, cmd.Args)
+	}
+	// The slot is free before the result is sent, so the next model command may follow it.
+	job.Release()
+	if ctx.Err() != nil {
+		return
+	}
+	if err := s.reply(ctx, cmd.ID, data, rerr); err != nil {
+		s.a.cfg.Logger.Warn("sending result", "id", cmd.ID, "err", err)
 	}
 }

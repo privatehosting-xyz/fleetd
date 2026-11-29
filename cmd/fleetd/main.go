@@ -37,6 +37,7 @@ import (
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/inference"
 	"github.com/privatehosting-xyz/fleetd/internal/install"
+	"github.com/privatehosting-xyz/fleetd/internal/model"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
 	"github.com/privatehosting-xyz/fleetd/internal/snapshot"
@@ -315,6 +316,7 @@ func (e *env) run(ctx context.Context, args []string) int {
 	// The sandbox is read from /proc again for each report and each recipe: a mount that appears
 	// later where none may be ends recipes from then on.
 	sandboxed := func() bool { sb, _ := e.sandbox(context.Background()); return sb == proto.SandboxFull }
+	recipes := recipeEngine(log, dir, enr.Class, sys, sandboxed)
 	cfg := agent.Config{
 		URL: enr.URL, Identity: enr.IdentityKey(), Machine: enr.Machine, Key: key, Version: version,
 		Facts: func(ctx context.Context) proto.Facts {
@@ -337,7 +339,9 @@ func (e *env) run(ctx context.Context, args []string) int {
 			return f
 		},
 		Logger:  log,
-		Recipes: recipeEngine(log, dir, enr.Class, sys, sandboxed),
+		Recipes: recipes,
+		// Models are loaded where recipes are applied, from owner-signed model lists only.
+		Models: modelEngine(log, dir, enr.Class, recipes),
 		// Chats go to the model server on this machine's loopback only.
 		Inference: inference.New(inference.Config{}),
 	}
@@ -694,6 +698,23 @@ func recipeEngine(log *slog.Logger, dir state.Dir, class string, sys recipe.Syst
 		Sandboxed: sandboxed,
 	})
 	// Downloads and unpacked trees a crash left behind are removed before any command is taken.
+	eng.Cleanup()
+	return eng
+}
+
+// modelEngine returns the engine for model.fetch and model.remove. It trusts the same owner keys
+// as recipes, fails closed the same way, and loads models only where recipes are applied: on
+// Linux, as root, in the full sandbox. The daemon downloads blobs itself, with file.fetch's client.
+func modelEngine(log *slog.Logger, dir state.Dir, class string, recipes *recipe.Engine) *model.Engine {
+	keys, err := recipe.EmbeddedOwnerKeys()
+	if err != nil {
+		keys = nil // already logged by recipeEngine
+	}
+	eng := model.New(model.Config{
+		OwnerKeys: keys, Class: class, Store: dir, Supported: recipes.Supported,
+		Downloader: recipe.NewDownloader(recipe.DownloaderConfig{}), Logger: log,
+	})
+	// Staged blobs a crash left that the held list does not pin are removed before any command.
 	eng.Cleanup()
 	return eng
 }

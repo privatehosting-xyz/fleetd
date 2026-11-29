@@ -1,0 +1,33 @@
+{
+  "kind": "fleet-model-list",
+  "format": 1,
+  "version": 1,
+  "class": "inference",
+  "allowed_hosts": ["registry.example.com", "cdn.example.com"],
+  "min_free_bytes": 10737418240,
+  "max_total_bytes": 107374182400,
+  "models": [
+    {
+      "name": "example-model",
+      "tag": "8b-example",
+      "source": "https://registry.example.com/v2/library/example-model",
+      "layers": [
+        {
+          "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "size": 4920000000,
+          "media_type": "application/vnd.ollama.image.model"
+        },
+        {
+          "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "size": 1400,
+          "media_type": "application/vnd.ollama.image.template"
+        },
+        {
+          "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "size": 96,
+          "media_type": "application/vnd.ollama.image.params"
+        }
+      ]
+    }
+  ]
+}

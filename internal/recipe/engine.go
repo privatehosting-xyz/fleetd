@@ -141,6 +141,10 @@ func NewEngine(cfg Config) *Engine {
 // applied (Linux, as root, under the full sandbox) and an owner key is built in.
 func (e *Engine) Advertise() bool { return e.supported() && len(e.cfg.OwnerKeys) > 0 }
 
+// Supported reports whether recipes are applied here: Linux, as root, under the full sandbox, as
+// the sandbox is now. It does not ask for an owner key.
+func (e *Engine) Supported() bool { return e.supported() }
+
 func (e *Engine) supported() bool {
 	return e.cfg.System != nil && e.cfg.System.Privileged() && e.cfg.Sandboxed != nil && e.cfg.Sandboxed()
 }
