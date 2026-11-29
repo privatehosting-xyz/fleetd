@@ -48,6 +48,12 @@
 // SignedResult. The daemon sends a Heartbeat every heartbeat interval and the server answers each
 // with a HeartbeatAck. Either side may end the session with a Goodbye.
 //
+// An inference.chat command that is accepted is answered with an OK SignedResult, then
+// InferenceDelta messages (TypeInferenceDelta) and one SignedInferenceDone (TypeInferenceDone)
+// carrying the length and SHA-256 of all the deltas' text. The server may stop it with an
+// InferenceCancel (TypeInferenceCancel). The daemon writes results, recipe steps, heartbeats and
+// dones ahead of waiting deltas. See docs/inference.md.
+//
 // # Replay and ordering
 //
 // A command names the machine and the session it is for and carries an expiry. A read-only command

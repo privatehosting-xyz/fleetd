@@ -35,6 +35,7 @@ import (
 
 	"github.com/privatehosting-xyz/fleetd/internal/agent"
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
+	"github.com/privatehosting-xyz/fleetd/internal/inference"
 	"github.com/privatehosting-xyz/fleetd/internal/install"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
 	"github.com/privatehosting-xyz/fleetd/internal/recipe"
@@ -337,6 +338,8 @@ func (e *env) run(ctx context.Context, args []string) int {
 		},
 		Logger:  log,
 		Recipes: recipeEngine(log, dir, enr.Class, sys, sandboxed),
+		// Chats go to the model server on this machine's loopback only.
+		Inference: inference.New(inference.Config{}),
 	}
 	if e.agentConfig != nil {
 		e.agentConfig(&cfg)
