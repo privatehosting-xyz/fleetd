@@ -82,6 +82,9 @@ type InferenceChatArgs struct {
 	// TemperatureMilli is the temperature in thousandths, 0 to MaxChatTemperatureMilli. Absent
 	// leaves the model's own.
 	TemperatureMilli *int `json:"temperature_milli,omitempty"`
+	// Think asks a reasoning model to reason and pass its reasoning on, as text between <think>
+	// and </think> ahead of the answer. Absent or false is the default: no reasoning.
+	Think bool `json:"think,omitempty"`
 	// TimeoutMS bounds the chat, MinChatTimeoutMS to MaxChatTimeoutMS.
 	TimeoutMS int64 `json:"timeout_ms,omitempty"`
 }

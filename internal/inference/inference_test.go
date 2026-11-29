@@ -763,3 +763,86 @@ func TestWhitespaceAfterReasoningIsEmpty(t *testing.T) {
 		t.Fatalf("got %q %+v", text, out)
 	}
 }
+
+func thinkArgs() proto.InferenceChatArgs {
+	a := args("llama3")
+	a.Think = true
+	return a
+}
+
+func TestThinkOnPassedOn(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("hmm "), thinkPiece("well"), piece("yes"), doneLine))
+	text, out := f.run(t, thinkArgs())
+	if text != "<think>hmm well</think>yes" || out.Stop != proto.InferenceStopStop || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.Contains(string(f.body), `"think":true`) {
+		t.Errorf("body %s", f.body)
+	}
+}
+
+func TestThinkOnOnlyReasoningIsNotEmptyAnswer(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("hmm"),
+		`{"done":true,"done_reason":"length","eval_count":64,"eval_duration":500}`))
+	text, out := f.run(t, thinkArgs())
+	if text != "<think>hmm</think>" || out.Stop != proto.InferenceStopLength || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+}
+
+func TestThinkOnNoReasoningSendsPlainText(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(piece("yes"), doneLine))
+	text, out := f.run(t, thinkArgs())
+	if text != "yes" || out.Stop != proto.InferenceStopStop {
+		t.Fatalf("got %q %+v", text, out)
+	}
+}
+
+func TestThinkRejectedFallsBackToOff(t *testing.T) {
+	f := newFake(t)
+	var bodies []string
+	f.chat.Store(handler(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		bodies = append(bodies, string(f.body))
+		n := len(bodies)
+		f.mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"\"llama3:latest\" does not support thinking"}`)
+			return
+		}
+		lines(thinkPiece("ignored"), piece("ok"), doneLine)(w, r)
+	}))
+	text, out := f.run(t, thinkArgs())
+	if text != "ok" || out.Stop != proto.InferenceStopStop || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(bodies) != 2 || !strings.Contains(bodies[0], `"think":true`) || !strings.Contains(bodies[1], `"think":false`) {
+		t.Fatalf("bodies %q", bodies)
+	}
+}
+
+func TestThinkCountsAgainstCap(t *testing.T) {
+	f := newFake(t)
+	chunk := strings.Repeat("€", 1000)
+	var ls []string
+	for n := 0; n <= proto.MaxChatOutputBytes; n += len(chunk) {
+		ls = append(ls, thinkPiece(chunk))
+	}
+	ls = append(ls, piece("never"), doneLine)
+	f.chat.Store(lines(ls...))
+	text, out := f.run(t, thinkArgs())
+	if out.Stop != proto.InferenceStopOutputCap || out.Error != "" {
+		t.Fatalf("outcome %+v", out)
+	}
+	if len(text) > proto.MaxChatOutputBytes || !strings.HasSuffix(text, "</think>") || !utf8.ValidString(text) || strings.Contains(text, "never") {
+		t.Fatalf("%d bytes, tail %q", len(text), text[len(text)-20:])
+	}
+}

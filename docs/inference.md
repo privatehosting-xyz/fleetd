@@ -30,8 +30,9 @@ The request body is built from a typed struct, so it can only ever hold these fi
 | `options.num_predict` | `max_tokens`, default 1024 |
 | `options.num_ctx` | `context_tokens`, default 4096 |
 | `options.temperature` | `temperature_milli / 1000`, only when given |
+| `think` | `true` when the chat sets `think`, otherwise `false` (see Reasoning models) |
 
-Images, tools, `format`, `template`, `raw`, `think` and a top-level `system` cannot be sent.
+Images, tools, `format`, `template`, `raw` and a top-level `system` cannot be sent.
 A system prompt can only be a message with the `system` role.
 
 ## Arguments
@@ -43,6 +44,7 @@ A system prompt can only be a message with the `system` role.
   "max_tokens": 256,
   "context_tokens": 4096,
   "temperature_milli": 700,
+  "think": false,
   "timeout_ms": 60000
 }
 ```
@@ -56,6 +58,7 @@ Unknown fields, duplicate keys and invalid UTF-8 are refused.
 | `max_tokens` | 0 (default 1024) to 4096 |
 | `context_tokens` | 0 (default 4096) or 256 to 8192 |
 | `temperature_milli` | 0 to 2000, in thousandths; omitted means the model's own |
+| `think` | optional boolean, default `false`: let a reasoning model reason and pass its reasoning on (see Reasoning models). A daemon older than this field refuses a chat that has it as `bad_args`. |
 | `timeout_ms` | 0 (default 120000) or 1000 to 300000: a duration counted from when the daemon accepts the chat, not a time of day, so the two clocks need not agree |
 
 ## The exchange
@@ -178,16 +181,32 @@ A refusal is the command's result, with `ok` false, an error code and a fixed wo
 
 ## Reasoning models
 
-The daemon asks the model server not to reason (`"think": false` in the chat request), so a
-reasoning model spends `max_tokens` on the answer. Ollama accepts the field for every model.
-As a fallback for other or older servers, a 400 whose body mentions think is answered by one more
-request without the field, before anything was sent on; any other 400 is `upstream_status`.
+By default (`think` absent or false) the daemon asks the model server not to reason (`"think":
+false` in the chat request), so a reasoning model spends `max_tokens` on the answer. Ollama
+accepts the field for every model.
 
 Some models reason even with reasoning turned off. The model server keeps that text apart from
-the answer, and the daemon never passes it on. When the chat ends with reasoning but no answer
+the answer, and the daemon does not pass it on. When the chat ends with reasoning but no answer
 text (nothing but whitespace counts as none), the done's `stop` is `empty_answer` (unless it was cut at
 the size limit or ended for another reason). A server older than this word does not know it and
 rejects such a done, so update it before the daemon.
+
+With `think: true` the daemon sends `"think": true`, and passes the model's reasoning on as
+text in the same delta stream, hashed and counted like the rest: `<think>`, the reasoning, then
+`</think>`, then the answer. The block opens at the first reasoning text and closes before the
+first answer text, or at the end of the chat if no answer came. A model that does not reason
+sends plain text with no block. Reasoning bytes count against the 256 KiB reply limit; when the
+limit is reached inside reasoning the block is closed (room for the closing tag is kept back)
+and the chat ends `output_cap`. A chat that asked to think and got only reasoning is not
+`empty_answer`: it ends with the model's own reason (`stop` or `length`), and the reply is the
+block alone.
+
+A model that does not support thinking is refused by Ollama with a 400 whose body mentions
+think ("does not support thinking"). The daemon then asks once more with `"think": false`, before
+anything was sent on, so the chat runs as if `think` was not set and any reasoning the model
+still sends is dropped as above. It is not an error and nothing tells the caller. As a further
+fallback for other or older servers, a 400 that names think to that request is answered by one
+more request without the field; any other 400 is `upstream_status`.
 
 ## Done errors
 
@@ -195,9 +214,9 @@ rejects such a done, so update it before the daemon.
 |---|---|
 | `stop` | the model ended its answer |
 | `length` | the model reached `max_tokens` |
-| `output_cap` | the daemon stopped the model at 256 KiB of text |
+| `output_cap` | the daemon stopped the model at 256 KiB of text (reasoning included) |
 | `other` | the model server gave another reason |
-| `empty_answer` | the model sent reasoning text but no answer (its `max_tokens` went to reasoning); the reasoning is not passed on, and `bytes` is 0 unless whitespace came back |
+| `empty_answer` | the model sent reasoning text but no answer (its `max_tokens` went to reasoning) and `think` was not set; the reasoning is not passed on, and `bytes` is 0 unless whitespace came back |
 
 | `error` | Why |
 |---|---|
