@@ -22,7 +22,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -172,7 +171,7 @@ func fetchStep(url string, content []byte, unpack *UnpackSpec) Step {
 func sumBytes(b []byte) string { return sum(string(b)) }
 
 func fetchRecipe(version int, steps ...Step) *Recipe {
-	return &Recipe{Format: 1, Name: "web", Class: "gpu", OS: runtime.GOOS, Version: version, Values: []ValueDecl{}, Steps: steps}
+	return &Recipe{Format: 1, Name: "web", Class: "gpu", OS: testOS, Version: version, Values: []ValueDecl{}, Steps: steps}
 }
 
 func randomBytes(t *testing.T, n int) []byte {

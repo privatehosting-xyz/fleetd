@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -44,8 +43,9 @@ type Config struct {
 	// System changes the machine. Nil means recipes are not applied here; every apply is refused
 	// as unsupported.
 	System System
-	// Sandboxed reports whether the daemon runs under the full sandbox, as /proc shows it now (see
-	// cmd/fleetd). It is asked before recipe.apply is advertised, before each apply, again once
+	// Sandboxed reports whether the daemon runs under its sandbox as it is now (see cmd/fleetd): on
+	// Linux the full systemd sandbox, as /proc shows it; on macOS the seatbelt profile, as a probe
+	// of the directories it denies shows it. It is asked before recipe.apply is advertised, before each apply, again once
 	// the apply holds its lock and before each step. When it is nil or false before the seq is
 	// spent the apply is refused as unsupported and no state is touched; later the apply stops
 	// before the next step, as failed with the same word: recipes are applied only by a daemon
@@ -78,6 +78,9 @@ type Config struct {
 	// allowLocal, in tests only, lets file.fetch reach the loopback test server. It has no effect
 	// outside a test binary (see fetchDialControl).
 	allowLocal bool
+	// In tests: the platform a recipe must be for (empty: the one this daemon was built for), so
+	// the darwin steps are tested on Linux too.
+	goos, goarch string
 }
 
 // Bounds of a file.fetch step. It is given StepTimeout, plus its declared size at fetchMinRate,
@@ -139,15 +142,18 @@ func NewEngine(cfg Config) *Engine {
 	if cfg.applyMax <= 0 {
 		cfg.applyMax = applyMaxTotal
 	}
+	if cfg.goos == "" {
+		cfg.goos, cfg.goarch = runtime.GOOS, runtime.GOARCH
+	}
 	return &Engine{cfg: cfg}
 }
 
 // Advertise reports whether this daemon lists recipe.apply@1 in its hello: only where recipes are
-// applied (Linux, as root, under the full sandbox) and an owner key is built in.
+// applied (Linux or macOS, as root, under the daemon's sandbox) and an owner key is built in.
 func (e *Engine) Advertise() bool { return e.supported() && len(e.cfg.OwnerKeys) > 0 }
 
-// Supported reports whether recipes are applied here: Linux, as root, under the full sandbox, as
-// the sandbox is now. It does not ask for an owner key.
+// Supported reports whether recipes are applied here: as root, under the daemon's sandbox as it is
+// now (the full one on Linux, the seatbelt profile on macOS). It does not ask for an owner key.
 func (e *Engine) Supported() bool { return e.supported() }
 
 func (e *Engine) supported() bool {
@@ -298,8 +304,9 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	}
 	r, err := Parse(args.Recipe)
 	if err != nil {
-		// Signed by the owner but not valid for this daemon (a newer format, perhaps).
-		log.Warn("signed recipe refused", "err", err)
+		// Signed by the owner, or taken unsigned in development mode, but not valid for this daemon
+		// (a newer format, perhaps, or a step this system does not allow).
+		log.Warn("recipe refused", "unsigned", unsigned, "err", err)
 		return nil, refuse(proto.RecipeBadRecipe)
 	}
 	if r.Class != e.cfg.Class {
@@ -307,7 +314,7 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	}
 	// The platform is the one this daemon was built for, never one the machine reports, so a
 	// recipe written for Linux is never run on another system whatever the facts say.
-	if !r.ForPlatform(runtime.GOOS, runtime.GOARCH) {
+	if !r.ForPlatform(e.cfg.goos, e.cfg.goarch) {
 		return nil, refuse(proto.RecipeWrongPlatform)
 	}
 	if unsigned {
@@ -398,7 +405,7 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		}
 		e.at("step")
 		if !e.supported() {
-			log.Warn("recipe stopped: the daemon is no longer in the full sandbox", "recipe", r.Name, "step", s.ID)
+			log.Warn("recipe stopped: the daemon is no longer in its sandbox", "recipe", r.Name, "step", s.ID)
 			return data(), &proto.ResultError{Code: proto.ErrCodeFailed, Message: proto.RecipeUnsupported}
 		}
 		// A step is not cut off when the session ends: stopping a change half way helps nothing.
@@ -426,12 +433,11 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 	}
 	// Fingerprints of paths this recipe no longer writes are dropped, but for unit files that were
 	// linked when the run started: a unit a later version leaves out stays linked, and only its
-	// fingerprint lets unit.remove check its file before systemctl disable reads it. unit.remove
-	// drops it.
+	// fingerprint lets unit.remove check its file before systemctl disable reads it, or know a
+	// launchd job as this recipe's. unit.remove drops it.
 	kept := map[string]string{}
-	units, _ := unitPath(r.Name, "")
 	for p, fp := range run.files {
-		if strings.HasPrefix(p, units) {
+		if _, ok := unitFromPath(r.OS, r.Name, p); ok {
 			kept[p] = fp
 		}
 	}
@@ -441,7 +447,7 @@ func (e *Engine) Apply(ctx context.Context, req Request, report Report) (json.Ra
 		case ActFilePut:
 			p = s.File.Path
 		case ActUnitPut:
-			p, _ = unitPath(r.Name, s.Unit.Name)
+			p, _ = unitPath(r.OS, r.Name, s.Unit.Name)
 		case ActFileFetch:
 			p = s.Fetch.Path
 			if u := s.Fetch.Unpack; u != nil {
@@ -477,10 +483,10 @@ func targets(r *Recipe) map[string]bool {
 		case ActFilePut:
 			t[s.File.Path] = true
 		case ActUnitPut:
-			p, _ := unitPath(r.Name, s.Unit.Name)
+			p, _ := unitPath(r.OS, r.Name, s.Unit.Name)
 			t[p] = true
 		case ActUnitRemove:
-			p, _ := unitPath(r.Name, s.Name)
+			p, _ := unitPath(r.OS, r.Name, s.Name)
 			t[p] = true
 		case ActFileFetch:
 			t[s.Fetch.Path] = true
@@ -505,19 +511,22 @@ func newTargets(r *Recipe, files map[string]string) []string {
 
 // startFiles keeps the fingerprints in prev of paths r writes, and of r's unit files that are
 // linked as of the last Refresh. A unit file no longer linked, or one whose link cannot be read,
-// loses its fingerprint: unit.remove then treats a file of that name as not this recipe's.
+// loses its fingerprint: unit.remove then treats a file of that name as not this recipe's. On
+// macOS a job's property list is not linked anywhere; its fingerprint is kept while the state has
+// it, and unit.remove checks the file against it before it treats the job as this recipe's.
 func startFiles(r *Recipe, prev map[string]string, sys System) map[string]string {
 	t := targets(r)
-	units, _ := unitPath(r.Name, "")
 	files := map[string]string{}
 	for p, fp := range prev {
 		if !t[p] {
-			name, ok := strings.CutPrefix(p, units)
+			name, ok := unitFromPath(r.OS, r.Name, p)
 			if !ok {
 				continue
 			}
-			if linked, err := sys.UnitLinked(name, p); err != nil || !linked {
-				continue
+			if r.OS != "darwin" {
+				if linked, err := sys.UnitLinked(name, p); err != nil || !linked {
+					continue
+				}
 			}
 		}
 		files[p] = fp
@@ -603,7 +612,11 @@ func (r *Recipe) prepare(vals map[string]string) ([][]byte, error) {
 				return nil, err
 			}
 		case ActUnitPut:
-			out[i] = renderUnit(r.Name, s.Unit)
+			if r.OS == "darwin" {
+				out[i] = renderPlist(r.Name, s.Unit)
+			} else {
+				out[i] = renderUnit(r.Name, s.Unit)
+			}
 		}
 	}
 	return out, nil

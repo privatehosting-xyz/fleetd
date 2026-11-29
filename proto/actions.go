@@ -34,12 +34,14 @@ type Facts struct {
 	// and which models it holds. Absent from an older daemon.
 	ModelServer *ModelServer `json:"model_server,omitempty"`
 	// Privileged is true when the daemon runs as root, which applying recipes needs: the systemd
-	// service on Linux. The macOS daemon runs as its own user.
+	// service on Linux and the launchd job on macOS. A macOS daemon from before it ran as root
+	// reports false.
 	Privileged bool `json:"privileged,omitempty"`
-	// Sandbox is the systemd sandbox the daemon runs under: SandboxFull, or SandboxMinimal when
-	// the installer fell back because the host could not set up namespaces. The daemon reports it
-	// only after checking, from /proc, that the restrictions are in force; empty otherwise and on
-	// macOS.
+	// Sandbox is the sandbox the daemon runs under. On Linux it is the systemd one: SandboxFull,
+	// or SandboxMinimal when the installer fell back because the host could not set up
+	// namespaces, reported only after checking, from /proc, that the restrictions are in force.
+	// On macOS it is SandboxSeatbelt, reported only after checking that the daemon cannot list
+	// the home folders and volumes. Empty otherwise.
 	Sandbox string `json:"sandbox,omitempty"`
 	// Class is the machine class this daemon stored when it enrolled. It is for display only:
 	// Fleet keeps its own record of the class and may show where the two differ, but never takes
@@ -56,6 +58,9 @@ type Facts struct {
 const (
 	SandboxFull    = "full"
 	SandboxMinimal = "minimal"
+	// SandboxSeatbelt is the macOS sandbox profile (internal/seatbelt): far weaker than
+	// SandboxFull. It keeps the daemon out of the home folders and volumes only.
+	SandboxSeatbelt = "seatbelt"
 )
 
 // OSFacts names the operating system.

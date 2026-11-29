@@ -4,11 +4,11 @@ package recipe
 
 import "golang.org/x/sys/unix"
 
-// renameNoReplace is not available here; recipes are applied on Linux only.
+// renameNoReplace is not available here; recipes are applied on Linux and macOS only.
 func renameNoReplace(int, string, string) error { return unix.ENOSYS }
 
-// renameExchange is not available here; recipes are applied on Linux only.
+// renameExchange is not available here; recipes are applied on Linux and macOS only.
 func renameExchange(int, string, string) error { return unix.ENOSYS }
 
-// syncTree is not available here; recipes are applied on Linux only.
+// syncTree is not available here; recipes are applied on Linux and macOS only.
 func syncTree(int) error { return unix.ENOSYS }

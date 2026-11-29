@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -245,7 +247,7 @@ func TestInstallNeedsRootOrDryRun(t *testing.T) {
 	}
 }
 
-func TestRunNeedsRootOnLinuxOnly(t *testing.T) {
+func TestRunNeedsRoot(t *testing.T) {
 	b := newBox(t)
 	code := b.srv.NewCode("worker", "worker-node", time.Hour)
 	b.writePolicy(code)
@@ -257,21 +259,23 @@ func TestRunNeedsRootOnLinuxOnly(t *testing.T) {
 	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "must run as root") {
 		t.Fatalf("run as a user on Linux: %d %q", st, b.errOut.String())
 	}
-	// On macOS it runs as its own user and refuses root.
+	// So on macOS, where its launchd job runs it as root.
 	e = b.env("")
-	e.goos = "darwin"
-	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "root") {
-		t.Fatalf("run as root on macOS: %d %q", st, b.errOut.String())
+	e.goos, e.geteuid = "darwin", func() int { return 1000 }
+	if st := e.main(context.Background(), b.args("run")); st != exitConfig || !strings.Contains(b.errOut.String(), "must run as root, as its launchd job") {
+		t.Fatalf("run as a user on macOS: %d %q", st, b.errOut.String())
 	}
 	if b.srv.Conns() != 0 {
 		t.Fatal("connected")
 	}
 
-	// Under launchd an error a restart cannot fix exits 0, so KeepAlive does not restart it.
+	// Under launchd an error a restart cannot fix exits 0, so KeepAlive does not restart it: the
+	// new binary under the job of an older install, which ran it as its own user, waits so for the
+	// job the upgrade writes last.
 	e = b.env("")
-	e.goos = "darwin"
+	e.goos, e.geteuid = "darwin", func() int { return 1000 }
 	if st := e.main(context.Background(), append(b.args("run"), "--launchd")); st != exitOK || !strings.Contains(b.errOut.String(), "not restarting") {
-		t.Fatalf("launchd, root: %d %q", st, b.errOut.String())
+		t.Fatalf("launchd, not root: %d %q", st, b.errOut.String())
 	}
 	os.WriteFile(b.policyFile, []byte("{"), 0o644)
 	if st := b.env("").main(context.Background(), b.args("run")); st != exitConfig {
@@ -329,12 +333,34 @@ func TestSandboxFromProc(t *testing.T) {
 		{"linux", full, "21 1 8:1 / / rw - ext4 /dev/root rw\n", nil, own, "", install.NotFullMounts},
 		{"linux", strings.Replace(sandboxedStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1), string(vm), nil, own, "", install.NotFullFilter},
 		{"linux", sandboxedStatus, "", os.ErrNotExist, own, "", install.NotFullFilter},
-		{"darwin", full, string(vm), nil, own, "", ""},
+		// No /Users or /Volumes to be refused here: not the macOS sandbox.
+		{"darwin", full, string(vm), nil, own, "", "unexpected"},
+		{"freebsd", full, string(vm), nil, own, "", ""},
 	} {
 		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.mountinfo, tc.err), listProcs: tc.procs, helperSnap: snap}
 		if got, why := e.sandbox(context.Background()); got != tc.want || why != tc.why {
 			t.Errorf("%s %q %v: %q %q, want %q %q", tc.goos, tc.status, tc.err, got, why, tc.want, tc.why)
 		}
+	}
+	// On macOS the sandbox is what the daemon may list: each home and volume folder refused, and
+	// for nothing else than the profile's EPERM.
+	for name, tc := range map[string]struct {
+		errs      map[string]error
+		want, why string
+	}{
+		"refused":  {map[string]error{"/Users": &os.PathError{Op: "open", Path: "/Users", Err: syscall.EPERM}, "/Volumes": syscall.EPERM, "/private/var/root": syscall.EPERM}, proto.SandboxSeatbelt, ""},
+		"readable": {map[string]error{"/Users": syscall.EPERM, "/Volumes": nil, "/private/var/root": syscall.EPERM}, "", "readable"},
+		"missing":  {map[string]error{"/Users": syscall.EPERM, "/Volumes": syscall.EPERM, "/private/var/root": fs.ErrNotExist}, "", "unexpected"},
+		"mode":     {map[string]error{"/Users": syscall.EACCES, "/Volumes": syscall.EPERM, "/private/var/root": syscall.EPERM}, "", "unexpected"},
+	} {
+		e := &env{goos: "darwin", readDir: func(d string) ([]fs.DirEntry, error) { return nil, tc.errs[d] },
+			helperSnap: func(context.Context) *snapshot.Snapshot { t.Fatal("helper asked"); return nil }}
+		if got, why := e.sandbox(context.Background()); got != tc.want || why != tc.why {
+			t.Errorf("darwin %s: %q %q, want %q %q", name, got, why, tc.want, tc.why)
+		}
+	}
+	if recipeSandbox("darwin") != proto.SandboxSeatbelt || recipeSandbox("linux") != proto.SandboxFull {
+		t.Fatal("recipe sandbox")
 	}
 	// Full as the daemon's /proc shows it, the sandbox is not full while the helper counts a root
 	// thread the daemon could reach (processes), or could not count (-1), failed (no snapshot) or
@@ -551,9 +577,8 @@ func TestReadCodeFromDevNull(t *testing.T) {
 }
 
 // TestInstallGivesARealRunnerThatWorks drives fleetd install as root (faked) on both systems far
-// enough to get the runner it hands to the installer, and runs that runner: a plain command runs,
-// and a command meant for the daemon user that did not come through the installer's user lookup
-// is refused. fleetd install used to hand over a runner that crashed on any such command.
+// enough to get the runner it hands to the installer, and runs that runner: a plain command runs
+// and an empty one is refused. fleetd install used to hand over a runner that crashed.
 func TestInstallGivesARealRunnerThatWorks(t *testing.T) {
 	b := newBox(t)
 	code := b.srv.NewCode("worker", "worker-node", time.Hour)
@@ -573,8 +598,8 @@ func TestInstallGivesARealRunnerThatWorks(t *testing.T) {
 			if _, err := o.Run(context.Background(), install.Cmd{Argv: sh}); err != nil {
 				t.Fatalf("%s: plain command: %v", goos, err)
 			}
-			if _, err := o.Run(context.Background(), install.Cmd{Argv: sh, AsUser: "fleetd"}); err == nil || !strings.Contains(err.Error(), "not looked up") {
-				t.Fatalf("%s: unresolved user: %v", goos, err)
+			if _, err := o.Run(context.Background(), install.Cmd{}); err == nil {
+				t.Fatalf("%s: empty command ran", goos)
 			}
 			checked = true
 			// Stop before anything else runs on this machine.

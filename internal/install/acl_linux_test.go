@@ -52,7 +52,7 @@ func hasACL(p string) bool {
 // another user in, does not outlive the move to root; nor does a default ACL that new files
 // would take.
 func TestUpgradeStripsACLs(t *testing.T) {
-	_, o, _, _ := oldInstall(t)
+	_, o, _, _ := oldInstall(t, Linux)
 	dir := filepath.Join(o.Root, Linux.StateDir)
 	setACL(t, dir, "system.posix_acl_access")
 	setACL(t, dir, "system.posix_acl_default")

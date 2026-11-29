@@ -52,7 +52,7 @@ func unpackMarker(f *FetchSpec) [32]byte {
 func (r *runState) unpack(ctx context.Context, f *FetchSpec, sum [32]byte) (bool, error) {
 	u := f.Unpack
 	t := r.tree
-	fixed, _ := filePathRoot(r.recipe.Name, u.Dir)
+	fixed, _ := filePathRoot(r.recipe.OS, r.recipe.Name, u.Dir)
 	dir, name, made, err := t.walkParent(u.Dir, fixed, true)
 	if err != nil {
 		return false, err

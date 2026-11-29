@@ -232,6 +232,13 @@ const (
 	// unitsDir is the directory below /etc/fleet/<recipe>/ that holds the recipe's unit files.
 	// file.put may not write there, so a unit always carries the hardening unit.put adds.
 	unitsDir = "units"
+	// rootLaunchd is where a recipe's launchd jobs are written on macOS, as
+	// <launchdPrefix><unit name without .service>.plist: launchd reads this directory at boot.
+	// macOS keeps /etc, /var and /tmp as symbolic links into /private, which the file walk refuses,
+	// so there a recipe writes under /opt/fleet/<recipe>/ and this directory only.
+	rootLaunchd = "/Library/LaunchDaemons"
+	// launchdPrefix starts the label, and the file name, of every launchd job a recipe writes.
+	launchdPrefix = "xyz.privatehosting."
 	// dataName is the directory below /opt/fleet/<recipe>/ that a unit.put with data_dir may
 	// write. It is reserved whether or not a unit uses it: no step of any recipe writes at or
 	// below it, so root never writes through a directory a service controls.
@@ -295,8 +302,10 @@ func (r *Recipe) check() error {
 	}
 	ids := map[string]bool{}
 	c := &stepChecker{
+		os:       r.OS,
 		recipe:   r.Name,
 		decl:     decl,
+		enabled:  map[string]bool{},
 		accounts: map[string]bool{},
 		units:    map[string]bool{},
 		removed:  map[string]bool{},
@@ -319,12 +328,14 @@ func (r *Recipe) check() error {
 
 // stepChecker is what the steps checked so far have declared.
 type stepChecker struct {
+	os       string
 	recipe   string
 	decl     map[string]ValueDecl
 	accounts map[string]bool // made by an account.ensure step
 	units    map[string]bool // written by a unit.put step
 	removed  map[string]bool // removed by a unit.remove step
 	paths    map[string]bool // written by a file.put or file.fetch step
+	enabled  map[string]bool // enabled by a unit.enable step
 }
 
 // checkUnits refuses a recipe that both writes and removes one unit, in either order, and one
@@ -361,7 +372,7 @@ func (r *Recipe) checkTargets() error {
 		case ActFilePut:
 			files = append(files, s.File.Path)
 		case ActUnitPut:
-			p, _ := unitPath(r.Name, s.Unit.Name)
+			p, _ := unitPath(r.OS, r.Name, s.Unit.Name)
 			files = append(files, p)
 		case ActFileFetch:
 			files = append(files, s.Fetch.Path)
@@ -435,7 +446,7 @@ func (s Step) check(c *stepChecker) error {
 		if s.File == nil {
 			return errors.New("file.put takes file")
 		}
-		if err := s.File.check(recipe, decl, accounts); err != nil {
+		if err := s.File.check(c.os, recipe, decl, accounts); err != nil {
 			return err
 		}
 		if paths[s.File.Path] {
@@ -446,7 +457,7 @@ func (s Step) check(c *stepChecker) error {
 		if s.Fetch == nil {
 			return errors.New("file.fetch takes fetch")
 		}
-		if err := s.Fetch.check(recipe, accounts); err != nil {
+		if err := s.Fetch.check(c.os, recipe, accounts); err != nil {
 			return err
 		}
 		if paths[s.Fetch.Path] {
@@ -457,7 +468,7 @@ func (s Step) check(c *stepChecker) error {
 		if s.Account == nil {
 			return errors.New("account.ensure takes account")
 		}
-		if err := s.Account.check(recipe); err != nil {
+		if err := s.Account.check(c.os, recipe); err != nil {
 			return err
 		}
 		accounts[s.Account.Name] = true
@@ -465,7 +476,7 @@ func (s Step) check(c *stepChecker) error {
 		if s.Unit == nil {
 			return errors.New("unit.put takes unit")
 		}
-		if err := s.Unit.check(recipe, accounts); err != nil {
+		if err := s.Unit.check(c.os, recipe, accounts); err != nil {
 			return err
 		}
 		units[s.Unit.Name] = true
@@ -475,6 +486,14 @@ func (s Step) check(c *stepChecker) error {
 		}
 		if !units[s.Name] {
 			return errors.New("names a unit no earlier unit.put step writes")
+		}
+		// launchd starts no job that is disabled, and unit.put leaves a new one disabled until
+		// unit.enable, so nothing it writes runs at the next boot before the recipe says so.
+		if s.Action == ActUnitRestart && c.os == "darwin" && !c.enabled[s.Name] {
+			return errors.New("on darwin, unit.restart needs an earlier unit.enable of the unit")
+		}
+		if s.Action == ActUnitEnable {
+			c.enabled[s.Name] = true
 		}
 	case ActUnitRemove:
 		if !ownUnit(recipe, s.Name) {
@@ -490,8 +509,8 @@ func (s Step) check(c *stepChecker) error {
 	return nil
 }
 
-func (f *FileSpec) check(recipe string, decl map[string]ValueDecl, accounts map[string]bool) error {
-	if _, err := filePathRoot(recipe, f.Path); err != nil {
+func (f *FileSpec) check(goos, recipe string, decl map[string]ValueDecl, accounts map[string]bool) error {
+	if _, err := filePathRoot(goos, recipe, f.Path); err != nil {
 		return err
 	}
 	if _, err := parseMode(f.Mode); err != nil {
@@ -508,7 +527,7 @@ func (f *FileSpec) check(recipe string, decl map[string]ValueDecl, accounts map[
 	return err
 }
 
-func (f *FetchSpec) check(recipe string, accounts map[string]bool) error {
+func (f *FetchSpec) check(goos, recipe string, accounts map[string]bool) error {
 	if err := checkFetchURL(f.URL); err != nil {
 		return err
 	}
@@ -518,7 +537,7 @@ func (f *FetchSpec) check(recipe string, accounts map[string]bool) error {
 	if f.Size < 1 || f.Size > MaxFetchBytes {
 		return errors.New("size must be from 1 byte to 1 TiB")
 	}
-	if _, err := filePathRoot(recipe, f.Path); err != nil {
+	if _, err := filePathRoot(goos, recipe, f.Path); err != nil {
 		return err
 	}
 	if !under(f.Path, rootOpt+"/"+recipe) {
@@ -584,9 +603,12 @@ func checkFetchURL(s string) error {
 	return nil
 }
 
-func (a *AccountSpec) check(recipe string) error {
+func (a *AccountSpec) check(goos, recipe string) error {
 	if !ownName(recipe, a.Name, maxAccountLen) {
 		return errors.New("account name must be fleet-<recipe> or fleet-<recipe>-<suffix>")
+	}
+	if goos == "darwin" && !atOrUnder(a.Home, rootOpt+"/"+recipe) {
+		return errors.New("on darwin, account home must be /opt/fleet/<recipe> or below")
 	}
 	if !atOrUnder(a.Home, rootOpt+"/"+recipe) && !atOrUnder(a.Home, rootVarLib+"/"+recipe) {
 		return errors.New("account home must be /opt/fleet/<recipe> or /var/lib/fleet/<recipe>, or below")
@@ -621,7 +643,7 @@ func ownUnit(recipe, n string) bool {
 	return ok && ownName(recipe, base, maxUnitLen)
 }
 
-func (u *UnitSpec) check(recipe string, accounts map[string]bool) error {
+func (u *UnitSpec) check(goos, recipe string, accounts map[string]bool) error {
 	switch {
 	case !ownUnit(recipe, u.Name):
 		return errors.New("unit name must be fleet-<recipe>.service or fleet-<recipe>-<suffix>.service")
@@ -645,6 +667,11 @@ func (u *UnitSpec) check(recipe string, accounts map[string]bool) error {
 	case "", NetworkLoopback:
 	default:
 		return errors.New("network must be omitted, empty or loopback")
+	}
+	// launchd has no way to keep a job to the loopback: a recipe that asks for it is refused
+	// rather than run without it.
+	if goos == "darwin" && u.Network != "" {
+		return errors.New("on darwin, network must be omitted or empty")
 	}
 	if err := checkPathSyntax(u.Exec[0]); err != nil || !under(u.Exec[0], rootOpt+"/"+recipe) {
 		return errors.New("exec path must be under /opt/fleet/<recipe>/")
@@ -725,9 +752,14 @@ func atOrUnder(p, dir string) bool { return p == dir || under(p, dir) }
 // files: those are written by unit.put only, so the hardening it adds cannot be bypassed. Nor at or
 // below /opt/fleet/<recipe>/data, which a unit with data_dir may write: root never writes through a
 // directory a service controls.
-func filePathRoot(recipe, p string) (int, error) {
+//
+// On darwin only /opt/fleet/<recipe>/ is allowed: /etc there is a symbolic link the walk refuses.
+func filePathRoot(goos, recipe, p string) (int, error) {
 	if err := checkPathSyntax(p); err != nil {
 		return 0, err
+	}
+	if goos == "darwin" && !under(p, rootOpt+"/"+recipe) {
+		return 0, errors.New("on darwin, path must be under /opt/fleet/<recipe>/")
 	}
 	switch {
 	case atOrUnder(p, rootEtcFleet+"/"+recipe+"/"+unitsDir):
@@ -743,9 +775,44 @@ func filePathRoot(recipe, p string) (int, error) {
 }
 
 // unitPath returns the path of a recipe's unit file and how many leading components must exist.
-// The daemon writes it there; systemd links it into /etc/systemd/system/ when asked to.
-func unitPath(recipe, name string) (string, int) {
+// On Linux the daemon writes it to /etc/fleet/<recipe>/units/ and systemd links it into
+// /etc/systemd/system/ when asked to. On darwin it is the job's property list in
+// /Library/LaunchDaemons, which must exist already. name must be one ownUnit accepts.
+func unitPath(goos, recipe, name string) (string, int) {
+	if goos == "darwin" {
+		return rootLaunchd + "/" + jobLabel(name) + ".plist", 2
+	}
 	return rootEtcFleet + "/" + recipe + "/" + unitsDir + "/" + name, 1
+}
+
+// jobLabel is the launchd label of a unit: fleet-app.service runs as xyz.privatehosting.fleet-app.
+func jobLabel(name string) string { return launchdPrefix + strings.TrimSuffix(name, ".service") }
+
+// unitFromPath is the inverse of unitPath: the name of the recipe's unit whose file is at p.
+func unitFromPath(goos, recipe, p string) (string, bool) {
+	var name string
+	if goos == "darwin" {
+		base, ok := strings.CutPrefix(p, rootLaunchd+"/"+launchdPrefix)
+		if !ok {
+			return "", false
+		}
+		if base, ok = strings.CutSuffix(base, ".plist"); !ok {
+			return "", false
+		}
+		name = base + ".service"
+	} else {
+		var ok bool
+		if name, ok = strings.CutPrefix(p, rootEtcFleet+"/"+recipe+"/"+unitsDir+"/"); !ok {
+			return "", false
+		}
+	}
+	if !ownUnit(recipe, name) {
+		return "", false
+	}
+	if q, _ := unitPath(goos, recipe, name); q != p {
+		return "", false
+	}
+	return name, true
 }
 
 func validHostname(s string) bool {

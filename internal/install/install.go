@@ -7,6 +7,7 @@ package install
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/privatehosting-xyz/fleetd/internal/facts"
 	"github.com/privatehosting-xyz/fleetd/internal/policy"
+	"github.com/privatehosting-xyz/fleetd/internal/seatbelt"
 	"github.com/privatehosting-xyz/fleetd/internal/state"
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
@@ -28,8 +30,8 @@ import (
 // parent) so later helpers can sit beside the daemon and go with it on uninstall.
 type Layout struct {
 	OS         string
-	User       string // daemon user and group: root on Linux
-	OldUser    string // linux: the daemon user of older installs, whose state an upgrade moves to root
+	User       string // daemon user and group: root
+	OldUser    string // the daemon user of older installs, whose state an upgrade moves to root
 	Binary     string
 	PolicyDir  string
 	PolicyFile string
@@ -39,7 +41,7 @@ type Layout struct {
 	Label      string // systemd unit name or launchd label
 	NewsysConf string // macOS log rotation
 	Sysusers   string // linux: the systemd-sysusers entry older installs wrote for OldUser
-	// RecipeDirs are made, empty and root's, for recipes to write into (linux). The full sandbox
+	// RecipeDirs are made, empty and root's, for recipes to write into. The full Linux sandbox
 	// can only let the daemon write to a directory that is there when it starts.
 	RecipeDirs []string
 	// DevelopmentFile, while root keeps it there, turns development mode on (see
@@ -59,15 +61,19 @@ var Linux = Layout{
 	RecipeDirs: []string{"/etc/fleet", "/opt/fleet"},
 }
 
-// Darwin is the layout on macOS.
+// Darwin is the layout on macOS. The daemon runs as root, as on Linux, from a LaunchDaemon that
+// starts it under a Seatbelt profile (see LaunchdPlist and internal/seatbelt). Older installs ran
+// it as the hidden user _fleetd; an upgrade moves its state to root and keeps that user until
+// uninstall.
 var Darwin = Layout{
-	OS: "darwin", User: "_fleetd",
+	OS: "darwin", User: "root", OldUser: "_fleetd",
 	Binary:    "/usr/local/libexec/fleetd/fleetd",
 	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
 	StateDir: "/var/db/fleetd",
 	LogDir:   "/var/log/fleetd",
 	Service:  "/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist", Label: "xyz.privatehosting.fleetd",
 	NewsysConf: "/etc/newsyslog.d/fleetd.conf",
+	RecipeDirs: []string{"/opt/fleet"},
 }
 
 // LayoutFor returns the layout for goos.
@@ -83,24 +89,14 @@ func LayoutFor(goos string) (Layout, error) {
 
 // Cmd is one program to run.
 type Cmd struct {
-	Argv   []string
-	AsUser string // run with this user's uid and gid and no extra groups; "" means as is
-	Stdin  string
+	Argv  []string
+	Stdin string
 	// MayFail marks a command whose failure is expected when there is nothing to undo.
 	MayFail bool
-
-	// cred is AsUser's uid and gid, filled in by Options.run from Options.Lookup just before the
-	// command runs, so the Runner never looks a user up itself.
-	cred *credential
 }
-
-type credential struct{ uid, gid int }
 
 func (c Cmd) String() string {
 	s := strings.Join(c.Argv, " ")
-	if c.AsUser != "" {
-		s = "(as " + c.AsUser + ") " + s
-	}
 	if c.Stdin != "" {
 		s += " < (enrollment code)"
 	}
@@ -172,13 +168,6 @@ func (o *Options) run(ctx context.Context, c Cmd) ([]byte, error) {
 	if o.DryRun {
 		return nil, nil
 	}
-	if c.AsUser != "" {
-		uid, gid, err := o.lookup(c.AsUser)
-		if err != nil {
-			return nil, fmt.Errorf("install: user %s: %w", c.AsUser, err)
-		}
-		c.cred = &credential{uid: uid, gid: gid}
-	}
 	out, err := o.Run(ctx, c)
 	if err != nil && !c.MayFail {
 		return out, fmt.Errorf("%s: %w", c.Argv[0], err)
@@ -186,20 +175,16 @@ func (o *Options) run(ctx context.Context, c Cmd) ([]byte, error) {
 	return out, nil
 }
 
-// owner is "root" or the daemon user.
+// chown gives path to root, the owner of everything install writes; any other owner is refused.
 func (o *Options) chown(path, owner string) error {
-	if owner == "root" {
-		if o.Root != "" {
-			chowned(path)
-			return nil // a test tree: files stay with the user running the tests
-		}
-		return os.Lchown(path, 0, 0)
+	if owner != "root" {
+		return fmt.Errorf("install: %s was to be given to %s; install gives everything to root", path, owner)
 	}
-	uid, gid, err := o.lookup(owner)
-	if err != nil {
-		return fmt.Errorf("install: user %s: %w", owner, err)
+	if o.Root != "" {
+		chowned(path)
+		return nil // a test tree: files stay with the user running the tests
 	}
-	return os.Lchown(path, uid, gid)
+	return os.Lchown(path, 0, 0)
 }
 
 // chowned is told of each file given to root in a test tree, where no chown is done; tests that
@@ -208,18 +193,14 @@ var chowned = func(path string) {}
 
 // fchown is chown through an open file.
 func (o *Options) fchown(f *os.File, owner string) error {
-	if owner == "root" {
-		if o.Root != "" {
-			chowned(f.Name())
-			return nil
-		}
-		return f.Chown(0, 0)
+	if owner != "root" {
+		return fmt.Errorf("install: %s was to be given to %s; install gives everything to root", f.Name(), owner)
 	}
-	uid, gid, err := o.lookup(owner)
-	if err != nil {
-		return fmt.Errorf("install: user %s: %w", owner, err)
+	if o.Root != "" {
+		chowned(f.Name())
+		return nil
 	}
-	return f.Chown(uid, gid)
+	return f.Chown(0, 0)
 }
 
 // mkdir makes p, one of install's own directories, with mode and owner set explicitly; the
@@ -320,8 +301,8 @@ func PolicyJSON(code proto.Code, mounts, services []string) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// Install installs, enrolls and starts fleetd. On Linux, run over an enrollment with no code, it
-// upgrades instead (see upgrade).
+// Install installs, enrolls and starts fleetd. Run over an enrollment with no code, it upgrades
+// instead (see upgrade).
 func Install(ctx context.Context, o Options) error {
 	l := o.Layout
 	if o.Run == nil && !o.DryRun {
@@ -330,35 +311,33 @@ func Install(ctx context.Context, o Options) error {
 	if o.Sleep == nil {
 		o.Sleep = time.Sleep
 	}
+	// A wrong --sandbox is refused before anything is touched.
+	if _, err := o.fullSandbox(); err != nil {
+		return err
+	}
 	if l.OS == "linux" {
-		// A wrong --sandbox is refused before anything is touched.
-		if _, err := o.fullSandbox(); err != nil {
-			return err
-		}
 		if err := o.checkSystemd(); err != nil {
 			return err
 		}
-		enr, err := o.existingEnrollment()
+	}
+	enr, err := o.existingEnrollment()
+	if err != nil {
+		return err
+	}
+	if enr != nil {
+		// An enrolled machine, or one Fleet removed, is never enrolled over: the old machine key
+		// and the policy that names its server stay until uninstall takes them away.
+		switch {
+		case enr.Removed:
+			return errors.New("install: this machine was removed from Fleet; run fleetd uninstall first, then install with a new code")
+		case strings.TrimSpace(o.Code) != "":
+			return errors.New("install: this machine is already enrolled; to upgrade fleetd, run install again with no code; to enroll it again, run fleetd uninstall first")
+		}
+		src, err := o.readSource()
 		if err != nil {
 			return err
 		}
-		if enr != nil {
-			// An enrolled machine, or one Fleet removed, is never enrolled over: the old machine key
-			// and the policy that names its server stay until uninstall takes them away.
-			switch {
-			case enr.Removed:
-				return errors.New("install: this machine was removed from Fleet; run fleetd uninstall first, then install with a new code")
-			case strings.TrimSpace(o.Code) != "":
-				return errors.New("install: this machine is already enrolled; to upgrade fleetd, run install again with no code; to enroll it again, run fleetd uninstall first")
-			}
-			src, err := o.readSource()
-			if err != nil {
-				return err
-			}
-			return o.upgrade(ctx, enr, src)
-		}
-	} else if err := o.checkNotEnrolled(); err != nil {
-		return err
+		return o.upgrade(ctx, enr, src)
 	}
 	code, err := proto.ParseCode(o.Code)
 	if err != nil {
@@ -377,12 +356,9 @@ func Install(ctx context.Context, o Options) error {
 	if err := o.checkAllParents(); err != nil {
 		return err
 	}
-	if l.OS == "linux" {
-		// A state directory that cannot be moved to root stops the install before anything is
-		// written.
-		if _, err := o.planMigrate(); err != nil {
-			return err
-		}
+	// A state directory that cannot be moved to root stops the install before anything is written.
+	if _, err := o.planMigrate(); err != nil {
+		return err
 	}
 	if err := o.mkdir(l.PolicyDir, 0o755, "root"); err != nil {
 		return err
@@ -397,46 +373,22 @@ func Install(ctx context.Context, o Options) error {
 	if err := o.writeBinary(src); err != nil {
 		return err
 	}
-	switch l.OS {
-	case "linux":
-		if err := o.makeRecipeDirs(); err != nil {
-			return err
-		}
-		// A state directory an earlier run left (an install that stopped before enrollment
-		// finished, perhaps by an older fleetd as its own user) is moved to root, so a pending key
-		// in it is used again; otherwise it is made.
-		if err := o.migrateState(); err != nil {
-			return err
-		}
-	case "darwin":
-		if err := o.ensureUser(ctx); err != nil {
-			return err
-		}
-		if err := o.mkdir(l.StateDir, 0o700, l.User); err != nil {
-			return err
-		}
-		// The directory stays root's, so the daemon user cannot put links in it for newsyslog, which
-		// runs as root, to follow; only the log file itself is the daemon's.
-		if err := o.mkdir(l.LogDir, 0o755, "root"); err != nil {
-			return err
-		}
-		if err := o.logFile(filepath.Join(l.LogDir, "fleetd.log"), l.User); err != nil {
-			return err
-		}
-		if err := o.checkDaemonReach(); err != nil {
-			return err
-		}
+	if err := o.makeRecipeDirs(); err != nil {
+		return err
 	}
-	// Enrollment runs as the daemon user, so the machine key is made by and for that user only: on
-	// macOS its own user, on Linux root (AsUser "" runs it as install itself runs).
-	as := l.User
-	if as == "root" {
-		as = ""
+	// A state directory an earlier run left (an install that stopped before enrollment finished,
+	// perhaps by an older fleetd as its own user) is moved to root, so a pending key in it is used
+	// again; otherwise it is made.
+	if err := o.migrateState(); err != nil {
+		return err
 	}
+	if err := o.makeLog(); err != nil {
+		return err
+	}
+	// Enrollment runs as root, as install itself runs, so the machine key is made by and for root.
 	out, err := o.run(ctx, Cmd{
-		Argv:   []string{l.Binary, "enroll", "--policy", l.PolicyFile, "--state", l.StateDir},
-		AsUser: as,
-		Stdin:  code.String() + "\n",
+		Argv:  []string{l.Binary, "enroll", "--policy", l.PolicyFile, "--state", l.StateDir},
+		Stdin: code.String() + "\n",
 	})
 	if err != nil {
 		return fmt.Errorf("install: enrollment failed (run install again to retry): %w", err)
@@ -519,11 +471,12 @@ func (o *Options) makeRecipeDirs() error {
 	return nil
 }
 
-// upgrade replaces the binary and the unit of an enrolled Linux machine and moves its state to
+// upgrade replaces the binary and the unit or plist of an enrolled machine and moves its state to
 // root, keeping the machine key, the enrollment and the policy: the machine stays the same one in
 // Fleet. It also finishes an install that stopped after enrollment. A run that stops part way
-// leaves the daemon stopped (an older unit with the new binary refuses to run as its own user, and
-// the new unit refuses state that is not yet root's) until install is run again.
+// leaves the daemon stopped until install is run again: an older unit or plist with the new binary
+// starts it as the old user, which it refuses (under launchd with exit 0, so it is not restarted),
+// and the new unit or plist, written last, refuses state that is not yet root's.
 func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte) error {
 	l := o.Layout
 	if len(o.Mounts) > 0 || len(o.Services) > 0 {
@@ -545,12 +498,17 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 	if _, err := o.planMigrate(); err != nil {
 		return err
 	}
-	// A stop that fails (no such unit yet, or systemctl itself failing) is safe to carry on from.
-	// A daemon left running is the older one, as the old user: once migrateState locks the state
-	// directory (root's, mode 0700) it can neither read nor write anything there, and the binary
-	// replaced under it is a new file, so the running one is untouched. startSystemd's restart then
-	// replaces it, or fails and install reports that the daemon did not start.
-	o.run(ctx, Cmd{Argv: []string{o.tool("systemctl"), "stop", l.Label}, MayFail: true})
+	// A stop that fails (no such unit yet, nothing loaded, or the tool itself failing) is safe to
+	// carry on from. A daemon left running is the older one, as the old user: once migrateState
+	// locks the state directory (root's, mode 0700) it can neither read nor write anything there,
+	// and the binary replaced under it is a new file, so the running one is untouched. The start at
+	// the end then replaces it, or fails and install reports that the daemon did not start.
+	switch l.OS {
+	case "linux":
+		o.run(ctx, Cmd{Argv: []string{o.tool("systemctl"), "stop", l.Label}, MayFail: true})
+	case "darwin":
+		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.Label}, MayFail: true})
+	}
 	if err := o.writeBinary(src); err != nil {
 		return err
 	}
@@ -558,6 +516,9 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 		return err
 	}
 	if err := o.migrateState(); err != nil {
+		return err
+	}
+	if err := o.makeLog(); err != nil {
 		return err
 	}
 	if !o.DryRun {
@@ -574,27 +535,27 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 			return errors.New("install: the enrollment changed while install moved it; run install again")
 		}
 	}
+	if l.OS == "darwin" {
+		return o.startLaunchd(ctx)
+	}
 	return o.startSystemd(ctx)
+}
+
+// makeLog makes the macOS log directory and file, both root's: the directory 0755, the file 0640.
+// A log file an older install gave to its daemon user is given back to root.
+func (o *Options) makeLog() error {
+	l := o.Layout
+	if l.LogDir == "" {
+		return nil
+	}
+	if err := o.mkdir(l.LogDir, 0o755, "root"); err != nil {
+		return err
+	}
+	return o.logFile(filepath.Join(l.LogDir, "fleetd.log"), "root")
 }
 
 // maxBinary caps the size of the binary install copies.
 const maxBinary = 256 << 20
-
-// checkNotEnrolled refuses to install over an enrollment, current or removed. A state directory
-// without state.json is an install that stopped before enrollment finished, and is carried on.
-func (o *Options) checkNotEnrolled() error {
-	_, err := os.Lstat(filepath.Join(o.path(o.Layout.StateDir), "state.json"))
-	switch {
-	case err == nil:
-		return errors.New("install: this machine is already enrolled, or was removed from Fleet; run fleetd uninstall first, then install with a new code")
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	case o.DryRun:
-		o.say("  note  cannot tell whether this machine is enrolled (%v)", err)
-		return nil
-	}
-	return fmt.Errorf("install: checking for an enrollment: %w", err)
-}
 
 // logFile makes the daemon's log file, owned by user, in a root-owned directory. Whatever is at
 // the path and is not a regular file is removed first, and the file is opened without following
@@ -633,10 +594,11 @@ func (o *Options) logFile(p, owner string) error {
 	return o.fchown(f, owner)
 }
 
-// Uninstall stops and removes fleetd and everything it wrote, and on macOS the daemon user when
-// install made it. On Linux the account older installs ran the daemon as is left in place, as is
-// whatever recipes made (files under the recipe directories, which then stay, fleet-* units and
-// accounts). The machine stays listed in Fleet until it is removed there.
+// Uninstall stops and removes fleetd and everything it wrote, and on macOS the user _fleetd when an
+// older install made it (a marker in the policy directory says so). On Linux the account older
+// installs ran the daemon as is left in place, as is, everywhere, whatever recipes made (files
+// under the recipe directories, which then stay, fleet-* units or jobs, and accounts). The machine
+// stays listed in Fleet until it is removed there.
 func Uninstall(ctx context.Context, o Options) error {
 	l := o.Layout
 	if o.Run == nil && !o.DryRun {
@@ -671,14 +633,15 @@ func Uninstall(ctx context.Context, o Options) error {
 		if _, _, err := o.lookup(l.OldUser); o.DryRun || err == nil {
 			o.say("  keep  user %s, if there: older installs ran the daemon as it; remove it with userdel %s once nothing else uses it", l.OldUser, l.OldUser)
 		}
-	case o.DryRun || o.userExists():
-		o.say("  keep  user %s: install did not create it", l.User)
+	case o.userExists():
+		o.say("  keep  user %s: install did not create it", l.OldUser)
 	}
 	return errors.Join(errs...)
 }
 
-// userMarker records that install created the daemon user, so uninstall removes only a user that
-// install made. It lives in the root-owned policy directory.
+// userMarker records that an older macOS install created its daemon user (OldUser), so uninstall
+// removes only a user that install made. It lives in the root-owned policy directory. Install no
+// longer makes a user; an upgrade keeps the marker for uninstall.
 func (o *Options) userMarker() string { return filepath.Join(o.Layout.PolicyDir, "created-user") }
 
 func (o *Options) userCreated() bool {
@@ -686,38 +649,27 @@ func (o *Options) userCreated() bool {
 		return true
 	}
 	b, err := os.ReadFile(o.path(o.userMarker()))
-	return err == nil && strings.TrimSpace(string(b)) == o.Layout.User
+	old := o.Layout.OldUser
+	return err == nil && old != "" && old != "root" && strings.TrimSpace(string(b)) == old
 }
 
+// userExists reports whether the older installs' daemon user is there.
 func (o *Options) userExists() bool {
-	if o.DryRun {
+	if o.DryRun || o.Layout.OldUser == "" {
 		return false
 	}
-	_, _, err := o.lookup(o.Layout.User)
+	_, _, err := o.lookup(o.Layout.OldUser)
 	return err == nil
 }
 
-func (o *Options) ensureUser(ctx context.Context) error {
-	if o.userExists() {
-		if err := o.checkUser(ctx); err != nil {
-			return err
-		}
-		o.say("  skip  user %s exists", o.Layout.User)
-		return nil
-	}
-	// The marker goes first: if making the user fails part way, uninstall still cleans it up.
-	if err := o.write(o.userMarker(), []byte(o.Layout.User+"\n"), 0o644, "root"); err != nil {
-		return err
-	}
-	return o.createMacUser(ctx)
-}
-
+// removeUser removes the user and group an older macOS install made.
 func (o *Options) removeUser(ctx context.Context) error {
 	if !o.DryRun && !o.userExists() {
 		return nil
 	}
-	_, err := o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Users/" + o.Layout.User}})
-	o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Groups/" + o.Layout.User}, MayFail: true})
+	u := o.Layout.OldUser
+	_, err := o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Users/" + u}})
+	o.run(ctx, Cmd{Argv: []string{dscl, ".", "-delete", "/Groups/" + u}, MayFail: true})
 	return err
 }
 
@@ -807,8 +759,15 @@ func (o *Options) startSystemd(ctx context.Context) error {
 	return nil
 }
 
-// fullSandbox reports whether --sandbox asks for the full sandbox, the default.
+// fullSandbox reports whether --sandbox asks for the full sandbox, the default. On macOS there is
+// one sandbox (the Seatbelt profile), so only the default is taken.
 func (o *Options) fullSandbox() (bool, error) {
+	if o.Layout.OS == "darwin" {
+		if o.Sandbox != "" && o.Sandbox != proto.SandboxFull {
+			return false, errors.New("install: --sandbox is for Linux; macOS has one sandbox")
+		}
+		return true, nil
+	}
 	switch o.Sandbox {
 	case "", proto.SandboxFull:
 		return true, nil
@@ -908,7 +867,10 @@ func (o *Options) startLaunchd(ctx context.Context) error {
 	return nil
 }
 
-// LaunchdPlist returns the launchd property list.
+// LaunchdPlist returns the launchd property list. The job runs as root (no UserName), from /, with
+// the daemon started under sandbox-exec and the Seatbelt profile that keeps it, and every program
+// it runs, out of the users' data (see internal/seatbelt). The daemon checks that profile itself
+// and applies no recipe without it.
 func LaunchdPlist(l Layout) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -918,14 +880,13 @@ func LaunchdPlist(l Layout) string {
 	<string>%[1]s</string>
 	<key>ProgramArguments</key>
 	<array>
+		<string>%[4]s</string>
+		<string>-p</string>
+		<string>%[5]s</string>
 		<string>%[2]s</string>
 		<string>run</string>
 		<string>--launchd</string>
 	</array>
-	<key>UserName</key>
-	<string>%[3]s</string>
-	<key>GroupName</key>
-	<string>%[3]s</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -940,11 +901,11 @@ func LaunchdPlist(l Layout) string {
 	<key>Umask</key>
 	<integer>63</integer>
 	<key>WorkingDirectory</key>
-	<string>%[4]s</string>
+	<string>/</string>
 	<key>StandardOutPath</key>
-	<string>%[5]s/fleetd.log</string>
+	<string>%[3]s/fleetd.log</string>
 	<key>StandardErrorPath</key>
-	<string>%[5]s/fleetd.log</string>
+	<string>%[3]s/fleetd.log</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
@@ -952,11 +913,18 @@ func LaunchdPlist(l Layout) string {
 	</dict>
 </dict>
 </plist>
-`, l.Label, l.Binary, l.User, l.StateDir, l.LogDir)
+`, l.Label, l.Binary, l.LogDir, seatbelt.SandboxExec, xmlEscape(seatbelt.Profile))
+}
+
+// xmlEscape escapes the five characters XML gives meaning to.
+func xmlEscape(s string) string {
+	var b strings.Builder
+	xml.EscapeText(&b, []byte(s))
+	return b.String()
 }
 
 // NewsyslogConf rotates the macOS log at 1 MB, keeping five. newsyslog runs as root and makes the
-// new file owned by the daemon user, in the root-owned log directory.
+// new file root's, in the root-owned log directory.
 func NewsyslogConf(l Layout) string {
-	return fmt.Sprintf("# logfilename\t[owner:group]\tmode\tcount\tsize\twhen\tflags\n%s/fleetd.log\t%s:%s\t640\t5\t1024\t*\tJ\n", l.LogDir, l.User, l.User)
+	return fmt.Sprintf("# logfilename\t[owner:group]\tmode\tcount\tsize\twhen\tflags\n%s/fleetd.log\troot:wheel\t640\t5\t1024\t*\tJ\n", l.LogDir)
 }

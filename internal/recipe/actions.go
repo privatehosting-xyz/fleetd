@@ -116,13 +116,19 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 			return false, "", err
 		}
 		mode, _ := parseMode(f.Mode)
-		fixed, _ := filePathRoot(r.recipe.Name, f.Path)
+		fixed, _ := filePathRoot(r.recipe.OS, r.recipe.Name, f.Path)
 		res, err := r.put(f.Path, fixed, fileState{data: content, mode: mode, uid: owner.UID, gid: owner.GID})
 		return res.changed, res.hash, err
 	case ActFileFetch:
 		return r.fetch(ctx, s.Fetch)
 	case ActAccountEnsure:
 		return r.ensureAccount(ctx, s.Account)
+	case ActUnitPut, ActUnitEnable, ActUnitRestart, ActUnitRemove:
+		if r.recipe.OS == "darwin" {
+			return r.doLaunchd(ctx, i, s, content)
+		}
+	}
+	switch s.Action {
 	case ActUnitPut:
 		user, err := r.owner(s.Unit.User)
 		if err != nil {
@@ -140,7 +146,7 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 				return false, "", err
 			}
 		}
-		p, fixed := unitPath(r.recipe.Name, s.Unit.Name)
+		p, fixed := unitPath(r.recipe.OS, r.recipe.Name, s.Unit.Name)
 		want := fileState{data: content, mode: 0o644, uid: r.root.UID, gid: r.root.GID}
 		res, err := r.put(p, fixed, want)
 		if err != nil {
@@ -220,7 +226,7 @@ func (r *runState) do(ctx context.Context, i int, s Step, content []byte) (bool,
 // apply stops it again.
 func (r *runState) removeUnit(ctx context.Context, name string) (bool, string, error) {
 	sys := r.e.cfg.System
-	p, _ := unitPath(r.recipe.Name, name)
+	p, _ := unitPath(r.recipe.OS, r.recipe.Name, name)
 	linked, err := sys.UnitLinked(name, p)
 	if err != nil {
 		return false, "", err
