@@ -59,7 +59,7 @@ type Config struct {
 	Class string
 	Store Store
 	// Supported reports whether models are loaded here. The daemon loads models where it applies
-	// recipes (Linux, as root, under the full sandbox: recipe.Engine.Supported). Nil means never.
+	// recipes (Linux or macOS, as root, under the sandbox: recipe.Engine.Supported). Nil means never.
 	Supported func() bool
 	// Downloader fetches blobs. Nil means models are not loaded here.
 	Downloader Downloader

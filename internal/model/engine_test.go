@@ -603,3 +603,26 @@ func TestReserve(t *testing.T) {
 		t.Fatal("not advertised")
 	}
 }
+
+// A Mac takes lists for class macos and refuses lists for another class.
+func TestMacosClass(t *testing.T) {
+	r := newRig(t)
+	mac := func() *Engine {
+		return New(Config{
+			OwnerKeys: []ed25519.PublicKey{r.pub}, Class: "macos", Store: r.dir,
+			Supported: func() bool { return true }, Downloader: r.dl, Dial: r.srv.dial,
+			hook: r.hook, freeSpace: r.free,
+		})
+	}
+	if !mac().Advertise() {
+		t.Fatal("not advertised")
+	}
+	if _, rerr := r.fetch(mac(), r.list(1, "plain")); word(rerr) != "refused/"+proto.ModelWrongClass {
+		t.Fatal(word(rerr))
+	}
+	l := r.list(1, "plain")
+	l.Class = "macos"
+	if _, rerr := r.fetch(mac(), l); rerr != nil {
+		t.Fatal(word(rerr))
+	}
+}

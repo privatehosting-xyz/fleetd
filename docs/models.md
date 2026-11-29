@@ -11,9 +11,11 @@ Two actions use the list:
   server over loopback and creates the model there.
 - `model.remove@1` deletes one model from the model server.
 
-Both need Linux with the full sandbox and an owner key built into the binary, the same as
-`recipe.apply` (see [recipes.md](recipes.md)). Elsewhere the daemon does not offer them and refuses
-them as `unsupported`.
+Both need Linux with the full sandbox, or macOS under its seatbelt sandbox, and an owner key built
+into the binary, the same as `recipe.apply` (see [recipes.md](recipes.md)). The macOS sandbox is
+weaker than the Linux one (see the README). On both, the model server listens on loopback with no
+sign-in, so any local process can reach it. Elsewhere the daemon does not offer the actions and
+refuses them as `unsupported`. A list's `class` must be the machine's own class, `macos` on a Mac.
 
 ## Format
 
@@ -111,7 +113,7 @@ A **refusal** (`refused`) changes nothing on the machine, except that `over_tota
 
 | Word | Meaning |
 | --- | --- |
-| `unsupported` | This daemon does not load models (not Linux, or not the full sandbox). |
+| `unsupported` | This daemon does not load models (not Linux or macOS, or not the sandbox the platform needs). |
 | `no_owner_key` | The build has no owner key. |
 | `bad_args` | The args are malformed or too large, or the name or tag is not allowed. |
 | `bad_signature` | The signature does not check against an owner key in the `fleet-model-list` namespace. |

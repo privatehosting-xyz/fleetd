@@ -654,3 +654,14 @@ func TestLoaderCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestModelsSupported(t *testing.T) {
+	for goos, want := range map[string]bool{"linux": true, "darwin": true, "windows": false, "freebsd": false} {
+		if got := modelsSupported(goos, true); got != want {
+			t.Errorf("%s with recipes: %v", goos, got)
+		}
+		if modelsSupported(goos, false) {
+			t.Errorf("%s without recipes is supported", goos)
+		}
+	}
+}
