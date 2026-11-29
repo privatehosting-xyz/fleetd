@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -906,5 +907,53 @@ func TestFetchStateKept(t *testing.T) {
 	}
 	if f := files(); len(f) != 1 || f["/opt/fleet/web/conf"] == "" {
 		t.Fatalf("state files %v", f)
+	}
+}
+
+// TestFetchRedirectRulesUnchanged: file.fetch in a recipe follows at most fetchMaxRedirects
+// redirects, to any https host; the model download's host list and limit are its own.
+func TestFetchRedirectRulesUnchanged(t *testing.T) {
+	r := newRig(t)
+	c := r.fetchEngine(newBlobServer(t, nil), nil).fetchClient()
+	req, _ := http.NewRequest(http.MethodGet, "https://another-host.example.org/f/blob", nil)
+	via := make([]*http.Request, fetchMaxRedirects)
+	if err := c.CheckRedirect(req, via); err != nil {
+		t.Fatalf("redirect %d to another host refused: %v", fetchMaxRedirects, err)
+	}
+	if err := c.CheckRedirect(req, append(via, req)); err == nil {
+		t.Fatal("one redirect too many followed")
+	}
+	if fetchMaxRedirects != 3 {
+		t.Fatalf("file.fetch follows %d redirects", fetchMaxRedirects)
+	}
+	plain, _ := http.NewRequest(http.MethodGet, "http://another-host.example.org/f/blob", nil)
+	if err := c.CheckRedirect(plain, via[:1]); err == nil {
+		t.Fatal("redirect to http followed")
+	}
+}
+
+// TestDownloaderHostList: the model download refuses a first URL off its host list, and is off
+// outside a test binary's loopback allowance like file.fetch.
+func TestDownloaderHostList(t *testing.T) {
+	b := newBlobServer(t, nil)
+	blob := randomBytes(t, 1<<10)
+	b.files["blob"] = blob
+	d := NewDownloader(DownloaderConfig{Roots: b.roots(), AllowLocal: true, Control: testguard.Control})
+	sum := sha256.Sum256(blob)
+	var buf bytes.Buffer
+	if err := d.Download(context.Background(), b.url("/f/blob"), int64(len(blob)), sum, []string{"127.0.0.1"}, &buf); err != nil || !bytes.Equal(buf.Bytes(), blob) {
+		t.Fatalf("download: %v", err)
+	}
+	buf.Reset()
+	if err := d.Download(context.Background(), b.url("/f/blob"), int64(len(blob)), sum, []string{"example.com"}, &buf); DownloadWord(err) != "download" || buf.Len() != 0 {
+		t.Fatalf("host off the list: %v", err)
+	}
+	// Without AllowLocal the loopback server is not reached.
+	d = NewDownloader(DownloaderConfig{Roots: b.roots(), Control: testguard.Control})
+	if err := d.Download(context.Background(), b.url("/f/blob"), int64(len(blob)), sum, []string{"127.0.0.1"}, &buf); DownloadWord(err) != "download" {
+		t.Fatalf("loopback reached: %v", err)
+	}
+	if b.hit("/f/blob") != 1 {
+		t.Fatalf("%d hits", b.hit("/f/blob"))
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -47,11 +48,33 @@ func fetchTemp(name string) string { return "." + name + ".fleet-fetch" }
 // redirects, each to https and without user info, and every connection, the first and each
 // redirect's, only to a public address (see fetchDialControl).
 func (e *Engine) fetchClient() *http.Client {
-	d := &net.Dialer{Timeout: fetchDialTimeout, Control: e.fetchDialControl}
+	return newFetchClient(fetchOpts{roots: e.cfg.fetchRoots, control: e.fetchDialControl, maxRedirects: fetchMaxRedirects})
+}
+
+// fetchOpts are what tells one download client from another. file.fetch sets roots, control and
+// maxRedirects only; a Downloader also sets hosts.
+type fetchOpts struct {
+	roots        *x509.CertPool
+	control      func(network, address string, c syscall.RawConn) error
+	maxRedirects int
+	// hosts, when not nil, are the only host names a redirect may lead to.
+	hosts map[string]bool
+	// resolve, in tests only, rewrites the host:port each connection dials.
+	resolve func(addr string) string
+}
+
+func newFetchClient(o fetchOpts) *http.Client {
+	d := &net.Dialer{Timeout: fetchDialTimeout, Control: o.control}
+	dial := d.DialContext
+	if o.resolve != nil && testing.Testing() {
+		dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return d.DialContext(ctx, network, o.resolve(addr))
+		}
+	}
 	tr := &http.Transport{
 		Proxy:                  nil,
-		DialContext:            d.DialContext,
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: e.cfg.fetchRoots},
+		DialContext:            dial,
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: o.roots},
 		TLSHandshakeTimeout:    fetchTLSTimeout,
 		ResponseHeaderTimeout:  fetchHeaderWait,
 		DisableCompression:     true,
@@ -62,11 +85,14 @@ func (e *Engine) fetchClient() *http.Client {
 	return &http.Client{
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > fetchMaxRedirects {
+			if len(via) > o.maxRedirects {
 				return errors.New("too many redirects")
 			}
 			if req.URL.Scheme != "https" || req.URL.User != nil {
 				return errors.New("redirect is not plain https")
+			}
+			if o.hosts != nil && !o.hosts[strings.ToLower(req.URL.Hostname())] {
+				return errors.New("redirect to a host not allowed")
 			}
 			// No header of the first request is one a server needs to see again, and none is
 			// a credential; keep it that way for the next hop.
@@ -243,47 +269,8 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, pace pace, dir 
 	}()
 	t.at("fetch-open")
 
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	timer := time.AfterFunc(pace.stall, cancel)
-	defer timer.Stop()
-	req, err := http.NewRequestWithContext(rctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", errDownload
-	}
-	req.Header.Set("User-Agent", "fleetd")
-	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := c.Do(req)
-	if err != nil {
-		if rctx.Err() != nil {
-			return "", errTimeout
-		}
-		return "", errDownload
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", errDownload
-	}
-	if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
-		return "", errDownload
-	}
-	if resp.ContentLength >= 0 && resp.ContentLength != want.size {
-		return "", errSize
-	}
-	// At most one byte more than the recipe says is read, so a server that sends more is caught
-	// without filling the disk.
-	h := sha256.New()
-	body := &paceReader{r: ctxReader{rctx, resp.Body}, timer: timer, pace: pace, since: time.Now()}
-	n, err := copyTo(io.MultiWriter(f, h), io.LimitReader(body, want.size+1))
-	if err != nil {
+	if err := getPinned(ctx, c, pace, url, want.size, sum, f, func() { t.at("fetch-written") }); err != nil {
 		return "", err
-	}
-	t.at("fetch-written")
-	if n != want.size {
-		return "", errSize
-	}
-	if [32]byte(h.Sum(nil)) != sum {
-		return "", errHash
 	}
 	// Mode first, then owner, as in replace.
 	if unix.Fchmod(fd, want.mode) != nil || unix.Fchown(fd, want.uid, want.gid) != nil || f.Sync() != nil {
@@ -302,6 +289,58 @@ func (t *fileTree) download(ctx context.Context, c *http.Client, pace pace, dir 
 		return "", errIO
 	}
 	return fingerprint(&st, sum), nil
+}
+
+// getPinned writes the file at url to w and checks that it is size bytes with SHA-256 sum. At
+// most one byte more than size is read, so a server that sends more is caught without filling
+// the disk; what was written before a failure is the caller's to discard. A download that
+// receives no byte for pace.stall, or less than pace.floor bytes in any pace.stall, fails with
+// errTimeout. written, if not nil, is called once the body is read, before it is checked.
+func getPinned(ctx context.Context, c *http.Client, pace pace, url string, size int64, sum [32]byte,
+	w io.Writer, written func()) error {
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := time.AfterFunc(pace.stall, cancel)
+	defer timer.Stop()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, url, nil)
+	if err != nil {
+		return errDownload
+	}
+	req.Header.Set("User-Agent", "fleetd")
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := c.Do(req)
+	if err != nil {
+		if rctx.Err() != nil {
+			return errTimeout
+		}
+		return errDownload
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errDownload
+	}
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		return errDownload
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != size {
+		return errSize
+	}
+	h := sha256.New()
+	body := &paceReader{r: ctxReader{rctx, resp.Body}, timer: timer, pace: pace, since: time.Now()}
+	n, err := copyTo(io.MultiWriter(w, h), io.LimitReader(body, size+1))
+	if err != nil {
+		return err
+	}
+	if written != nil {
+		written()
+	}
+	if n != size {
+		return errSize
+	}
+	if [32]byte(h.Sum(nil)) != sum {
+		return errHash
+	}
+	return nil
 }
 
 // pace is how slow a download may be: it fails after stall with no byte, or with fewer than

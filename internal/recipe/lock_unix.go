@@ -30,3 +30,10 @@ func lockFile(path string) (func(), error) {
 		f.Close()
 	}, nil
 }
+
+// ErrLocked is returned by LockFile when another process holds the lock.
+var ErrLocked = errLocked
+
+// LockFile is lockFile for other engines: an exclusive, non-blocking flock on path, released by
+// the function it returns or when the process ends.
+func LockFile(path string) (func(), error) { return lockFile(path) }

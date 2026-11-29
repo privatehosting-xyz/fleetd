@@ -25,9 +25,17 @@ const (
 	StateFile   = "state.json"
 	RecipeFile  = "recipes.json"
 	RecipeLock  = "recipes.lock"
+	ModelFile   = "models.json"
+	ModelLock   = "models.lock"
+	// ModelStaging is the folder model.fetch downloads blobs to before it uploads them.
+	ModelStaging = "models"
 )
 
 const maxFileBytes = 16 << 10
+
+// maxModelFileBytes caps ModelFile, which holds a signed model list (proto.MaxModelListBytes, in
+// base64) besides what the daemon loaded from it.
+const maxModelFileBytes = 128 << 10
 
 // ErrNotEnrolled is returned by Load when the machine has not finished enrollment.
 var ErrNotEnrolled = errors.New("not enrolled; run fleetd enroll")
@@ -191,6 +199,31 @@ func (d Dir) WriteRecipeState(b []byte) error { return d.write(RecipeFile, b, 0o
 // RecipeLockPath is the file the recipe engine locks while it applies.
 func (d Dir) RecipeLockPath() string { return filepath.Join(d.Path, RecipeLock) }
 
+// ReadModelState returns the model state file, or nil when there is none yet. The model package
+// owns its format.
+func (d Dir) ReadModelState() ([]byte, error) {
+	b, err := d.readMax(ModelFile, maxModelFileBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+// WriteModelState replaces the model state file atomically.
+func (d Dir) WriteModelState(b []byte) error {
+	if len(b) > maxModelFileBytes {
+		return fmt.Errorf("state: %s would be too large", ModelFile)
+	}
+	return d.write(ModelFile, b, 0o600)
+}
+
+// ModelLockPath is the file the model engine locks while a model action runs.
+func (d Dir) ModelLockPath() string { return filepath.Join(d.Path, ModelLock) }
+
+// ModelStagingPath is the folder model.fetch stages blobs in. The model package makes it and
+// opens it without following links.
+func (d Dir) ModelStagingPath() string { return filepath.Join(d.Path, ModelStaging) }
+
 func (d Dir) writeState(e *Enrollment) error {
 	b, err := proto.Canonical(e)
 	if err != nil {
@@ -211,7 +244,9 @@ func (d Dir) readKey(name string) (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
-func (d Dir) read(name string) ([]byte, error) {
+func (d Dir) read(name string) ([]byte, error) { return d.readMax(name, maxFileBytes) }
+
+func (d Dir) readMax(name string, max int) ([]byte, error) {
 	p := filepath.Join(d.Path, name)
 	// O_NONBLOCK: opening a FIFO put in place of the file returns at once instead of hanging.
 	f, err := os.OpenFile(p, os.O_RDONLY|oNoFollow|oNonBlock, 0)
@@ -232,11 +267,11 @@ func (d Dir) read(name string) ([]byte, error) {
 	if !d.SkipModeCheck && fi.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("state: %s must not be readable by group or others", name)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxFileBytes {
+	if len(data) > max {
 		return nil, fmt.Errorf("state: %s is too large", name)
 	}
 	return data, nil
