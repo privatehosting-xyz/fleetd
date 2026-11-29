@@ -236,6 +236,47 @@ func TestUpgradeRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "not a real directory"},
+		"the update exchange as a link": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.Symlink("/usr/lib/fleetd", p); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a real directory"},
+		"the update exchange as a file": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a real directory"},
+		"the update exchange of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			w.give(t, p)
+		}, "not a real directory"},
+		"the update exchange of a third user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fi, _ := os.Lstat(p)
+			w.other[ino(fi)] = true
+		}, "not a real directory"},
+		"the update exchange open to others": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
+			p := filepath.Join(dir, ExchangeName)
+			os.RemoveAll(p)
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a real directory"},
 		"models list of the old user": {func(t *testing.T, _ *Options, w *oldOwners, dir string) {
 			p := filepath.Join(dir, state.ModelFile)
 			os.WriteFile(p, []byte("{}"), 0o600)

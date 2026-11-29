@@ -40,7 +40,24 @@ func (e *env) applyUpdate(ctx context.Context, args []string) int {
 	if run == nil {
 		run = runTool
 	}
-	u, err := updater.New(updater.Config{
+	u, err := updater.New(updateConfig(l, systemctl, run))
+	if err != nil {
+		return e.fail(exitFail, "%v", err)
+	}
+	if err := u.Run(ctx); err != nil {
+		return e.fail(exitFail, "%v", err)
+	}
+	if res, err := updater.ReadResult(l.Exchange()); err == nil && res.Outcome != "" {
+		slog.New(slog.NewTextHandler(e.stderr, nil)).Info("update", "outcome", res.Outcome, "reason", res.Reason,
+			"from", res.From, "to", res.To, "sequence", res.Sequence)
+	}
+	return exitOK
+}
+
+// updateConfig is the update job's configuration: root-owned paths of the layout, including the
+// development mode file the updater checks itself, and systemctl to restart the daemon.
+func updateConfig(l install.Layout, systemctl string, run func(context.Context, ...string) error) updater.Config {
+	return updater.Config{
 		Paths: updater.Paths{
 			Programs: l.ProgramDir, Update: l.UpdateDir, Exchange: l.Exchange(), DevelopmentFile: l.DevelopmentFile,
 		},
@@ -54,18 +71,7 @@ func (e *env) applyUpdate(ctx context.Context, args []string) int {
 		DaemonFailed: func(ctx context.Context) bool {
 			return run(ctx, systemctl, "is-failed", "--quiet", install.Linux.Label) == nil
 		},
-	})
-	if err != nil {
-		return e.fail(exitFail, "%v", err)
 	}
-	if err := u.Run(ctx); err != nil {
-		return e.fail(exitFail, "%v", err)
-	}
-	if res, err := updater.ReadResult(l.Exchange()); err == nil && res.Outcome != "" {
-		slog.New(slog.NewTextHandler(e.stderr, nil)).Info("update", "outcome", res.Outcome, "reason", res.Reason,
-			"from", res.From, "to", res.To, "sequence", res.Sequence)
-	}
-	return exitOK
 }
 
 // runTool runs a system tool with a fixed environment and a time limit; nil when it exits 0.

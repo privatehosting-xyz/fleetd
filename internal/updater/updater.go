@@ -86,6 +86,9 @@ type Updater struct {
 	at func(step string) error
 	// development overrides the development mode file, for tests.
 	development func() bool
+	// developmentTop is the highest directory the development mode file's check climbs to; "" is
+	// "/". Tests use their own.
+	developmentTop string
 }
 
 // New returns an Updater for cfg.
@@ -122,7 +125,12 @@ func (u *Updater) developmentMode() bool {
 	if u.cfg.DevelopmentFile == "" {
 		return false
 	}
-	on, _ := policy.DevelopmentMode(u.cfg.DevelopmentFile)
+	top := u.developmentTop
+	if top == "" {
+		top = "/"
+	}
+	// Owned by UID, which is root but in tests; the same check the daemon makes.
+	on, _ := policy.DevelopmentModeOwnedBy(u.cfg.DevelopmentFile, uint32(u.cfg.UID), top)
 	return on
 }
 
@@ -192,8 +200,14 @@ type session struct {
 	u    *Updater
 	prog *os.Root
 	upd  *os.Root
-	ex   *os.Root // nil when there is no exchange directory
+	ex   *os.Root // nil when there is no exchange directory, or it could not be opened
 	lock *os.File
+	// exErr is why the exchange directory could not be opened. A pending update is still committed
+	// or rolled back without it (rolled back, as no confirmation can be read); Run returns it after.
+	exErr error
+	// resultErr is why a result could not be written. Results are for the daemon to report, so a
+	// failure to write one never stops the update job; Run returns it after.
+	resultErr error
 }
 
 // lockWait is how long a run waits for another one to finish.
@@ -224,12 +238,13 @@ func (u *Updater) open(ctx context.Context) (*session, error) {
 	}
 	if u.cfg.Exchange != "" {
 		s.ex, err = openDir(u.cfg.Exchange, uid, true)
-		if errors.Is(err, fs.ErrNotExist) {
-			s.ex, err = nil, nil
-		}
 		if err != nil {
-			s.close()
-			return nil, err
+			// The exchange directory is the daemon's to change. Nothing it does there may keep a
+			// pending update from being rolled back, so the run goes on without it.
+			s.ex = nil
+			if !errors.Is(err, fs.ErrNotExist) {
+				s.exErr = fmt.Errorf("updater: the exchange directory: %w", err)
+			}
 		}
 	}
 	return s, nil
@@ -591,7 +606,10 @@ func (s *session) writeResult(r Result, step string) error {
 		return err
 	}
 	if err := writeAtomic(s.ex, ResultFile, b, 0o600); err != nil {
-		return err
+		// Best effort: a full or hostile exchange directory must not keep the marker from being
+		// cleared. Its temporary file, if any, is swept by the next run.
+		s.resultErr = errors.Join(s.resultErr, fmt.Errorf("updater: writing the result: %w", err))
+		return nil
 	}
 	return s.u.step(step)
 }
@@ -650,7 +668,8 @@ func (u *Updater) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	return s.request(ctx)
+	err = s.request(ctx)
+	return errors.Join(err, s.exErr, s.resultErr)
 }
 
 // recover moves a pending update on: after a run killed part way, after the daemon confirmed, or
@@ -683,7 +702,10 @@ func (s *session) recover(ctx context.Context) error {
 		if err := s.writeResult(res, "recover: result"); err != nil {
 			return err
 		}
-		return s.clearPending("recover: cleared")
+		if err := s.clearPending("recover: cleared"); err != nil {
+			return err
+		}
+		return s.prune(p.From)
 	case p.To:
 	default:
 		res.Outcome = OutcomeSuperseded
@@ -758,7 +780,10 @@ func (s *session) rollback(ctx context.Context, p pending, reason string) error 
 		if err := s.writeResult(res, "rollback: result"); err != nil {
 			return err
 		}
-		return s.clearPending("rollback: cleared")
+		if err := s.clearPending("rollback: cleared"); err != nil {
+			return err
+		}
+		return s.prune(p.To)
 	}
 	if p.Phase != phaseRollingBack {
 		rec, err := s.readRecord()
@@ -789,7 +814,12 @@ func (s *session) rollback(ctx context.Context, p pending, reason string) error 
 	if err := s.writeResult(res, "rollback: result"); err != nil {
 		return err
 	}
-	return s.clearPending("rollback: cleared")
+	if err := s.clearPending("rollback: cleared"); err != nil {
+		return err
+	}
+	// The refused build goes: a daemon asking for one new build after another, each rolled back,
+	// never has more than the current one and the one it asks for kept.
+	return s.prune(p.From)
 }
 
 // request carries out the daemon's request, if there is one. The request and the staged file
@@ -820,6 +850,14 @@ func (s *session) request(ctx context.Context) error {
 	if err == nil || errors.Is(err, errStopped) {
 		return err
 	}
+	var started unfinished
+	if errors.As(err, &started) {
+		// The marker is written, so this is no refusal: the update is pending, and the next run
+		// finishes it (restarting the daemon) or undoes it.
+		s.writeResult(Result{Outcome: OutcomePending, Reason: started.reason, From: started.p.From, To: started.p.To,
+			Sequence: started.p.Sequence}, "request: result")
+		return started.err
+	}
 	if rerr != nil {
 		err = BadRequest
 	}
@@ -835,6 +873,16 @@ func (s *session) request(ctx context.Context) error {
 	}
 	return nil
 }
+
+// unfinished is an error apply met after it wrote the marker: the update is pending, not refused.
+type unfinished struct {
+	p      pending
+	reason string // "restart_failed", or "unfinished"
+	err    error
+}
+
+func (u unfinished) Error() string { return u.err.Error() }
+func (u unfinished) Unwrap() error { return u.err }
 
 func isRefusal(err error) bool {
 	var r Refusal
@@ -874,6 +922,11 @@ func (s *session) apply(ctx context.Context, r Request) error {
 	if err := s.removeExchange(ConfirmedFile); err != nil {
 		return err
 	}
+	// Only the current build is kept while a new one is staged, so builds/ holds at most two
+	// builds (and one half-copied one, which the next run sweeps) whatever the daemon asks for.
+	if err := s.prune(cur); err != nil {
+		return err
+	}
 	src, _, err := openTrusted(s.ex, StagingFile, s.u.cfg.UID, MaxBinary)
 	if errors.Is(err, fs.ErrNotExist) {
 		return StagingMissing
@@ -910,10 +963,10 @@ func (s *session) apply(ctx context.Context, r Request) error {
 		return err
 	}
 	if err := s.point(m.SHA256, "apply"); err != nil {
-		return err
+		return unfinished{p, "unfinished", err}
 	}
 	if err := s.u.cfg.Restart(ctx); err != nil {
-		return err
+		return unfinished{p, "restart_failed", err}
 	}
 	if err := s.u.step("apply: restarted"); err != nil {
 		return err
@@ -921,7 +974,7 @@ func (s *session) apply(ctx context.Context, r Request) error {
 	p.Phase = phaseStarted
 	p.Deadline = s.u.cfg.Now().Add(s.u.cfg.Deadline).UTC().Format(time.RFC3339Nano)
 	if err := s.writePending(p, "apply: started"); err != nil {
-		return err
+		return unfinished{p, "unfinished", err}
 	}
 	return s.writeResult(Result{Outcome: OutcomePending, From: p.From, To: p.To, Sequence: p.Sequence}, "apply: result")
 }

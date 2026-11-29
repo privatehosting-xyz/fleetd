@@ -806,11 +806,16 @@ func TestUpdateUnits(t *testing.T) {
 	sb := updateSandboxConf(Linux)
 	for _, want := range []string{"User=root\n", "CapabilityBoundingSet=\n", "AmbientCapabilities=\n", "NoNewPrivileges=yes\n",
 		"PrivateNetwork=yes\n", "IPAddressDeny=any\n", "RestrictAddressFamilies=AF_UNIX\n", "ProtectSystem=strict\n",
-		"ReadWritePaths=/usr/lib/fleetd /var/lib/fleetd-update -/var/lib/fleetd/update\n", "ProtectHome=yes\n", "PrivateTmp=yes\n",
+		"ReadWritePaths=/usr/lib/fleetd /var/lib/fleetd-update -/var/lib/fleetd\n", "ProtectHome=yes\n", "PrivateTmp=yes\n",
 		"SystemCallFilter=~@privileged @resources\n"} {
 		if !strings.Contains(sb, want) {
 			t.Errorf("update sandbox lacks %q", want)
 		}
+	}
+	// No path the daemon can replace with a link is bound: the exchange directory is reached
+	// through the state directory, which the daemon cannot replace.
+	if strings.Contains(sb, Linux.Exchange()) {
+		t.Error("the update job binds the daemon's exchange directory, which systemd would follow if it were a link")
 	}
 	// The capability set is emptied after its reset, and nothing grants one back.
 	if strings.Count(sb, "CapabilityBoundingSet=") != 1 || strings.Contains(sb, "CAP_") || strings.Contains(sb, "AF_INET") {

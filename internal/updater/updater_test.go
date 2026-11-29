@@ -37,6 +37,13 @@ type rig struct {
 	// mayHaveNone lets check pass with no current at all: a first install killed part way.
 	mayHaveNone bool
 	steps       []string
+	// onStep, when set, is called at each step, as something else running at that instant.
+	onStep func(step string)
+	// restartErr is what restarting the daemon returns.
+	restartErr error
+	// devFile, when set, is the development mode file the updater reads itself, checked as the
+	// update job checks it (owned by this user, in directories up to dir), instead of dev.
+	devFile string
 }
 
 func newRig(t *testing.T) *rig {
@@ -64,6 +71,9 @@ func (r *rig) updater() *Updater {
 		UID:      os.Getuid(),
 		SelfCopy: true,
 		Restart: func(context.Context) error {
+			if r.restartErr != nil {
+				return r.restartErr
+			}
 			r.restarts++
 			return nil
 		},
@@ -75,8 +85,15 @@ func (r *rig) updater() *Updater {
 		r.t.Fatal(err)
 	}
 	u.development = func() bool { return r.dev }
+	if r.devFile != "" {
+		u.cfg.DevelopmentFile = r.devFile
+		u.development, u.developmentTop = nil, r.dir
+	}
 	u.at = func(step string) error {
 		r.steps = append(r.steps, step)
+		if r.onStep != nil {
+			r.onStep(step)
+		}
 		if r.stopAt > 0 && len(r.steps) == r.stopAt {
 			return errors.New("killed")
 		}
@@ -790,5 +807,292 @@ func TestRefusalsHoldNoInput(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "script") || strings.Contains(err.Error(), "secret") {
 			t.Fatalf("error %v", err)
 		}
+	}
+}
+
+// builds lists the whole builds in builds/, not the temporary ones.
+func (r *rig) builds() []string {
+	r.t.Helper()
+	ents, err := os.ReadDir(filepath.Join(r.paths.Programs, BuildsDir))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var out []string
+	for _, e := range ents {
+		if ValidSHA256(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// TestRollbackLoopKeepsBuildsBounded: a daemon asking for one new build after another, each never
+// confirming, cannot fill the disk: builds/ never holds more than the current build and the one
+// being tried, and after each rollback only the current one.
+func TestRollbackLoopKeepsBuildsBounded(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	most := 0
+	r.onStep = func(string) { most = max(most, len(r.builds())) }
+	for i := range 10 {
+		b := fmt.Appendf(nil, "build %d of a loop of unconfirmed builds\n", i)
+		r.ask(b, uint64(i+2))
+		r.mustRun()
+		if r.current() != SHA256(b) {
+			t.Fatalf("round %d: %s not applied", i, b)
+		}
+		if i%2 == 0 {
+			r.now = r.now.Add(time.Hour)
+		} else {
+			r.failed = true
+		}
+		r.mustRun()
+		r.failed = false
+		if got := r.builds(); r.current() != SHA256(buildA) || len(got) != 1 {
+			t.Fatalf("round %d: current %s, builds %v", i, r.current(), got)
+		}
+	}
+	if most > 2 {
+		t.Fatalf("builds/ held %d builds at once", most)
+	}
+	r.check(buildA)
+	r.noTemps()
+}
+
+// overwriteEx writes b at off in the staged file in place: the same file the update job has open,
+// as a daemon changing it while it is copied would.
+func (r *rig) overwriteEx(off int64, b []byte) {
+	f, err := os.OpenFile(filepath.Join(r.paths.Exchange, StagingFile), os.O_WRONLY, 0)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(b, off); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// TestStagedChangedWhileCopied: the daemon can change the staged file at any instant after the
+// size check. What is hashed is the copy in builds/, so the build installed is exactly the bytes
+// hashed: a change that reaches the copy is refused even when the staged file is put back before
+// the hash, and a change that misses the copy is harmless even though the staged file no longer
+// matches.
+func TestStagedChangedWhileCopied(t *testing.T) {
+	half := int64(len(buildB) / 2)
+	for _, c := range []struct {
+		name   string
+		change func(r *rig, step string)
+		why    Refusal // "" for applied
+	}{
+		{"second half changed, then put back", func(r *rig, step string) {
+			switch step {
+			case "stage: half copied":
+				r.overwriteEx(half, []byte("XXXX"))
+			case "stage: copied":
+				r.overwriteEx(half, buildB[half:half+4])
+			}
+		}, HashMismatch},
+		{"first half changed after it was copied", func(r *rig, step string) {
+			if step == "stage: half copied" {
+				r.overwriteEx(0, []byte("XXXX"))
+			}
+		}, ""},
+		{"cut short", func(r *rig, step string) {
+			if step == "stage: half copied" {
+				os.Truncate(filepath.Join(r.paths.Exchange, StagingFile), half+1)
+			}
+		}, StagingSize},
+		{"grown", func(r *rig, step string) {
+			if step == "stage: half copied" {
+				r.overwriteEx(int64(len(buildB)), []byte("more"))
+			}
+		}, StagingSize},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			r.install(buildA)
+			r.ask(buildB, 2)
+			r.onStep = func(step string) { c.change(r, step) }
+			r.mustRun()
+			r.onStep = nil
+			res := r.result()
+			if c.why == "" {
+				b, err := os.ReadFile(filepath.Join(r.paths.Programs, CurrentLink, Program))
+				if err != nil || string(b) != string(buildB) || res.Outcome != OutcomePending {
+					t.Fatalf("installed %q, result %+v", b, res)
+				}
+				return
+			}
+			if res.Outcome != OutcomeRefused || res.Reason != string(c.why) {
+				t.Fatalf("result %+v, want %s", res, c.why)
+			}
+			if r.current() != SHA256(buildA) || r.restarts != 0 || slices.Contains(r.builds(), SHA256(buildB)) {
+				t.Fatal("a changed build was kept or applied")
+			}
+			r.check(buildA)
+			r.noTemps()
+		})
+	}
+}
+
+// TestForceKeepsSequence: force takes a refused build again, but never one below the installed
+// sequence, nor another build at the same sequence.
+func TestForceKeepsSequence(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 5)
+	r.mustRun()
+	r.confirm(buildB)
+	r.mustRun()
+	for _, c := range []struct {
+		name string
+		seq  uint64
+	}{{"lower", 4}, {"same sequence, other build", 5}} {
+		r.askWith(buildC, Request{Manifest: manifestFor(buildC, c.seq, r.now), Force: true})
+		r.mustRun()
+		if res := r.result(); res.Outcome != OutcomeRefused || res.Reason != string(LowSequence) {
+			t.Errorf("%s: result %+v", c.name, res)
+		}
+	}
+	if r.current() != SHA256(buildB) || r.record().Sequence != 5 {
+		t.Fatalf("current %s, record %+v", r.current(), r.record())
+	}
+}
+
+// TestDevelopmentFile reads the development mode file as the update job does, through the
+// updater's own check, not an override: only a regular file of the trusted owner, writable by no
+// one else, with one link and not a link itself, turns unsigned requests on.
+func TestDevelopmentFile(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		make func(path string)
+		on   bool
+	}{
+		{"absent", func(string) {}, false},
+		{"present", func(p string) { os.WriteFile(p, nil, 0o600) }, true},
+		{"writable by others", func(p string) { os.WriteFile(p, nil, 0o600); os.Chmod(p, 0o666) }, false},
+		{"a link", func(p string) { os.WriteFile(p+".real", nil, 0o600); os.Symlink(p+".real", p) }, false},
+		{"a hard link", func(p string) { os.WriteFile(p, nil, 0o600); os.Link(p, p+".other") }, false},
+		{"a directory", func(p string) { os.Mkdir(p, 0o700) }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			r.dev = false
+			r.devFile = filepath.Join(r.dir, "development-mode")
+			c.make(r.devFile)
+			r.install(buildA)
+			r.ask(buildB, 2)
+			r.mustRun()
+			res := r.result()
+			if c.on != (res.Outcome == OutcomePending) || (!c.on && res.Reason != string(Unsigned)) {
+				t.Fatalf("result %+v", res)
+			}
+		})
+	}
+	if os.Getuid() != 0 {
+		// The owner check itself is policy's (see its tests): a file of this user stands for
+		// root's here, and no other user's file can be made without root.
+		t.Log("a file of another owner is not tried: not root")
+	}
+}
+
+// TestRecoverWithoutExchange: a pending update is rolled back at its deadline even when the daemon
+// has made its exchange directory unusable; the run reports why afterwards.
+func TestRecoverWithoutExchange(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		damage func(ex string)
+	}{
+		{"a link", func(ex string) { os.Rename(ex, ex+".real"); os.Symlink(ex+".real", ex) }},
+		{"open to others", func(ex string) { os.Chmod(ex, 0o755) }},
+		{"a file", func(ex string) { os.RemoveAll(ex); os.WriteFile(ex, nil, 0o600) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			r.install(buildA)
+			r.ask(buildB, 2)
+			r.mustRun()
+			r.confirm(buildB) // not read: the directory cannot be trusted
+			c.damage(r.paths.Exchange)
+			r.now = r.now.Add(time.Hour)
+			if err := r.run(); err == nil || !strings.Contains(err.Error(), "exchange") {
+				t.Fatalf("run: %v", err)
+			}
+			if _, ok := r.pending(); ok || r.current() != SHA256(buildA) || r.restarts != 2 {
+				t.Fatalf("not rolled back: current %s, restarts %d", r.current(), r.restarts)
+			}
+			if !slices.Contains(r.record().Refused, SHA256(buildB)) || r.record().Sequence != 0 {
+				t.Fatalf("record %+v", r.record())
+			}
+		})
+	}
+}
+
+// TestResultBlocked: a result the daemon keeps from being written (a directory in its place) does
+// not stop a commit or a rollback; the run reports it afterwards.
+func TestResultBlocked(t *testing.T) {
+	block := func(r *rig) {
+		p := filepath.Join(r.paths.Exchange, ResultFile)
+		os.Remove(p)
+		os.MkdirAll(filepath.Join(p, "x"), 0o700)
+	}
+	t.Run("commit", func(t *testing.T) {
+		r := newRig(t)
+		r.install(buildA)
+		r.ask(buildB, 2)
+		r.mustRun()
+		r.confirm(buildB)
+		block(r)
+		if err := r.run(); err == nil || !strings.Contains(err.Error(), "result") {
+			t.Fatalf("run: %v", err)
+		}
+		if _, ok := r.pending(); ok || r.current() != SHA256(buildB) || r.record().Sequence != 2 || r.self() != SHA256(buildB) {
+			t.Fatal("not committed")
+		}
+		r.noTemps()
+	})
+	t.Run("rollback", func(t *testing.T) {
+		r := newRig(t)
+		r.install(buildA)
+		r.ask(buildB, 2)
+		r.mustRun()
+		block(r)
+		r.now = r.now.Add(time.Hour)
+		if err := r.run(); err == nil {
+			t.Fatal("no error")
+		}
+		if _, ok := r.pending(); ok || r.current() != SHA256(buildA) {
+			t.Fatal("not rolled back")
+		}
+		r.noTemps()
+	})
+}
+
+// TestRestartFailsAfterSwitch: when the daemon cannot be restarted once current names the new
+// build, the update is pending, not refused, and the next run restarts it.
+func TestRestartFailsAfterSwitch(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.restartErr = errors.New("systemd is busy")
+	if err := r.run(); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("run: %v", err)
+	}
+	res := r.result()
+	if res.Outcome != OutcomePending || res.Reason != "restart_failed" || res.To != SHA256(buildB) {
+		t.Fatalf("result %+v", res)
+	}
+	if p, ok := r.pending(); !ok || p.Phase != phaseSwitching || r.current() != SHA256(buildB) {
+		t.Fatalf("marker %+v %v", p, ok)
+	}
+	r.restartErr = nil
+	r.mustRun()
+	if p, ok := r.pending(); !ok || p.Phase != phaseStarted || r.restarts != 1 {
+		t.Fatalf("marker %+v %v, restarts %d", p, ok, r.restarts)
+	}
+	r.confirm(buildB)
+	r.mustRun()
+	if r.result().Outcome != OutcomeCommitted {
+		t.Fatalf("result %+v", r.result())
 	}
 }

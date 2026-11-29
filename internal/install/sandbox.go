@@ -162,8 +162,12 @@ WantedBy=timers.target
 }
 
 // updateSandboxConf is the update job's drop-in. The job is root with no capability: it writes
-// only root's own directories (the programs, its own state and the exchange directory), has no
-// network, and reaches systemd only through its private socket.
+// only root's own directories (the programs, its own state and the daemon's state directory, which
+// holds the exchange directory), has no network, and reaches systemd only through its private
+// socket. The exchange directory itself is not named: systemd follows links in the paths it binds,
+// and the daemon can replace that directory with a link to anywhere. The state directory it cannot
+// replace (its parent is not the daemon's to write), and the job opens the exchange directory below
+// it without following a link (see internal/updater).
 func updateSandboxConf(l Layout) string {
 	return fmt.Sprintf(`# Written by fleetd install: the sandbox of the fleetd update job. Do not edit; install writes it again.
 [Service]
@@ -205,7 +209,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
-`, l.ProgramDir, l.UpdateDir, l.Exchange())
+`, l.ProgramDir, l.UpdateDir, l.StateDir)
 }
 
 // Paths bound into the full sandbox. A path starting with "-" may be missing.

@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/privatehosting-xyz/fleetd/internal/install"
 	"github.com/privatehosting-xyz/fleetd/internal/updater"
 )
 
@@ -113,4 +116,36 @@ func TestUpdateHooksOffLinux(t *testing.T) {
 	}
 	h.logLast()
 	h.confirm(func(error) { t.Error("confirmed on macOS") })
+}
+
+// TestUpdateConfig: the update job uses the Linux layout's root-owned paths, the fixed development
+// mode file (which the updater checks itself), root as the trusted owner, and systemctl on the
+// daemon's unit alone.
+func TestUpdateConfig(t *testing.T) {
+	l := install.Linux
+	var ran []string
+	failed := errors.New("not failed")
+	c := updateConfig(l, "/usr/bin/systemctl", func(_ context.Context, argv ...string) error {
+		ran = append(ran, strings.Join(argv, " "))
+		if argv[1] == "is-failed" {
+			return failed
+		}
+		return nil
+	})
+	if c.Programs != "/usr/lib/fleetd" || c.Update != "/var/lib/fleetd-update" || c.Exchange != "/var/lib/fleetd/update" ||
+		c.DevelopmentFile != "/etc/fleetd/development-mode" || c.UID != 0 || !c.SelfCopy {
+		t.Fatalf("config %+v", c.Paths)
+	}
+	if err := c.Restart(t.Context()); err != nil || c.DaemonFailed(t.Context()) {
+		t.Fatal(err)
+	}
+	failed = nil
+	if !c.DaemonFailed(t.Context()) {
+		t.Fatal("a failed daemon is not seen")
+	}
+	want := []string{"/usr/bin/systemctl reset-failed fleetd.service", "/usr/bin/systemctl --no-block restart fleetd.service",
+		"/usr/bin/systemctl is-failed --quiet fleetd.service", "/usr/bin/systemctl is-failed --quiet fleetd.service"}
+	if !slices.Equal(ran, want) {
+		t.Fatalf("ran %q", ran)
+	}
 }
