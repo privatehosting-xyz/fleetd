@@ -281,7 +281,8 @@ func TestInstallLinux(t *testing.T) {
 			t.Fatalf("%s is %o", d, got)
 		}
 	}
-	want := []string{Linux.Binary + " enroll", systemctl + " daemon-reload", systemctl + " enable", systemctl + " reset-failed", systemctl + " restart", systemctl + " show"}
+	want := []string{Linux.Binary + " enroll", systemctl + " daemon-reload", systemctl + " enable " + Linux.Label,
+		systemctl + " enable --now " + UpdatePathUnit + " " + UpdateTimerUnit, systemctl + " reset-failed", systemctl + " restart", systemctl + " show"}
 	cmds := h.commands()
 	if len(cmds) != len(want) {
 		t.Fatalf("ran %q", cmds)
@@ -383,7 +384,7 @@ func TestInstallEnrollFailsThenRetry(t *testing.T) {
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if !h.enrolled || h.ranPrefix(systemctl+" enable") != 1 {
+	if !h.enrolled || h.ranPrefix(systemctl+" enable "+Linux.Label) != 1 {
 		t.Fatalf("retry: %q", h.commands())
 	}
 	if b, _ := os.ReadFile(pending); string(b) != "pending\n" {
@@ -409,7 +410,7 @@ func TestInstallLinuxNeedsSystemd(t *testing.T) {
 	if err := Install(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if h.ranPrefix("/bin/systemctl enable") != 1 {
+	if h.ranPrefix("/bin/systemctl enable "+Linux.Label) != 1 {
 		t.Fatalf("%q", h.commands())
 	}
 }
@@ -688,7 +689,7 @@ func TestDryRunTouchesNothing(t *testing.T) {
 
 func TestSystemdUnit(t *testing.T) {
 	u := SystemdUnit(Linux)
-	for _, want := range []string{"User=root\n", "Group=root\n", "ExecStart=/usr/lib/fleetd/fleetd run\n", "Restart=on-failure\n",
+	for _, want := range []string{"User=root\n", "Group=root\n", "ExecStart=/usr/lib/fleetd/current/fleetd run\n", "Restart=on-failure\n",
 		"RestartPreventExitStatus=3\n", "WantedBy=multi-user.target\n"} {
 		if !strings.Contains(u, want) {
 			t.Errorf("unit lacks %q", want)
@@ -761,15 +762,64 @@ func TestSystemdUnit(t *testing.T) {
 
 	// The drop-ins sort after a container's and the transient units get one each.
 	ds := Linux.dropIns(true)
-	if len(ds) != 3 || ds[0].path != "/etc/systemd/system/fleetd.service.d/"+DropInName ||
+	if len(ds) != 4 || ds[0].path != "/etc/systemd/system/fleetd.service.d/"+DropInName ||
 		ds[1].path != "/etc/systemd/system/fleetd-account-.service.d/"+DropInName ||
-		ds[2].path != "/etc/systemd/system/fleetd-snapshot.service.d/"+DropInName || DropInName <= "zzz-lxc-service.conf" {
+		ds[2].path != "/etc/systemd/system/fleetd-snapshot.service.d/"+DropInName ||
+		ds[3].path != "/etc/systemd/system/fleetd-update.service.d/"+DropInName || DropInName <= "zzz-lxc-service.conf" {
 		t.Fatalf("%+v", ds)
 	}
 	for _, d := range ds[1:] {
 		if !strings.Contains(d.data, "NoNewPrivileges=yes\n") || !strings.Contains(d.data, "ProtectSystem=strict\n") {
 			t.Errorf("%s: %s", d.path, d.data)
 		}
+	}
+}
+
+// TestUpdateUnits: the update job runs its own copy as root with no capability and no network,
+// writes only the program directory, its own and the exchange directory, and is started by the
+// daemon's files, a timer and the daemon's failure.
+func TestUpdateUnits(t *testing.T) {
+	us := Linux.updateUnits()
+	if len(us) != 3 || us[0].path != "/etc/systemd/system/fleetd-update.service" ||
+		us[1].path != "/etc/systemd/system/fleetd-update.path" || us[2].path != "/etc/systemd/system/fleetd-update.timer" {
+		t.Fatalf("%+v", us)
+	}
+	for _, want := range []string{"Type=oneshot\n", "ExecStart=/usr/lib/fleetd/updater/fleetd apply-update\n", "TimeoutStartSec=5min\n"} {
+		if !strings.Contains(us[0].data, want) {
+			t.Errorf("service lacks %q", want)
+		}
+	}
+	for _, want := range []string{"PathExists=/var/lib/fleetd/update/request\n", "PathExists=/var/lib/fleetd/update/confirmed\n",
+		"Unit=fleetd-update.service\n", "WantedBy=paths.target\n"} {
+		if !strings.Contains(us[1].data, want) {
+			t.Errorf("path unit lacks %q", want)
+		}
+	}
+	for _, want := range []string{"OnBootSec=1min\n", "OnUnitActiveSec=1min\n", "Unit=fleetd-update.service\n", "WantedBy=timers.target\n"} {
+		if !strings.Contains(us[2].data, want) {
+			t.Errorf("timer lacks %q", want)
+		}
+	}
+	if !strings.Contains(SystemdUnit(Linux), "OnFailure=fleetd-update.service\n") {
+		t.Error("the daemon's failure does not start the update job")
+	}
+	sb := updateSandboxConf(Linux)
+	for _, want := range []string{"User=root\n", "CapabilityBoundingSet=\n", "AmbientCapabilities=\n", "NoNewPrivileges=yes\n",
+		"PrivateNetwork=yes\n", "IPAddressDeny=any\n", "RestrictAddressFamilies=AF_UNIX\n", "ProtectSystem=strict\n",
+		"ReadWritePaths=/usr/lib/fleetd /var/lib/fleetd-update -/var/lib/fleetd/update\n", "ProtectHome=yes\n", "PrivateTmp=yes\n",
+		"SystemCallFilter=~@privileged @resources\n"} {
+		if !strings.Contains(sb, want) {
+			t.Errorf("update sandbox lacks %q", want)
+		}
+	}
+	// The capability set is emptied after its reset, and nothing grants one back.
+	if strings.Count(sb, "CapabilityBoundingSet=") != 1 || strings.Contains(sb, "CAP_") || strings.Contains(sb, "AF_INET") {
+		t.Errorf("update sandbox grants more: %s", sb)
+	}
+	// The daemon's own sandbox binds the program directory read-only (under /usr) and the update
+	// job's directory not at all.
+	if full := sandboxConf(Linux, true); strings.Contains(full, Linux.UpdateDir) || !strings.HasPrefix(Linux.ProgramDir, "/usr/") {
+		t.Error("the daemon can write the builds or the updater's state")
 	}
 }
 
@@ -798,7 +848,7 @@ func TestLaunchdPlist(t *testing.T) {
 			t.Fatalf("plist is not well-formed XML: %v", err)
 		}
 	}
-	for _, want := range []string{"<string>xyz.privatehosting.fleetd</string>", "<string>/usr/local/libexec/fleetd/fleetd</string>",
+	for _, want := range []string{"<string>xyz.privatehosting.fleetd</string>", "<string>/usr/local/libexec/fleetd/current/fleetd</string>",
 		"<string>/usr/bin/sandbox-exec</string>", "<key>WorkingDirectory</key>\n\t<string>/</string>", "<key>SuccessfulExit</key>\n\t\t<false/>", "/var/log/fleetd/fleetd.log",
 		"<string>run</string>\n\t\t<string>--launchd</string>"} {
 		if !strings.Contains(p, want) {
@@ -857,7 +907,9 @@ func TestLayoutFor(t *testing.T) {
 		t.Fatal("windows accepted")
 	}
 	for _, l := range []Layout{Linux, Darwin} {
-		if l.PolicyFile != filepath.Join(l.PolicyDir, "policy.json") || !filepath.IsAbs(l.Binary) || filepath.Base(filepath.Dir(l.Binary)) != "fleetd" {
+		if l.PolicyFile != filepath.Join(l.PolicyDir, "policy.json") || !filepath.IsAbs(l.Binary) || filepath.Base(l.ProgramDir) != "fleetd" ||
+			l.Binary != filepath.Join(l.ProgramDir, "current", "fleetd") || l.OldBinary != filepath.Join(l.ProgramDir, "fleetd") ||
+			filepath.Dir(l.UpdateDir) != filepath.Dir(l.StateDir) || l.UpdateDir == l.StateDir {
 			t.Fatalf("%+v", l)
 		}
 	}
@@ -888,6 +940,17 @@ func TestInstallMakesParentsTraversable(t *testing.T) {
 		}
 		// Every directory install made on the way to each of its paths is 0755, whatever the umask.
 		for _, p := range []string{l.Binary, l.PolicyFile, l.StateDir, l.Service, l.LogDir, l.NewsysConf} {
+			if p == l.Binary {
+				// Binary is in a build, which the link current names: the program directory and
+				// that build are 0755, the builds directory between them root's alone.
+				if got := perm(t, o.Root, filepath.Dir(l.Binary)); got != 0o755 {
+					t.Errorf("%s: the current build is %o, want 755", l.OS, got)
+				}
+				if got := perm(t, o.Root, filepath.Join(l.ProgramDir, "builds")); got != 0o700 {
+					t.Errorf("%s: builds is %o, want 700", l.OS, got)
+				}
+				p = filepath.Join(l.ProgramDir, "x")
+			}
 			if p == "" {
 				continue
 			}
@@ -897,7 +960,7 @@ func TestInstallMakesParentsTraversable(t *testing.T) {
 				}
 			}
 		}
-		if !strings.Contains(out.String(), "dir   "+filepath.Dir(filepath.Dir(l.Binary))+" 755 root") {
+		if !strings.Contains(out.String(), "dir   "+filepath.Dir(l.ProgramDir)+" 755 root") {
 			t.Errorf("%s: made parent not in the log:\n%s", l.OS, out)
 		}
 		_ = h

@@ -149,7 +149,7 @@ func (o *Options) planParents(dir, entry string) ([]dirStep, error) {
 // qualify stops the install before anything at all is made.
 func (o *Options) checkAllParents() error {
 	l := o.Layout
-	paths := append([]string{l.PolicyDir, filepath.Dir(l.Binary), l.StateDir, l.Service}, l.RecipeDirs...)
+	paths := append([]string{l.PolicyDir, l.ProgramDir, l.UpdateDir, l.StateDir, l.Service}, l.RecipeDirs...)
 	if l.OS == "darwin" {
 		// LoaderCopies is in root's home folder, which is checked by mkdirRootHome, not here.
 		paths = append(paths, l.LogDir, l.NewsysConf, l.LoaderService, l.LoaderQueue, filepath.Dir(l.LoaderCopies))
@@ -345,7 +345,7 @@ func (o *Options) adoptable(d string, m fs.FileMode, next string) bool {
 func (o *Options) onlyOurs(d string, entries []fs.DirEntry) bool {
 	own := o.ownPaths()
 	l := o.Layout
-	ownDirs := append([]string{filepath.Dir(l.Binary), l.PolicyDir, l.StateDir, l.LogDir}, l.RecipeDirs...)
+	ownDirs := append([]string{l.ProgramDir, l.UpdateDir, l.PolicyDir, l.StateDir, l.LogDir}, l.RecipeDirs...)
 	for _, e := range entries {
 		p := filepath.Join(d, e.Name())
 		switch {
@@ -368,7 +368,7 @@ func (o *Options) onlyOurs(d string, entries []fs.DirEntry) bool {
 func (o *Options) ownPaths() []string {
 	l := o.Layout
 	var out []string
-	for _, p := range append([]string{l.Binary, l.PolicyFile, l.StateDir, l.LogDir, l.Service, l.NewsysConf, l.Sysusers}, l.RecipeDirs...) {
+	for _, p := range append([]string{l.Binary, l.UpdateDir, l.PolicyFile, l.StateDir, l.LogDir, l.Service, l.NewsysConf, l.Sysusers}, l.RecipeDirs...) {
 		if p != "" {
 			out = append(out, p)
 		}

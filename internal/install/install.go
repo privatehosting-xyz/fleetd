@@ -27,13 +27,21 @@ import (
 	"github.com/privatehosting-xyz/fleetd/proto"
 )
 
-// Layout is where things go on one OS. Programs live in a directory of their own (Binary's
-// parent) so later helpers can sit beside the daemon and go with it on uninstall.
+// Layout is where things go on one OS. Programs live in a directory of their own, ProgramDir, so
+// helpers sit beside the daemon and go with it on uninstall. Builds are kept there by content
+// (see internal/updater): Binary is in the build the link current names, which the service
+// manager runs.
 type Layout struct {
 	OS         string
 	User       string // daemon user and group: root
 	OldUser    string // the daemon user of older installs, whose state an upgrade moves to root
-	Binary     string
+	ProgramDir string
+	Binary     string // ProgramDir/current/fleetd
+	// OldBinary is where older installs put the binary, removed once the service manager runs Binary.
+	OldBinary string
+	// UpdateDir is the updater's own: the pending update, the installed sequence and the refused
+	// builds. Root's and 0700, and outside the daemon's sandbox on Linux.
+	UpdateDir  string
 	PolicyDir  string
 	PolicyFile string
 	StateDir   string
@@ -62,7 +70,8 @@ type Layout struct {
 // systemd unit cuts down what that root may do (see SystemdUnit).
 var Linux = Layout{
 	OS: "linux", User: "root", OldUser: "fleetd",
-	Binary:    "/usr/lib/fleetd/fleetd",
+	ProgramDir: "/usr/lib/fleetd", Binary: "/usr/lib/fleetd/current/fleetd", OldBinary: "/usr/lib/fleetd/fleetd",
+	UpdateDir: "/var/lib/fleetd-update",
 	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
 	StateDir: "/var/lib/fleetd",
 	Service:  "/etc/systemd/system/fleetd.service", Label: "fleetd.service",
@@ -76,7 +85,9 @@ var Linux = Layout{
 // uninstall.
 var Darwin = Layout{
 	OS: "darwin", User: "root", OldUser: "_fleetd",
-	Binary:    "/usr/local/libexec/fleetd/fleetd",
+	ProgramDir: "/usr/local/libexec/fleetd", Binary: "/usr/local/libexec/fleetd/current/fleetd",
+	OldBinary: "/usr/local/libexec/fleetd/fleetd",
+	UpdateDir: "/var/db/fleetd-update",
 	PolicyDir: "/etc/fleetd", PolicyFile: "/etc/fleetd/policy.json", DevelopmentFile: "/etc/fleetd/development-mode",
 	StateDir: "/var/db/fleetd",
 	LogDir:   "/var/log/fleetd",
@@ -86,6 +97,13 @@ var Darwin = Layout{
 	LoaderLabel: loader.Label, LoaderService: loader.Plist, LoaderQueue: loader.Queue, LoaderCopies: loader.CopyDir,
 	LoaderBinary: loader.Binary,
 }
+
+// ExchangeName is the directory in StateDir the daemon and the update job share (Linux only).
+const ExchangeName = "update"
+
+// Exchange is the directory the daemon writes update requests and confirmations to, and the
+// update job its results (see internal/updater). Only Linux has the update job.
+func (l Layout) Exchange() string { return filepath.Join(l.StateDir, ExchangeName) }
 
 // LayoutFor returns the layout for goos.
 func LayoutFor(goos string) (Layout, error) {
@@ -420,7 +438,7 @@ func Install(ctx context.Context, o Options) error {
 	if err := o.write(l.PolicyFile, pol, 0o644, "root"); err != nil {
 		return err
 	}
-	if err := o.writeBinary(src); err != nil {
+	if err := o.writeBinary(ctx, src); err != nil {
 		return err
 	}
 	if err := o.makeRecipeDirs(); err != nil {
@@ -430,6 +448,9 @@ func Install(ctx context.Context, o Options) error {
 	// perhaps by an older fleetd as its own user) is moved to root, so a pending key in it is used
 	// again; otherwise it is made.
 	if err := o.migrateState(); err != nil {
+		return err
+	}
+	if err := o.makeExchange(); err != nil {
 		return err
 	}
 	if err := o.makeLog(); err != nil {
@@ -479,11 +500,16 @@ func (o *Options) readSource() ([]byte, error) {
 	return src, nil
 }
 
-func (o *Options) writeBinary(src []byte) error {
-	if err := o.mkdir(filepath.Dir(o.Layout.Binary), 0o755, "root"); err != nil {
+// writeBinary installs src as the current build, through the updater, as an update would. A
+// pending update is taken over: the build a person installs is the one that runs.
+func (o *Options) writeBinary(ctx context.Context, src []byte) error {
+	if err := o.mkdir(o.Layout.ProgramDir, 0o755, "root"); err != nil {
 		return err
 	}
-	if err := o.write(o.Layout.Binary, src, 0o755, "root"); err != nil {
+	if err := o.mkdir(o.Layout.UpdateDir, 0o700, "root"); err != nil {
+		return err
+	}
+	if err := o.installBuild(ctx, src); err != nil {
 		return err
 	}
 	if o.Layout.OS == "darwin" {
@@ -631,13 +657,16 @@ func (o *Options) upgrade(ctx context.Context, enr *state.Enrollment, src []byte
 	case "darwin":
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.Label}, MayFail: true})
 	}
-	if err := o.writeBinary(src); err != nil {
+	if err := o.writeBinary(ctx, src); err != nil {
 		return err
 	}
 	if err := o.makeRecipeDirs(); err != nil {
 		return err
 	}
 	if err := o.migrateState(); err != nil {
+		return err
+	}
+	if err := o.makeExchange(); err != nil {
 		return err
 	}
 	if err := o.makeLog(); err != nil {
@@ -737,20 +766,21 @@ func Uninstall(ctx context.Context, o Options) error {
 	switch l.OS {
 	case "linux":
 		if sc := o.tool("systemctl"); sc != "" {
+			o.run(ctx, Cmd{Argv: []string{sc, "disable", "--now", UpdatePathUnit, UpdateTimerUnit}, MayFail: true})
 			o.run(ctx, Cmd{Argv: []string{sc, "disable", "--now", l.Label}, MayFail: true})
 			errs = append(errs, o.removeUnits()...)
 			o.run(ctx, Cmd{Argv: []string{sc, "daemon-reload"}, MayFail: true})
 		} else {
 			errs = append(errs, o.removeUnits()...)
 		}
-		errs = append(errs, o.remove(filepath.Dir(l.Binary)), o.remove(l.Sysusers))
+		errs = append(errs, o.remove(l.ProgramDir), o.remove(l.UpdateDir), o.remove(l.Sysusers))
 	case "darwin":
 		// The daemon first, which asks the loader, then the loader. The jobs recipes made stay
 		// loaded until the next boot, and their files stay; the loader's copies of them go.
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.Label}, MayFail: true})
 		o.run(ctx, Cmd{Argv: []string{launchctl, "bootout", "system/" + l.LoaderLabel}, MayFail: true})
 		errs = append(errs, o.remove(l.Service), o.remove(l.LoaderService), o.remove(l.LoaderQueue), o.remove(l.LoaderCopies),
-			o.remove(filepath.Dir(l.Binary)), o.remove(l.LogDir), o.remove(l.NewsysConf))
+			o.remove(l.ProgramDir), o.remove(l.UpdateDir), o.remove(l.LogDir), o.remove(l.NewsysConf))
 	}
 	errs = append(errs, o.remove(l.StateDir), o.remove(l.PolicyDir))
 	// Then the directories install made above those, only if nothing else is in them now.
@@ -862,7 +892,16 @@ func (o *Options) startSystemd(ctx context.Context) error {
 	if err := o.writeUnit(ctx, full); err != nil {
 		return err
 	}
+	// The unit systemd has now runs Binary, so the binary older installs ran is not needed.
+	if err := o.remove(l.OldBinary); err != nil {
+		return err
+	}
 	if _, err := o.run(ctx, Cmd{Argv: []string{systemctl, "enable", l.Label}}); err != nil {
+		return err
+	}
+	// The update job: started when the daemon asks or confirms, every minute for the deadline,
+	// and when the daemon fails.
+	if _, err := o.run(ctx, Cmd{Argv: []string{systemctl, "enable", "--now", UpdatePathUnit, UpdateTimerUnit}}); err != nil {
 		return err
 	}
 	st, startErr := o.restart(ctx)
@@ -917,6 +956,11 @@ func (o *Options) writeUnit(ctx context.Context, full bool) error {
 			return err
 		}
 	}
+	for _, u := range o.Layout.updateUnits() {
+		if err := o.write(u.path, []byte(u.data), 0o644, "root"); err != nil {
+			return err
+		}
+	}
 	if err := o.write(o.Layout.Service, []byte(SystemdUnit(o.Layout)), 0o644, "root"); err != nil {
 		return err
 	}
@@ -928,6 +972,9 @@ func (o *Options) writeUnit(ctx context.Context, full bool) error {
 // left by a run that stopped part way is harmless without the unit.
 func (o *Options) removeUnits() []error {
 	errs := []error{o.remove(o.Layout.Service)}
+	for _, u := range o.Layout.updateUnits() {
+		errs = append(errs, o.remove(u.path))
+	}
 	for _, d := range o.Layout.dropIns(true) {
 		errs = append(errs, o.remove(d.path), o.removeMadeDirs([]string{filepath.Dir(d.path)}))
 	}
@@ -1003,6 +1050,10 @@ func (o *Options) startLaunchd(ctx context.Context) error {
 		return err
 	}
 	if _, err := o.run(ctx, Cmd{Argv: []string{launchctl, "bootstrap", "system", l.Service}}); err != nil {
+		return err
+	}
+	// The job launchd has now runs Binary, so the binary older installs ran is not needed.
+	if err := o.remove(l.OldBinary); err != nil {
 		return err
 	}
 	if o.DryRun {

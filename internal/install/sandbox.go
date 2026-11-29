@@ -33,8 +33,8 @@ type dropIn struct {
 }
 
 // SysSkeleton is the directory bound read-only at /sys in the full sandbox: empty directories,
-// one for each part of sysfs bound into it (sysTrees), installed beside the binary.
-func (l Layout) SysSkeleton() string { return filepath.Join(filepath.Dir(l.Binary), "sys") }
+// one for each part of sysfs bound into it (sysTrees), installed in the program directory.
+func (l Layout) SysSkeleton() string { return filepath.Join(l.ProgramDir, "sys") }
 
 // sysSkeletonDirs are the directories of the skeleton, parents first.
 var sysSkeletonDirs = []string{"devices", "class", "bus", "module", "hypervisor", "firmware", "firmware/devicetree",
@@ -50,6 +50,7 @@ func (l Layout) dropIns(full bool) []dropIn {
 		{filepath.Join(l.Service+".d", DropInName), sandboxConf(l, full)},
 		{filepath.Join(l.unitDir(), recipe.AccountUnitPrefix+".service.d", DropInName), transientConf("useradd for recipes (see fleetd)", recipe.AccountUnitSandbox)},
 		{filepath.Join(l.unitDir(), snapshot.Unit+".d", DropInName), transientConf("the snapshot helper (see fleetd)", snapshot.Sandbox)},
+		{filepath.Join(l.unitDir(), UpdateServiceUnit+".d", DropInName), updateSandboxConf(l)},
 	}
 }
 
@@ -66,6 +67,8 @@ Description=fleetd, the Fleet daemon
 Documentation=https://github.com/privatehosting-xyz/fleetd
 Wants=network-online.target
 After=network-online.target
+# A daemon that fails for good starts the update job, which rolls back an update not yet confirmed.
+OnFailure=%[6]s
 
 [Service]
 Type=simple
@@ -80,7 +83,129 @@ RestartPreventExitStatus=%[3]d
 
 [Install]
 WantedBy=multi-user.target
-`, l.User, l.Binary, ExitConfig, strings.Join(l.RecipeDirs, " and "), filepath.Join(l.Service+".d", DropInName))
+`, l.User, l.Binary, ExitConfig, strings.Join(l.RecipeDirs, " and "), filepath.Join(l.Service+".d", DropInName),
+		UpdateServiceUnit)
+}
+
+// The update job (Linux): a oneshot service, run by root outside the daemon's sandbox, that
+// applies the update the daemon asks for, confirms or rolls it back, and writes the result (see
+// internal/updater and docs/updates.md). A path unit starts it when the daemon writes a request or
+// a confirmation, a timer every minute so a deadline is kept, and the daemon's OnFailure when the
+// daemon fails for good.
+const (
+	UpdateServiceUnit = "fleetd-update.service"
+	UpdatePathUnit    = "fleetd-update.path"
+	UpdateTimerUnit   = "fleetd-update.timer"
+)
+
+// SelfBinary is the update job's own copy of fleetd, which it runs from, so a broken build in
+// current cannot stop the job that rolls it back.
+func (l Layout) SelfBinary() string { return filepath.Join(l.ProgramDir, "updater", "fleetd") }
+
+// unitFile is one unit file install writes.
+type unitFile struct {
+	path, data string
+}
+
+// updateUnits are the update job's unit files.
+func (l Layout) updateUnits() []unitFile {
+	return []unitFile{
+		{filepath.Join(l.unitDir(), UpdateServiceUnit), UpdateServiceFile(l)},
+		{filepath.Join(l.unitDir(), UpdatePathUnit), UpdatePathFile(l)},
+		{filepath.Join(l.unitDir(), UpdateTimerUnit), UpdateTimerFile()},
+	}
+}
+
+// UpdateServiceFile is the update job's service. Its sandbox is in a drop-in (updateSandboxConf).
+func UpdateServiceFile(l Layout) string {
+	return fmt.Sprintf(`[Unit]
+Description=fleetd update job: applies, confirms and rolls back daemon updates
+Documentation=https://github.com/privatehosting-xyz/fleetd/blob/master/docs/updates.md
+
+[Service]
+Type=oneshot
+ExecStart=%s apply-update
+TimeoutStartSec=5min
+`, l.SelfBinary())
+}
+
+// UpdatePathFile starts the update job when the daemon writes a request or a confirmation.
+func UpdatePathFile(l Layout) string {
+	return fmt.Sprintf(`[Unit]
+Description=fleetd update job: watches for the daemon's update requests and confirmations
+
+[Path]
+PathExists=%[1]s
+PathExists=%[2]s
+Unit=%[3]s
+
+[Install]
+WantedBy=paths.target
+`, filepath.Join(l.Exchange(), "request"), filepath.Join(l.Exchange(), "confirmed"), UpdateServiceUnit)
+}
+
+// UpdateTimerFile starts the update job every minute, so an update the daemon never confirms is
+// rolled back at its deadline.
+func UpdateTimerFile() string {
+	return fmt.Sprintf(`[Unit]
+Description=fleetd update job: keeps the deadline of a pending update
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=%s
+
+[Install]
+WantedBy=timers.target
+`, UpdateServiceUnit)
+}
+
+// updateSandboxConf is the update job's drop-in. The job is root with no capability: it writes
+// only root's own directories (the programs, its own state and the exchange directory), has no
+// network, and reaches systemd only through its private socket.
+func updateSandboxConf(l Layout) string {
+	return fmt.Sprintf(`# Written by fleetd install: the sandbox of the fleetd update job. Do not edit; install writes it again.
+[Service]
+CapabilityBoundingSet=
+SystemCallFilter=
+RestrictAddressFamilies=
+DeviceAllow=
+ReadWritePaths=
+ReadOnlyPaths=
+InaccessiblePaths=
+TemporaryFileSystem=
+BindPaths=
+BindReadOnlyPaths=
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+AmbientCapabilities=
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ReadWritePaths=%s %s -%s
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+`, l.ProgramDir, l.UpdateDir, l.Exchange())
 }
 
 // Paths bound into the full sandbox. A path starting with "-" may be missing.

@@ -1,0 +1,794 @@
+//go:build unix
+
+package updater
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const testPlatform = "linux/amd64"
+
+var (
+	buildA = []byte("build A: the one installed first\n")
+	buildB = []byte("build B: the update, a little longer than A\n")
+	buildC = []byte("build C\n")
+)
+
+type rig struct {
+	t        *testing.T
+	dir      string
+	paths    Paths
+	now      time.Time
+	restarts int
+	failed   bool
+	dev      bool
+	stopAt   int // stop at this step (1-based); 0 for never
+	// mayHaveNone lets check pass with no current at all: a first install killed part way.
+	mayHaveNone bool
+	steps       []string
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	dir := t.TempDir()
+	r := &rig{t: t, dir: dir, now: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC), dev: true}
+	r.paths = Paths{
+		Programs: filepath.Join(dir, "programs"),
+		Update:   filepath.Join(dir, "update"),
+		Exchange: filepath.Join(dir, "exchange"),
+	}
+	for p, mode := range map[string]os.FileMode{r.paths.Programs: 0o755, r.paths.Update: 0o700, r.paths.Exchange: 0o700} {
+		if err := os.Mkdir(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		os.Chmod(p, mode)
+	}
+	return r
+}
+
+func (r *rig) updater() *Updater {
+	u, err := New(Config{
+		Paths:    r.paths,
+		Platform: testPlatform,
+		UID:      os.Getuid(),
+		SelfCopy: true,
+		Restart: func(context.Context) error {
+			r.restarts++
+			return nil
+		},
+		DaemonFailed: func(context.Context) bool { return r.failed },
+		Now:          func() time.Time { return r.now },
+		Deadline:     10 * time.Minute,
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	u.development = func() bool { return r.dev }
+	u.at = func(step string) error {
+		r.steps = append(r.steps, step)
+		if r.stopAt > 0 && len(r.steps) == r.stopAt {
+			return errors.New("killed")
+		}
+		return nil
+	}
+	return u
+}
+
+func (r *rig) install(b []byte) {
+	r.t.Helper()
+	if _, err := r.updater().Install(context.Background(), b); err != nil {
+		r.t.Fatalf("install: %v", err)
+	}
+}
+
+func (r *rig) run() error { return r.updater().Run(context.Background()) }
+
+func (r *rig) mustRun() {
+	r.t.Helper()
+	if err := r.run(); err != nil {
+		r.t.Fatalf("run: %v", err)
+	}
+}
+
+func manifestFor(b []byte, seq uint64, now time.Time) Manifest {
+	return Manifest{
+		Platform: testPlatform,
+		SHA256:   SHA256(b),
+		Size:     int64(len(b)),
+		Sequence: seq,
+		Commit:   strings.Repeat("ab", 20),
+		Expiry:   now.Add(time.Hour).Format(time.RFC3339),
+	}
+}
+
+// ask stages b and writes a request for it, as the daemon does.
+func (r *rig) ask(b []byte, seq uint64) {
+	r.t.Helper()
+	r.askWith(b, Request{Manifest: manifestFor(b, seq, r.now)})
+}
+
+func (r *rig) askWith(b []byte, req Request) {
+	r.t.Helper()
+	if b != nil {
+		r.writeEx(StagingFile, b)
+	}
+	j, err := json.Marshal(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.writeEx(RequestFile, j)
+}
+
+func (r *rig) writeEx(name string, b []byte) {
+	r.t.Helper()
+	p := filepath.Join(r.paths.Exchange, name)
+	os.Remove(p)
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *rig) confirm(b []byte) {
+	r.t.Helper()
+	if err := WriteConfirmed(r.paths.Exchange, SHA256(b)); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *rig) current() string {
+	r.t.Helper()
+	sha, err := r.updater().Current()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return sha
+}
+
+func (r *rig) result() Result {
+	r.t.Helper()
+	res, err := ReadResult(r.paths.Exchange)
+	if err != nil {
+		r.t.Fatalf("result: %v", err)
+	}
+	return res
+}
+
+func (r *rig) pending() (pending, bool) {
+	b, err := os.ReadFile(filepath.Join(r.paths.Update, pendingFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return pending{}, false
+	}
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var p pending
+	if err := json.Unmarshal(b, &p); err != nil {
+		r.t.Fatalf("the marker is not whole: %v", err)
+	}
+	return p, true
+}
+
+func (r *rig) record() record {
+	b, err := os.ReadFile(filepath.Join(r.paths.Update, stateFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return record{}
+	}
+	var rec record
+	if err := json.Unmarshal(b, &rec); err != nil {
+		r.t.Fatalf("the state is not whole: %v", err)
+	}
+	return rec
+}
+
+func (r *rig) self() string {
+	b, err := os.ReadFile(filepath.Join(r.paths.Programs, SelfDir, Program))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return SHA256(b)
+}
+
+func (r *rig) exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+// check asserts what must hold at every instant: current names a whole build through the link
+// the service manager follows, a marker is whole and names the current build, and the
+// self copy is whole.
+func (r *rig) check(builds ...[]byte) {
+	r.t.Helper()
+	b, err := os.ReadFile(filepath.Join(r.paths.Programs, CurrentLink, Program))
+	if errors.Is(err, fs.ErrNotExist) && r.mayHaveNone && !r.exists(filepath.Join(r.paths.Programs, CurrentLink)) {
+		return
+	}
+	if err != nil {
+		r.t.Fatalf("current is not a build: %v", err)
+	}
+	cur := SHA256(b)
+	if link, _ := os.Readlink(filepath.Join(r.paths.Programs, CurrentLink)); link != BuildsDir+"/"+cur {
+		r.t.Fatalf("current is %q, its content %s", link, cur)
+	}
+	known := func(sha string) bool {
+		return slices.ContainsFunc(builds, func(b []byte) bool { return SHA256(b) == sha })
+	}
+	if !known(cur) {
+		r.t.Fatalf("current is %s, not one of the builds", cur)
+	}
+	if p, ok := r.pending(); ok && cur != p.From && cur != p.To {
+		r.t.Fatalf("marker %+v, current %s", p, cur)
+	}
+	if s := r.self(); s != "" && !known(s) {
+		r.t.Fatalf("the self copy is not a whole build")
+	}
+}
+
+// noTemps asserts that nothing temporary is left.
+func (r *rig) noTemps() {
+	r.t.Helper()
+	filepath.WalkDir(r.dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && isTemp(d.Name()) {
+			r.t.Errorf("left behind: %s", p)
+		}
+		return nil
+	})
+}
+
+func TestApplyConfirmCommit(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	if r.current() != SHA256(buildA) || r.self() != SHA256(buildA) {
+		t.Fatal("install did not make A current")
+	}
+	r.ask(buildB, 5)
+	r.mustRun()
+	if r.current() != SHA256(buildB) || r.restarts != 1 {
+		t.Fatalf("current %s, restarts %d", r.current(), r.restarts)
+	}
+	if res := r.result(); res.Outcome != OutcomePending || res.To != SHA256(buildB) {
+		t.Fatalf("result %+v", res)
+	}
+	if r.exists(filepath.Join(r.paths.Exchange, RequestFile)) || r.exists(filepath.Join(r.paths.Exchange, StagingFile)) {
+		t.Fatal("the request or the staged file is left")
+	}
+	if r.self() != SHA256(buildA) {
+		t.Fatal("the self copy changed before the build confirmed")
+	}
+	// A run with no confirmation before the deadline changes nothing.
+	r.now = r.now.Add(5 * time.Minute)
+	r.mustRun()
+	if _, ok := r.pending(); !ok || r.current() != SHA256(buildB) {
+		t.Fatal("the update did not stay pending")
+	}
+	r.confirm(buildB)
+	r.mustRun()
+	if _, ok := r.pending(); ok {
+		t.Fatal("the marker is left after the commit")
+	}
+	if res := r.result(); res.Outcome != OutcomeCommitted {
+		t.Fatalf("result %+v", res)
+	}
+	if r.self() != SHA256(buildB) || r.current() != SHA256(buildB) {
+		t.Fatal("not committed to B")
+	}
+	if rec := r.record(); rec.Sequence != 5 || rec.Build != SHA256(buildB) {
+		t.Fatalf("state %+v", rec)
+	}
+	if r.exists(filepath.Join(r.paths.Exchange, ConfirmedFile)) {
+		t.Fatal("the confirmation is left")
+	}
+	// A is kept as the build to go back to; the next commit prunes it.
+	r.ask(buildC, 6)
+	r.mustRun()
+	r.confirm(buildC)
+	r.mustRun()
+	if r.exists(filepath.Join(r.paths.Programs, BuildsDir, SHA256(buildA))) {
+		t.Fatal("A was not pruned")
+	}
+	r.check(buildB, buildC)
+	r.noTemps()
+}
+
+func TestDeadlineRollsBack(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	// The old daemon's own confirmation does not commit the new build.
+	r.confirm(buildA)
+	r.now = r.now.Add(11 * time.Minute)
+	r.mustRun()
+	if r.current() != SHA256(buildA) || r.restarts != 2 {
+		t.Fatalf("current %s, restarts %d", r.current(), r.restarts)
+	}
+	res := r.result()
+	if res.Outcome != OutcomeRolledBack || res.Reason != "deadline" {
+		t.Fatalf("result %+v", res)
+	}
+	if !slices.Contains(r.record().Refused, SHA256(buildB)) {
+		t.Fatal("B is not refused")
+	}
+	if r.self() != SHA256(buildA) {
+		t.Fatal("the self copy is not A")
+	}
+	// B is refused until forced.
+	r.ask(buildB, 2)
+	r.mustRun()
+	if res := r.result(); res.Outcome != OutcomeRefused || res.Reason != string(RefusedBuild) {
+		t.Fatalf("result %+v", res)
+	}
+	r.askWith(buildB, Request{Manifest: manifestFor(buildB, 2, r.now), Force: true})
+	r.mustRun()
+	if r.current() != SHA256(buildB) || slices.Contains(r.record().Refused, SHA256(buildB)) {
+		t.Fatal("force did not take B")
+	}
+	r.check(buildA, buildB)
+	r.noTemps()
+}
+
+func TestDaemonFailedRollsBack(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	r.failed = true
+	r.mustRun()
+	if r.current() != SHA256(buildA) || r.result().Reason != "failed" {
+		t.Fatalf("current %s, result %+v", r.current(), r.result())
+	}
+}
+
+func TestRollbackWithoutOldBuild(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	// The old build is damaged: it cannot be put back, and the new one is never left without a
+	// build to run.
+	if err := os.WriteFile(filepath.Join(r.paths.Programs, BuildsDir, SHA256(buildA), Program), []byte("damaged"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.now = r.now.Add(time.Hour)
+	r.mustRun()
+	if r.current() != SHA256(buildB) || r.result().Outcome != OutcomeRollbackFailed {
+		t.Fatalf("current %s, result %+v", r.current(), r.result())
+	}
+	if _, ok := r.pending(); ok {
+		t.Fatal("the marker is left")
+	}
+}
+
+func TestSequenceAndRefusals(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 5)
+	r.mustRun()
+	// Another request while one is pending.
+	r.ask(buildC, 6)
+	r.mustRun()
+	if res := r.result(); res.Reason != string(Busy) {
+		t.Fatalf("result %+v", res)
+	}
+	r.confirm(buildB)
+	r.mustRun()
+	for _, c := range []struct {
+		name string
+		b    []byte
+		seq  uint64
+		why  Refusal
+	}{
+		{"lower", buildC, 4, LowSequence},
+		{"same sequence, other build", buildC, 5, LowSequence},
+		{"current", buildB, 7, AlreadyCurrent},
+	} {
+		r.ask(c.b, c.seq)
+		r.mustRun()
+		if res := r.result(); res.Outcome != OutcomeRefused || res.Reason != string(c.why) {
+			t.Errorf("%s: result %+v", c.name, res)
+		}
+	}
+	if r.current() != SHA256(buildB) || r.restarts != 1 {
+		t.Fatalf("a refusal changed something: current %s, restarts %d", r.current(), r.restarts)
+	}
+}
+
+func TestNotInstalled(t *testing.T) {
+	r := newRig(t)
+	r.ask(buildB, 1)
+	r.mustRun()
+	if res := r.result(); res.Reason != string(NotInstalled) {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+// TestHostileRequests feeds the update job requests and staged files a compromised daemon could
+// write. Each is refused with a fixed word, consumed, and changes nothing.
+func TestHostileRequests(t *testing.T) {
+	good := func(r *rig) Request { return Request{Manifest: manifestFor(buildB, 2, r.now)} }
+	cases := []struct {
+		name  string
+		setup func(r *rig)
+		why   Refusal
+	}{
+		{"not json", func(r *rig) { r.writeEx(StagingFile, buildB); r.writeEx(RequestFile, []byte("{not json")) }, BadRequest},
+		{"unknown field", func(r *rig) {
+			r.writeEx(StagingFile, buildB)
+			r.writeEx(RequestFile, []byte(`{"manifest":{},"extra":1}`))
+		}, BadRequest},
+		{"repeated field", func(r *rig) {
+			j, _ := json.Marshal(good(r))
+			r.writeEx(StagingFile, buildB)
+			r.writeEx(RequestFile, append(j[:len(j)-1], []byte(`,"force":false,"force":true}`)...))
+		}, BadRequest},
+		{"trailing data", func(r *rig) {
+			j, _ := json.Marshal(good(r))
+			r.writeEx(StagingFile, buildB)
+			r.writeEx(RequestFile, append(j, []byte(" {}")...))
+		}, BadRequest},
+		{"too large", func(r *rig) { r.writeEx(RequestFile, make([]byte, maxRequest+1)) }, BadRequest},
+		{"request a link", func(r *rig) {
+			j, _ := json.Marshal(good(r))
+			os.WriteFile(filepath.Join(r.dir, "elsewhere"), j, 0o600)
+			os.Symlink(filepath.Join(r.dir, "elsewhere"), filepath.Join(r.paths.Exchange, RequestFile))
+			r.writeEx(StagingFile, buildB)
+		}, BadRequest},
+		{"bad hash form", func(r *rig) {
+			q := good(r)
+			q.Manifest.SHA256 = strings.ToUpper(q.Manifest.SHA256)
+			r.askWith(buildB, q)
+		}, BadManifest},
+		{"path in platform", func(r *rig) {
+			q := good(r)
+			q.Manifest.Platform = "../linux/amd64"
+			r.askWith(buildB, q)
+		}, BadManifest},
+		{"wrong platform", func(r *rig) {
+			q := good(r)
+			q.Manifest.Platform = "darwin/arm64"
+			r.askWith(buildB, q)
+		}, WrongPlatform},
+		{"expired", func(r *rig) {
+			q := good(r)
+			q.Manifest.Expiry = r.now.Add(-time.Second).Format(time.RFC3339)
+			r.askWith(buildB, q)
+		}, Expired},
+		{"rollback flag", func(r *rig) {
+			q := good(r)
+			q.Manifest.Rollback = true
+			r.askWith(buildB, q)
+		}, RollbackUnsupported},
+		{"unsigned outside development", func(r *rig) {
+			r.dev = false
+			r.askWith(buildB, good(r))
+		}, Unsigned},
+		{"no staged file", func(r *rig) { r.askWith(nil, good(r)) }, StagingMissing},
+		{"staged link", func(r *rig) {
+			os.WriteFile(filepath.Join(r.dir, "target"), buildB, 0o600)
+			os.Symlink(filepath.Join(r.dir, "target"), filepath.Join(r.paths.Exchange, StagingFile))
+			r.askWith(nil, good(r))
+		}, StagingNotRegular},
+		{"staged hard link", func(r *rig) {
+			os.WriteFile(filepath.Join(r.dir, "target"), buildB, 0o600)
+			os.Link(filepath.Join(r.dir, "target"), filepath.Join(r.paths.Exchange, StagingFile))
+			r.askWith(nil, good(r))
+		}, StagingNotRegular},
+		{"staged fifo", func(r *rig) {
+			if err := syscall.Mkfifo(filepath.Join(r.paths.Exchange, StagingFile), 0o600); err != nil {
+				r.t.Skip(err)
+			}
+			r.askWith(nil, good(r))
+		}, StagingNotRegular},
+		{"staged directory", func(r *rig) {
+			os.Mkdir(filepath.Join(r.paths.Exchange, StagingFile), 0o700)
+			os.WriteFile(filepath.Join(r.paths.Exchange, StagingFile, "x"), buildB, 0o600)
+			r.askWith(nil, good(r))
+		}, StagingNotRegular},
+		{"staged writable by others", func(r *rig) {
+			r.writeEx(StagingFile, buildB)
+			os.Chmod(filepath.Join(r.paths.Exchange, StagingFile), 0o622)
+			r.askWith(nil, good(r))
+		}, StagingOwner},
+		{"staged shorter", func(r *rig) { r.askWith(buildB[:10], good(r)) }, StagingSize},
+		{"staged longer", func(r *rig) { r.askWith(append(slices.Clone(buildB), 'x'), good(r)) }, StagingSize},
+		{"staged other content", func(r *rig) {
+			other := slices.Clone(buildB)
+			other[0] ^= 1
+			r.askWith(other, good(r))
+		}, HashMismatch},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			r.install(buildA)
+			c.setup(r)
+			if err := r.run(); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			res := r.result()
+			if res.Outcome != OutcomeRefused || res.Reason != string(c.why) {
+				t.Fatalf("result %+v, want %s", res, c.why)
+			}
+			if r.current() != SHA256(buildA) || r.restarts != 0 {
+				t.Fatal("a refused request changed the build")
+			}
+			for _, n := range []string{RequestFile, StagingFile} {
+				if r.exists(filepath.Join(r.paths.Exchange, n)) {
+					t.Errorf("%s was not consumed", n)
+				}
+			}
+			if r.exists(filepath.Join(r.paths.Programs, BuildsDir, SHA256(buildB))) {
+				t.Error("a refused build was kept")
+			}
+			// What was linked to is never touched.
+			if r.exists(filepath.Join(r.dir, "target")) {
+				if b, _ := os.ReadFile(filepath.Join(r.dir, "target")); string(b) != string(buildB) {
+					t.Error("the link target changed")
+				}
+			}
+			r.check(buildA)
+			r.noTemps()
+		})
+	}
+}
+
+// TestDamagedBuildReplaced checks a build already in place under
+// the hash but with other content is replaced, never used.
+func TestDamagedBuildReplaced(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	dir := filepath.Join(r.paths.Programs, BuildsDir, SHA256(buildB))
+	os.Mkdir(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, Program), []byte("not B"), 0o755)
+	r.ask(buildB, 2)
+	r.mustRun()
+	b, err := os.ReadFile(filepath.Join(r.paths.Programs, CurrentLink, Program))
+	if err != nil || string(b) != string(buildB) {
+		t.Fatalf("current holds %q", b)
+	}
+}
+
+func TestDamagedMarkerRemoved(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	os.WriteFile(filepath.Join(r.paths.Update, pendingFile), []byte(`{"from":"x"}`), 0o600)
+	r.mustRun()
+	if _, ok := r.pending(); ok {
+		t.Fatal("the damaged marker is left")
+	}
+}
+
+func TestUnsafeDirectories(t *testing.T) {
+	r := newRig(t)
+	os.Chmod(r.paths.Update, 0o755)
+	if err := r.run(); err == nil {
+		t.Fatal("an update directory others can read was used")
+	}
+	os.Chmod(r.paths.Update, 0o700)
+	os.Chmod(r.paths.Programs, 0o777)
+	if err := r.run(); err == nil {
+		t.Fatal("a program directory others can write was used")
+	}
+	os.Chmod(r.paths.Programs, 0o755)
+	os.Rename(r.paths.Exchange, r.paths.Exchange+".real")
+	os.Symlink(r.paths.Exchange+".real", r.paths.Exchange)
+	if err := r.run(); err == nil {
+		t.Fatal("an exchange directory that is a link was used")
+	}
+}
+
+func TestStrayConfirmationRemoved(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.confirm(buildA)
+	r.mustRun()
+	if r.exists(filepath.Join(r.paths.Exchange, ConfirmedFile)) {
+		t.Fatal("the confirmation is left")
+	}
+}
+
+// The old daemon's confirmation, written while an update is pending, is removed (else the path
+// unit starts the job again and again) and does not commit the update.
+func TestOldConfirmationWhilePendingRemoved(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	r.confirm(buildA)
+	r.mustRun()
+	if r.exists(filepath.Join(r.paths.Exchange, ConfirmedFile)) {
+		t.Fatal("the old confirmation is left")
+	}
+	if p, ok := r.pending(); !ok || p.To != SHA256(buildB) || r.current() != SHA256(buildB) {
+		t.Fatal("the old confirmation changed the pending update")
+	}
+	r.confirm(buildB)
+	r.mustRun()
+	if r.result().Outcome != OutcomeCommitted {
+		t.Fatalf("result %+v", r.result())
+	}
+}
+
+func TestInstallTakesOverPending(t *testing.T) {
+	r := newRig(t)
+	r.install(buildA)
+	r.ask(buildB, 2)
+	r.mustRun()
+	r.install(buildC)
+	if _, ok := r.pending(); ok || r.current() != SHA256(buildC) || r.self() != SHA256(buildC) {
+		t.Fatal("install did not take over")
+	}
+	if r.result().Outcome != OutcomeSuperseded {
+		t.Fatalf("result %+v", r.result())
+	}
+	// Installing the same build again is a no-op.
+	r.install(buildC)
+	r.check(buildC)
+	r.noTemps()
+}
+
+// killAt runs scenario in a fresh rig with every step, one at a time, failing as a kill would,
+// then checks what is left and what finish makes of it.
+func killAt(t *testing.T, prepare func(r *rig), scenario func(r *rig) error, finish func(r *rig), builds ...[]byte) {
+	t.Helper()
+	clean := newRig(t)
+	prepare(clean)
+	clean.steps = nil
+	if err := scenario(clean); err != nil {
+		t.Fatalf("clean run: %v", err)
+	}
+	n := len(clean.steps)
+	if n == 0 {
+		t.Fatal("no steps")
+	}
+	t.Logf("%d steps: %s", n, strings.Join(clean.steps, ", "))
+	for i := 1; i <= n; i++ {
+		t.Run(fmt.Sprintf("%02d %s", i, clean.steps[i-1]), func(t *testing.T) {
+			r := newRig(t)
+			prepare(r)
+			r.steps, r.stopAt = nil, i
+			if err := scenario(r); !errors.Is(err, errStopped) {
+				t.Fatalf("not stopped at step %d: %v", i, err)
+			}
+			r.stopAt = 0
+			r.check(builds...)
+			finish(r)
+			r.check(builds...)
+			r.noTemps()
+		})
+	}
+}
+
+func TestKillDuringApply(t *testing.T) {
+	killAt(t,
+		func(r *rig) { r.install(buildA); r.ask(buildB, 3) },
+		func(r *rig) error { return r.run() },
+		func(r *rig) {
+			r.mustRun()
+			if r.current() == SHA256(buildB) {
+				if p, ok := r.pending(); !ok || p.Phase != phaseStarted {
+					r.t.Fatalf("on B with marker %+v", p)
+				}
+				if r.restarts == 0 {
+					r.t.Fatal("on B and never restarted")
+				}
+				r.confirm(buildB)
+				r.mustRun()
+				if r.self() != SHA256(buildB) || r.record().Sequence != 3 {
+					r.t.Fatal("not committed")
+				}
+			} else if _, ok := r.pending(); ok {
+				r.t.Fatal("on A with a marker")
+			}
+			if r.self() != r.current() {
+				r.t.Fatal("the self copy is not the current build")
+			}
+		},
+		buildA, buildB)
+}
+
+func TestKillDuringCommit(t *testing.T) {
+	killAt(t,
+		func(r *rig) { r.install(buildA); r.ask(buildB, 3); r.mustRun(); r.confirm(buildB) },
+		func(r *rig) error { return r.run() },
+		func(r *rig) {
+			r.mustRun()
+			if r.current() != SHA256(buildB) || r.self() != SHA256(buildB) {
+				r.t.Fatal("not committed to B")
+			}
+			if _, ok := r.pending(); ok || r.record().Sequence != 3 {
+				r.t.Fatal("the commit is not whole")
+			}
+		},
+		buildA, buildB)
+}
+
+func TestKillDuringRollback(t *testing.T) {
+	killAt(t,
+		func(r *rig) { r.install(buildA); r.ask(buildB, 3); r.mustRun(); r.now = r.now.Add(time.Hour) },
+		func(r *rig) error { return r.run() },
+		func(r *rig) {
+			before := r.restarts
+			r.mustRun()
+			if r.current() != SHA256(buildA) {
+				r.t.Fatal("not rolled back")
+			}
+			if _, ok := r.pending(); ok {
+				r.t.Fatal("the marker is left")
+			}
+			if r.restarts == before && r.result().Outcome != OutcomeRolledBack {
+				r.t.Fatal("rolled back without a restart")
+			}
+			if !slices.Contains(r.record().Refused, SHA256(buildB)) {
+				r.t.Fatal("B is not refused")
+			}
+			if r.self() != SHA256(buildA) {
+				r.t.Fatal("the self copy is not A")
+			}
+		},
+		buildA, buildB)
+}
+
+func TestKillDuringInstall(t *testing.T) {
+	killAt(t,
+		func(r *rig) { r.install(buildA) },
+		func(r *rig) error { _, err := r.updater().Install(context.Background(), buildB); return err },
+		func(r *rig) {
+			r.install(buildB)
+			if r.current() != SHA256(buildB) || r.self() != SHA256(buildB) {
+				r.t.Fatal("the second install did not finish")
+			}
+		},
+		buildA, buildB)
+}
+
+func TestKillDuringFirstInstall(t *testing.T) {
+	killAt(t,
+		func(r *rig) { r.mayHaveNone = true },
+		func(r *rig) error { _, err := r.updater().Install(context.Background(), buildA); return err },
+		func(r *rig) {
+			r.mayHaveNone = false
+			r.install(buildA)
+			if r.current() != SHA256(buildA) {
+				r.t.Fatal("not installed")
+			}
+		},
+		buildA)
+}
+
+func TestVerify(t *testing.T) {
+	now := time.Now()
+	m := manifestFor(buildA, 1, now)
+	if err := Verify(m, testPlatform, now, true); err != nil {
+		t.Fatalf("development: %v", err)
+	}
+	if err := Verify(m, testPlatform, now, false); !errors.Is(err, Unsigned) {
+		t.Fatalf("outside development: %v", err)
+	}
+	m.Signature = "anything"
+	if err := Verify(m, testPlatform, now, false); !errors.Is(err, Unsigned) {
+		t.Fatalf("a signature is not checked yet, so none is taken: %v", err)
+	}
+}
+
+func TestRefusalsHoldNoInput(t *testing.T) {
+	for _, b := range [][]byte{[]byte(`{"manifest":{"platform":"<script>"}}`), []byte("secret-token")} {
+		_, err := ParseRequest(b)
+		if err == nil || strings.Contains(err.Error(), "script") || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("error %v", err)
+		}
+	}
+}

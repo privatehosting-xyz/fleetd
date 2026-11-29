@@ -462,7 +462,8 @@ root daemon. In order:
    anything changes.
 2. `launchctl bootout` unloads the old job (a failure, such as nothing loaded, is carried on
    from).
-3. The binary and the loader's copy of it are replaced, `/opt/fleet` is made, the state directory is moved to root as on
+3. The binary is installed as a new build (see [docs/updates.md](docs/updates.md); the old
+   `/usr/local/libexec/fleetd/fleetd` is removed only after step 5), the loader's copy is replaced, `/opt/fleet` is made, the state directory is moved to root as on
    Linux, and the log file is given back to root.
 4. The enrollment is read again as root.
 5. Only then are the loader's plist and queue written and the loader loaded (an install from
@@ -487,8 +488,11 @@ sudo ./fleetd install < /dev/null
 ```
 
 It keeps the machine key, the enrollment and the policy (and so the mounts and services it
-reports on; `--mount` and `--service` are refused), stops the daemon, replaces the binary,
-writes the new unit and starts it. Older releases ran the Linux daemon as the user `fleetd` and
+reports on; `--mount` and `--service` are refused), stops the daemon, installs the binary as a new
+build (see [docs/updates.md](docs/updates.md)), writes the new unit and the update job's units and
+starts them. An install from before builds had its binary at `/usr/lib/fleetd/fleetd`; that file
+is removed only once systemd has the unit that runs `current`, so an upgrade that fails before
+then leaves the old daemon its binary. Older releases ran the Linux daemon as the user `fleetd` and
 left `/var/lib/fleetd` to it; the upgrade moves that directory to root in place, so the machine
 stays the same one in Fleet:
 
@@ -532,14 +536,16 @@ fleetd version
 ```
 
 `--dry-run` prints every file and command without changing anything, and never prints the code.
-`uninstall` stops the service and removes the binary, service file, policy, state and logs, the
+`uninstall` stops the service (and on Linux the update job) and removes the builds, the update
+state, the service file, policy, state and logs, the
 directories listed in `created-dirs` that are empty by then (the recipe roots only if no recipe
 left files there), and on macOS the loader job (unloaded after the daemon), its queue and
 `/private/var/root/.fleetd-loader` with its binary and checked copies, and the user `_fleetd` if an older install created it. The machine stays listed in Fleet until it is removed there.
 
 | | Linux | macOS |
 |---|---|---|
-| Binary | `/usr/lib/fleetd/fleetd` | `/usr/local/libexec/fleetd/fleetd` |
+| Binary | `/usr/lib/fleetd/current/fleetd`, a link to `builds/<sha256>` (see [docs/updates.md](docs/updates.md)) | `/usr/local/libexec/fleetd/current/fleetd`, the same |
+| Update job | `fleetd-update.service`, `.path` and `.timer`, binary `/usr/lib/fleetd/updater/fleetd`, state `/var/lib/fleetd-update`, exchange `/var/lib/fleetd/update` | none yet; state `/var/db/fleetd-update` |
 | Service | `/etc/systemd/system/fleetd.service` | `/Library/LaunchDaemons/xyz.privatehosting.fleetd.plist` |
 | Loader | none | `/Library/LaunchDaemons/xyz.privatehosting.fleetd-loader.plist`, binary `/private/var/root/.fleetd-loader/fleetd`, queue `/var/db/fleetd-loader` |
 | Policy | `/etc/fleetd/policy.json` | `/etc/fleetd/policy.json` |
@@ -636,8 +642,10 @@ The risk is plain: on a machine with this file, whoever controls the Fleet serve
 source a recipe or model list names, can install and run software as root on that machine. Use it
 only on machines you would rebuild if that server were taken over.
 
-fleetd has no self-update. Upgrades go through `install.sh` with a pinned hash (see Upgrade on
-macOS and Upgrade on Linux above), so development mode does not change how the daemon itself is replaced.
+The daemon does not update itself yet: upgrades go through `install.sh` with a pinned hash (see
+Upgrade on macOS and Upgrade on Linux above). On Linux the update job (see
+[docs/updates.md](docs/updates.md)) takes an unsigned update request only in development mode;
+nothing in the daemon writes one yet.
 
 ## Releases
 

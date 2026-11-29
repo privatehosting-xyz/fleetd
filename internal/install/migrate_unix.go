@@ -32,7 +32,12 @@ import (
 var stateNames = []string{state.KeyFile, state.PendingFile, state.StateFile}
 
 // rootNames are the files only the root daemon writes, which must be root's already.
-var rootNames = []string{state.RecipeFile, state.RecipeLock}
+var rootNames = []string{state.RecipeFile, state.RecipeLock, state.ModelFile, state.ModelLock}
+
+// rootDirs are the directories only the root daemon or install makes in the state directory, which
+// must be root's and 0700 already: the exchange directory of the update job, and the model engine's
+// staging folder. A move leaves them as they are.
+var rootDirs = []string{ExchangeName, state.ModelStaging}
 
 // maxStateFile caps a file migrateState copies; the daemon reads none larger.
 const maxStateFile = 16 << 10
@@ -45,6 +50,7 @@ type stateEntry struct {
 	name string
 	fi   fs.FileInfo
 	temp bool // a temporary file of an atomic write that did not finish
+	dir  bool // one of rootDirs, left as it is
 }
 
 // oldUID is the uid of the older installs' daemon user, or -1 when there is none (or it is root,
@@ -132,6 +138,17 @@ func (o *Options) stateEntries(old int) ([]stateEntry, error) {
 		}
 		refuse := func(why string) error {
 			return fmt.Errorf("install: %s/%s %s; fleetd will not move a state directory it cannot account for, so move that away and run install again", p, name, why)
+		}
+		if !e.temp && slices.Contains(rootDirs, name) {
+			if e.fi, err = os.Lstat(filepath.Join(full, name)); err != nil {
+				return nil, err
+			}
+			if uid, _ := owner(e.fi); !e.fi.IsDir() || uid != o.trustedUID() || e.fi.Mode().Perm() != 0o700 {
+				return nil, refuse("is not a directory of root's alone")
+			}
+			e.dir = true
+			out = append(out, e)
+			continue
 		}
 		if !slices.Contains(stateNames, base) && !slices.Contains(rootNames, base) {
 			return nil, refuse("is not a file fleetd writes")
@@ -260,7 +277,7 @@ func (o *Options) migrateState() error {
 		return err
 	}
 	for _, e := range entries {
-		if e.temp {
+		if e.temp || e.dir {
 			continue
 		}
 		if uid, _ := owner(e.fi); uid == o.trustedUID() && e.fi.Mode().Perm() == 0o600 && linkCount(e.fi) == 1 {
