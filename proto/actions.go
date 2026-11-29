@@ -44,8 +44,12 @@ type Facts struct {
 	// Class is the machine class this daemon stored when it enrolled. It is for display only:
 	// Fleet keeps its own record of the class and may show where the two differ, but never takes
 	// the class from here. Empty in the facts sent with an enrollment, before Fleet has given one.
-	Class  string   `json:"class,omitempty"`
-	Errors []string `json:"errors,omitempty"`
+	Class string `json:"class,omitempty"`
+	// DevelopmentMode is true while root's development mode file is in place and passes its
+	// checks: the daemon then takes recipes and model lists without a valid owner signature.
+	// Absent (false) otherwise, and from an older daemon.
+	DevelopmentMode bool     `json:"development_mode,omitempty"`
+	Errors          []string `json:"errors,omitempty"`
 }
 
 // Sandbox levels.

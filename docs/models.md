@@ -60,6 +60,10 @@ The signature is at most 4 KiB. A recipe signature (namespace `fleet-recipe`) do
 model list, and a list signature does not verify as a recipe. Fleet sends the list bytes and the
 signature in each `model.fetch`; the daemon checks the signature before it reads anything else.
 
+On a machine where root has turned on development mode, a list without a valid signature is also
+taken, and it is used only while the mode stays on. Every other check stays. See Development mode
+in the [README](../README.md#development-mode).
+
 ### Before you sign
 
 1. Every `allowed_hosts` name belongs to a registry or mirror you trust, and nothing else. A

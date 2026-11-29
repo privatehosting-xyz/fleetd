@@ -140,6 +140,10 @@ key: changing it means a new build. Someone building this repository for their o
 replaces the key line with their own public key before building (see Owner key in the
 [README](../README.md#owner-key)).
 
+On a machine where root has turned on development mode, a recipe without a valid signature is
+also applied. Every other check stays. See Development mode in the
+[README](../README.md#development-mode).
+
 ## Values
 
 Each declared value has a type and a grammar. Fleet must supply exactly the declared values, each

@@ -401,6 +401,49 @@ applies only recipes the owner signed. Replace the key line with your own `ssh-e
 only a clean tree. Your binary then differs from the published one, so its hash is not the one
 Fleet carries for that commit.
 
+### Development mode
+
+Development mode is for test machines. On a machine where it is on, the daemon takes recipes and
+model lists that have no owner signature, or whose signature does not verify. Signing stays the
+default, and every machine without the file below works exactly as before.
+
+Only root turns it on, by creating an empty file:
+
+```sh
+sudo install -m 0644 -o root -g root /dev/null /etc/fleetd/development-mode   # on
+sudo rm /etc/fleetd/development-mode                                          # off
+```
+
+The daemon never writes this file. It is not read from any flag or environment variable, and no
+command from Fleet changes it. The file counts only if it is a regular file with one link, owned by
+root and not writable by group or others, in directories that are owned by root and not writable by
+anyone else. The daemon opens it without following a symbolic link and never reads its content.
+Anything else leaves the mode off, and the daemon logs why at start. The file is checked again for
+each recipe, each model fetch and each facts report, so removing it takes effect at once.
+Uninstalling removes it with the rest of `/etc/fleetd`.
+
+While the mode is on:
+
+- The facts report `"development_mode": true`. The daemon logs one warning at start and one each
+  time it takes a recipe or model list without a valid signature.
+- Only the signature check is skipped. A build with no owner key still refuses every recipe. The
+  recipe and model list grammar, class and platform checks, value types, path and name rules,
+  allowed hosts, pinned sha256 hashes and sizes, size limits, loopback limits and the fixed action
+  list all stay. The version, rollback and seq rules stay as well.
+- A model list taken without a valid signature is used only while the mode stays on. Once the file
+  is gone, that held list fails its check, so no model is created from it. The next fetch needs a
+  signed list with a higher version.
+- Versions and seqs reached in development mode stay after the mode is turned off. A signed recipe
+  or model list with a lower version is then refused as a rollback. To go back to the signed
+  documents, sign newer versions, or as root clear the daemon's recipe and model state.
+
+The risk is plain: on a machine with this file, whoever controls the Fleet server, or a download
+source a recipe or model list names, can install and run software as root on that machine. Use it
+only on machines you would rebuild if that server were taken over.
+
+fleetd has no self-update. Upgrades go through `install.sh` with a pinned hash (see Upgrade on
+Linux above), so development mode does not change how the daemon itself is replaced.
+
 ## Releases
 
 fleetd has no version numbers. A build is named by the commit it was built from: the full commit

@@ -49,6 +49,12 @@ type Downloader interface {
 type Config struct {
 	// OwnerKeys are the keys a model list must be signed with. With none, every fetch is refused.
 	OwnerKeys []ed25519.PublicKey
+	// Development reports whether development mode is on. While it is, a model list with no
+	// signature, or with one that does not verify against OwnerKeys, is taken (and the held list
+	// used) as if the owner had signed it, and every other check stays. It is asked again each
+	// time the held list is read, so a list taken unsigned is not used once the mode is off. Nil
+	// means off. The daemon sets it from root's file only (see policy.DevelopmentMode).
+	Development func() bool
 	// Class is the machine class fixed at enrollment. A list for another class is refused.
 	Class string
 	Store Store
@@ -109,6 +115,9 @@ func New(cfg Config) *Engine {
 
 // Advertise reports whether this daemon lists model.fetch@1 and model.remove@1 in its hello.
 func (e *Engine) Advertise() bool { return e.supported() && len(e.cfg.OwnerKeys) > 0 }
+
+// development reports whether development mode is on now.
+func (e *Engine) development() bool { return e.cfg.Development != nil && e.cfg.Development() }
 
 func (e *Engine) supported() bool {
 	return e.cfg.Supported != nil && e.cfg.Downloader != nil && e.cfg.Store != nil && e.cfg.Supported()
@@ -218,7 +227,8 @@ func (e *Engine) save(st *stateFile) error {
 }
 
 // held returns the list st holds, checked again as when it was taken: signature, grammar, class
-// and hash. A held list that no longer checks (an owner key was rotated out, say) is an error.
+// and hash. A held list that no longer checks (an owner key was rotated out, say, or the list was
+// taken unsigned in development mode and the mode is now off) is an error.
 func (e *Engine) held(st *stateFile) (*List, error) {
 	if len(st.List) == 0 {
 		return nil, nil
@@ -226,7 +236,7 @@ func (e *Engine) held(st *stateFile) (*List, error) {
 	if sha(st.List) != st.ListHash {
 		return nil, errors.New("model state: held list hash")
 	}
-	if _, err := sshsig.Verify([]byte(st.Signature), st.List, Namespace, e.cfg.OwnerKeys); err != nil {
+	if _, err := sshsig.Verify([]byte(st.Signature), st.List, Namespace, e.cfg.OwnerKeys); err != nil && !e.development() {
 		return nil, err
 	}
 	l, err := Parse(st.List)
@@ -253,15 +263,20 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	e := j.e
 	log := e.cfg.Logger
 	start := e.cfg.Now()
+	dev := e.development()
 	var args proto.ModelFetchArgs
 	if len(raw) == 0 || proto.UnmarshalStrict(raw, &args) != nil ||
 		len(args.List) == 0 || len(args.List) > proto.MaxModelListBytes ||
-		len(args.Signature) == 0 || len(args.Signature) > proto.MaxModelListSignatureBytes ||
+		(len(args.Signature) == 0 && !dev) || len(args.Signature) > proto.MaxModelListSignatureBytes ||
 		!proto.ValidModelListName(args.Name) || !proto.ValidModelListTag(args.Tag) {
 		return nil, refuse(proto.ModelBadArgs)
 	}
+	unsigned := false
 	if _, err := sshsig.Verify([]byte(args.Signature), args.List, Namespace, e.cfg.OwnerKeys); err != nil {
-		return nil, refuse(proto.ModelBadSig)
+		if !dev {
+			return nil, refuse(proto.ModelBadSig)
+		}
+		unsigned = true
 	}
 	list, err := Parse(args.List)
 	if err != nil {
@@ -271,6 +286,9 @@ func (j *Job) Fetch(ctx context.Context, raw json.RawMessage) (json.RawMessage, 
 	}
 	if list.Class != e.cfg.Class {
 		return nil, refuse(proto.ModelWrongClass)
+	}
+	if unsigned {
+		log.Warn("development mode: taking a model list without a valid owner signature", "version", list.Version, "model", args.Name+":"+args.Tag)
 	}
 	// Every refusal but over_total comes before the list is taken, so such a refused fetch changes
 	// nothing. over_total is refused after a newer list is stored: it needs the model server's
