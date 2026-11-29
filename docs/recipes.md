@@ -478,36 +478,46 @@ does not enter the unpacked trees the state names or any recipe's data directory
 [`examples/ollama-remove.json`](examples/ollama-remove.json) takes it out again. They are drafts
 for the owner to read, change and sign; this repository holds no signature for them. A test
 (`internal/recipe/examples_test.go`) reads every file in `docs/examples` through the daemon's own
-validator and checks the properties below, without reaching the network.
+validator and checks the properties below, without reaching the network. The test cannot check
+the release itself: the tag, size and hash in the example are the values it was written with, and
+whoever signs it checks them again (see Before you sign).
 
 The install recipe declares no values, so nothing Fleet sends can change what it does. Its steps:
 
 1. `account.ensure` makes `fleet-ollama`, with `/opt/fleet/ollama/data` as its home. Ollama makes
    a key pair below `$HOME/.ollama` when it starts and will not serve without it, and the data
    directory is the one place the service may write.
-2. `file.fetch` downloads the official release archive, `ollama-linux-amd64.tar.zst` of one pinned
-   release from `github.com/ollama/ollama/releases/download/<tag>/`, pinned by its exact size and
-   by the SHA-256 the release's `sha256sum.txt` gives. GitHub answers with a redirect to its
-   download host, which the fetch rules allow. The archive is kept at a fixed path,
-   `/opt/fleet/ollama/dl/ollama-linux-amd64.tar.zst`, so a later version replaces it instead of
-   leaving the old one behind. It is unpacked into `/opt/fleet/ollama/app`: `bin/ollama` and
-   `lib/ollama/` with the CUDA libraries, regular files, directories and relative symbolic links
-   only. `max_entries` and `max_bytes` are set a little above the archive's own counts, so the
-   free-space check asks for about what the tree needs.
+2. `file.fetch` downloads `ollama-linux-amd64.tar.zst` of one release from
+   `github.com/ollama/ollama/releases/download/<tag>/`, pinned by an exact size and SHA-256.
+   GitHub answers with a redirect to its download host, which the fetch rules allow. The archive
+   is kept at a fixed path, `/opt/fleet/ollama/dl/ollama-linux-amd64.tar.zst`, so a later version
+   replaces it instead of leaving the old one behind. It is unpacked into `/opt/fleet/ollama/app`,
+   where the example's archive holds `bin/ollama` and `lib/ollama/` with the CUDA libraries.
+   `max_entries` and `max_bytes` are set just above the archive's own counts, so the free-space
+   check asks for about what the tree needs, and an archive any larger fails closed.
 3. `unit.put` writes `fleet-ollama.service`, running `/opt/fleet/ollama/app/bin/ollama serve` as
-   `fleet-ollama` with `Restart=on-failure`, and with:
+   `fleet-ollama` with `Restart=on-failure`, and with exactly these variables (the test refuses
+   any other):
    - `OLLAMA_HOST=127.0.0.1:11434`: Ollama listens on the loopback address only (its default too,
      written out so the unit says it);
    - `OLLAMA_MODELS=/opt/fleet/ollama/data/models`: models are kept in the data directory;
    - `HOME=/opt/fleet/ollama/data`, the same as the account's home;
-   - `data_dir`, so the data directory is the one path the unit may write;
-   - `network: loopback`, so the kernel also drops the service's packets to and from anything but
-     `127.0.0.0/8` and `::1`. The service cannot be reached from the network even where systemd
-     skips those lines, because Ollama binds `127.0.0.1` itself.
+
+   and with `data_dir`, so the data directory is the one path the unit may write, and
+   `network: loopback`, so the kernel also drops the service's packets to and from anything but
+   `127.0.0.0/8` and `::1`. Where systemd cannot apply those lines (no cgroup BPF, as in some
+   containers) it skips them without an error: the loopback limit is then not enforced, and the
+   service can reach the network, so an `ollama pull` would download. It still cannot be reached
+   from the network, because Ollama binds `127.0.0.1` itself.
 
    Like every recipe unit it has no device or memory rule, so the service reaches the GPU's device
    nodes and the CUDA runtime may generate code.
 4. `unit.enable` and `unit.restart` start it, and restart it after each change.
+
+Ollama's API has no authentication. Any process on the machine, of any user, can use it on
+`127.0.0.1:11434`: run models, and create, copy or delete them, which can fill the disk that holds
+the data directory. Put the server only on machines where every local user and service may do
+that.
 
 An upgrade is the same recipe at a higher version with the new tag, size and hash: the archive is
 replaced, the new tree is swapped in for the old one atomically, and the unit restarts. The models
@@ -515,10 +525,37 @@ stay in the data directory.
 
 The removal recipe is the same recipe (`ollama`) at a version above every install version applied,
 with one `unit.remove` step: the daemon refuses a version below one it has tried, and only the
-recipe that put a unit may take it out. It leaves the account, the data directory with its models,
-the unpacked tree and the archive in place, since no action deletes them.
+recipe that put a unit may take it out. A signed removal is like any signed recipe: the Fleet
+server may apply it to any machine of its class, at any time, and once applied the rollback rule
+refuses every install at its version or below on that machine. Sign a removal only when it is
+wanted, and never give an install the version number a removal has. `unit.remove` deletes the
+unit file and its link only. It leaves the account, the data directory with the models and the
+server's private key (`data/.ollama/id_ed25519`), the unpacked tree and the archive in place.
 
-What the actions cannot yet express, so the recipe leaves out:
+### Before you sign
+
+The example's values were taken from release `v0.40.19` on 2026-11-28. Check each again for the
+release you sign:
+
+1. The tag in `url` is the release wanted, published by the Ollama project on
+   `github.com/ollama/ollama/releases`, and not a pre-release.
+2. Fetch that release's `sha256sum.txt` yourself and compare the line for
+   `ollama-linux-amd64.tar.zst` with `sha256`. Download the archive and check that its byte size
+   is `size` and that its SHA-256 is the same.
+3. List the archive (for example `zstd -dc ollama-linux-amd64.tar.zst | tar -tvf -`), count its
+   entries and add up the sizes of its regular files. The example was built from 80 entries
+   (`max_entries` 100) and 2674616386 bytes of files against `max_bytes` 2684354560, under 10 MB
+   of headroom: a different build, even of the same version, that is larger fails closed with
+   `archive_too_large`. Set both just above what you measure.
+4. Confirm the archive has no hard links, device, fifo or socket entries, no absolute symbolic
+   links and no `..` in a name or link target (the unpack refuses them with `bad_archive`, so the
+   apply would fail), and that `bin/ollama` is where `exec` names it.
+5. Read the unit fields and the environment list once more: the bind address must stay
+   `127.0.0.1` and `network` must stay `loopback`.
+
+### What the actions cannot yet express
+
+The recipe leaves these out:
 
 - Models. `network: loopback` stops the service from reaching any registry, so `ollama pull`
   fails, and `file.fetch` may not write into the data directory. The server starts with no models.
@@ -532,7 +569,8 @@ What the actions cannot yet express, so the recipe leaves out:
   the recipe.
 - A restart delay. `unit.put` has no `RestartSec=`, so systemd's 100 ms default and its start limit
   apply, and a service that keeps failing at start is left failed after a few tries.
-- Clean removal: no action deletes a file, a tree, the data directory or an account.
+- Clean removal. `unit.remove` deletes only the unit file and its link; no action deletes a file
+  another step wrote, an unpacked tree, the data directory or an account.
 
 ## Wire messages
 

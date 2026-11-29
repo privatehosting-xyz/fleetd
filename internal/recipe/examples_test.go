@@ -120,6 +120,16 @@ func TestOllamaExample(t *testing.T) {
 	if !u.DataDir || u.Network != NetworkLoopback {
 		t.Errorf("unit must have data_dir and network loopback: %+v", u)
 	}
+	// The environment is exactly these entries, in this order: any other variable, such as
+	// OLLAMA_ORIGINS or LD_PRELOAD, changes what the server does and must be looked at first.
+	wantEnv := []EnvVar{
+		{Name: "OLLAMA_HOST", Value: "127.0.0.1:11434"},
+		{Name: "OLLAMA_MODELS", Value: data + "/models"},
+		{Name: "HOME", Value: data},
+	}
+	if !slices.Equal(u.Environment, wantEnv) {
+		t.Errorf("environment %v, want exactly %v", u.Environment, wantEnv)
+	}
 	env := envOf(u)
 	// Ollama must bind the loopback address itself: IPAddressDeny is skipped where cgroup BPF is
 	// missing.
