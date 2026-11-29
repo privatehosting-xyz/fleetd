@@ -195,7 +195,7 @@ func TestChat(t *testing.T) {
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"keep_alive":"5m","messages":[{"content":"be brief","role":"system"},{"content":"hi","role":"user"}],"model":"llama3:latest","options":{"num_ctx":2048,"num_predict":64,"temperature":0.7},"stream":true}`
+	want := `{"keep_alive":"5m","messages":[{"content":"be brief","role":"system"},{"content":"hi","role":"user"}],"model":"llama3:latest","options":{"num_ctx":2048,"num_predict":64,"temperature":0.7},"stream":true,"think":false}`
 	if canon(t, body) != want {
 		t.Errorf("body\n got %s\nwant %s", canon(t, body), want)
 	}
@@ -217,7 +217,7 @@ func TestChatDefaults(t *testing.T) {
 	f.mu.Lock()
 	body := f.body
 	f.mu.Unlock()
-	want := `{"keep_alive":"5m","messages":[{"content":"hi","role":"user"}],"model":"qwen/coder:7b","options":{"num_ctx":4096,"num_predict":1024},"stream":true}`
+	want := `{"keep_alive":"5m","messages":[{"content":"hi","role":"user"}],"model":"qwen/coder:7b","options":{"num_ctx":4096,"num_predict":1024},"stream":true,"think":false}`
 	if canon(t, body) != want {
 		t.Errorf("body\n got %s\nwant %s", canon(t, body), want)
 	}
@@ -677,5 +677,79 @@ func TestDeadlineFromAccept(t *testing.T) {
 	}
 	if d := time.Since(start); d < time.Second || d > 1600*time.Millisecond {
 		t.Fatalf("ran %v from acceptance", d)
+	}
+}
+
+func thinkPiece(s string) string {
+	b, _ := json.Marshal(map[string]any{"message": map[string]string{"role": "assistant", "content": "", "thinking": s}, "done": false})
+	return string(b)
+}
+
+func TestThinkOffAnswered(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(piece("ok"), doneLine))
+	text, out := f.run(t, args("llama3"))
+	if text != "ok" || out.Stop != proto.InferenceStopStop {
+		t.Fatalf("got %q %+v", text, out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.Contains(string(f.body), `"think":false`) {
+		t.Errorf("body %s", f.body)
+	}
+}
+
+func TestThinkRejectedThenRetried(t *testing.T) {
+	f := newFake(t)
+	var bodies []string
+	f.chat.Store(handler(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		bodies = append(bodies, string(f.body))
+		n := len(bodies)
+		f.mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"does not support thinking"}`)
+			return
+		}
+		lines(piece("ok"), doneLine)(w, r)
+	}))
+	text, out := f.run(t, args("llama3"))
+	if text != "ok" || out.Stop != proto.InferenceStopStop || out.Error != "" {
+		t.Fatalf("got %q %+v", text, out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(bodies) != 2 || !strings.Contains(bodies[0], `"think":false`) || strings.Contains(bodies[1], "think") {
+		t.Fatalf("bodies %q", bodies)
+	}
+}
+
+func TestBadRequestWithoutThinkIsAStatusError(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(handler(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadRequest) }))
+	_, out := f.run(t, args("llama3"))
+	if out.Error != proto.InferenceErrStatus || f.chatHits.Load() != 2 {
+		t.Fatalf("%+v hits %d", out, f.chatHits.Load())
+	}
+}
+
+func TestEmptyAnswerWithReasoning(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("hmm"), thinkPiece("well"),
+		`{"done":true,"done_reason":"length","eval_count":64,"eval_duration":500}`))
+	text, out := f.run(t, args("llama3"))
+	if text != "" || out.Stop != proto.InferenceStopEmptyAnswer || out.Error != "" || out.OutputTokens != 64 {
+		t.Fatalf("got %q %+v", text, out)
+	}
+}
+
+func TestReasoningThenAnswerIsNormal(t *testing.T) {
+	f := newFake(t)
+	f.chat.Store(lines(thinkPiece("hmm"), piece("yes"),
+		`{"done":true,"done_reason":"length","eval_count":64,"eval_duration":500}`))
+	text, out := f.run(t, args("llama3"))
+	if text != "yes" || out.Stop != proto.InferenceStopLength {
+		t.Fatalf("got %q %+v", text, out)
 	}
 }

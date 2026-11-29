@@ -176,6 +176,16 @@ A refusal is the command's result, with `ok` false, an error code and a fixed wo
 | `refused` | `expired` | the command's expiry has passed |
 | `unknown_action` | | the daemon does not run inference.chat |
 
+## Reasoning models
+
+The daemon asks the model server not to reason (`"think": false` in the chat request), so a
+reasoning model spends `max_tokens` on the answer. If the server answers 400 to that request
+(a model that does not take the field), the daemon asks once more without it, before anything
+was sent on. A model that cannot turn reasoning off may still send reasoning text, which the
+model server keeps apart from the answer: the daemon never passes it on, and when it ends with
+no answer text but some reasoning the done's `stop` is `empty_answer`. A server older than this
+word does not know it and rejects such a done, so update it before the daemon.
+
 ## Done errors
 
 | `stop` | Why |
@@ -184,6 +194,7 @@ A refusal is the command's result, with `ok` false, an error code and a fixed wo
 | `length` | the model reached `max_tokens` |
 | `output_cap` | the daemon stopped the model at 256 KiB of text |
 | `other` | the model server gave another reason |
+| `empty_answer` | the model sent reasoning text but no answer (its `max_tokens` went to reasoning); the reasoning is not passed on, and `bytes` is 0 |
 
 | `error` | Why |
 |---|---|

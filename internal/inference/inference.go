@@ -372,6 +372,9 @@ type upstreamRequest struct {
 	Stream    bool              `json:"stream"`
 	KeepAlive string            `json:"keep_alive"`
 	Options   upstreamOptions   `json:"options"`
+	// Think is false to ask a reasoning model not to reason, so that the token limit goes to the
+	// answer. It is left out of the retry for a model the server rejects it for.
+	Think *bool `json:"think,omitempty"`
 }
 
 type upstreamMessage struct {
@@ -390,6 +393,8 @@ type upstreamOptions struct {
 type upstreamChunk struct {
 	Message *struct {
 		Content string `json:"content"`
+		// Thinking is the model's reasoning text. It is only noticed, never passed on.
+		Thinking string `json:"thinking"`
 	} `json:"message"`
 	Done               bool   `json:"done"`
 	DoneReason         string `json:"done_reason"`
@@ -402,7 +407,7 @@ type upstreamChunk struct {
 	EvalDuration       int64  `json:"eval_duration"`
 }
 
-func (j *Job) body() ([]byte, error) {
+func (j *Job) body(noThink bool) ([]byte, error) {
 	a := j.args
 	req := upstreamRequest{
 		Model:     j.model,
@@ -415,6 +420,10 @@ func (j *Job) body() ([]byte, error) {
 	}
 	if req.Options.NumCtx == 0 {
 		req.Options.NumCtx = proto.DefaultChatContext
+	}
+	if noThink {
+		f := false
+		req.Think = &f
 	}
 	if a.TemperatureMilli != nil {
 		t := float64(*a.TemperatureMilli) / 1000
@@ -443,7 +452,12 @@ func (j *Job) Run(emit func(text string) error) Outcome {
 	e.mu.Unlock()
 	out := Outcome{Started: j.start}
 	ctx := j.ctx
-	stop, errCode := j.stream(ctx, emit, &out)
+	stop, errCode := j.stream(ctx, emit, &out, true)
+	if errCode == errRetryWithoutThink {
+		// The model server refused the request with think set (a model without reasoning
+		// support may answer 400); nothing was emitted, so ask once more without it.
+		stop, errCode = j.stream(ctx, emit, &out, false)
+	}
 	if errCode != "" {
 		// The cause says why the context ended; it wins over what the read saw as a result.
 		switch cause := context.Cause(ctx); {
@@ -467,8 +481,11 @@ func (j *Job) Run(emit func(text string) error) Outcome {
 	return out
 }
 
-func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome) (stop, errCode string) {
-	body, err := j.body()
+// errRetryWithoutThink is stream's internal answer for a 400 to a request that set think.
+const errRetryWithoutThink = "retry_without_think"
+
+func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome, noThink bool) (stop, errCode string) {
+	body, err := j.body(noThink)
 	if err != nil {
 		return "", proto.InferenceErrFailed
 	}
@@ -482,12 +499,16 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome)
 		return "", proto.InferenceErrUnreachable
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest && noThink {
+		return "", errRetryWithoutThink
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", proto.InferenceErrStatus
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 4096), MaxLineBytes)
 	var total int
+	thought := false
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -499,6 +520,9 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome)
 		}
 		if c.Error != "" {
 			return "", proto.InferenceErrUpstream
+		}
+		if c.Message != nil && c.Message.Thinking != "" {
+			thought = true
 		}
 		if c.Message != nil && c.Message.Content != "" {
 			piece := c.Message.Content
@@ -525,6 +549,10 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome)
 			}
 			out.PromptTokens, out.OutputTokens = c.PromptEvalCount, c.EvalCount
 			out.LoadNS, out.PromptNS, out.GenerateNS, out.TotalNS = c.LoadDuration, c.PromptEvalDuration, c.EvalDuration, c.TotalDuration
+			if total == 0 && thought && (c.DoneReason == "stop" || c.DoneReason == "length" || c.DoneReason == "") {
+				// Only reasoning came back; its text is not passed on.
+				return proto.InferenceStopEmptyAnswer, ""
+			}
 			switch c.DoneReason {
 			case "stop", "":
 				return proto.InferenceStopStop, ""
