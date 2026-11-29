@@ -166,25 +166,33 @@ func TestDaemonCannotWriteSchedules(t *testing.T) {
 	}
 	probe := "fleetd-seatbelt-probe-" + strconv.Itoa(os.Getpid())
 	for _, d := range []string{"/private/etc/fleetd", "/etc/fleetd", "/private/var/at", "/usr/lib/cron", "/private/etc/periodic/daily"} {
-		target := filepath.Join(d, probe)
+		// A file is made in d; where d is not there (a runner may lack /etc/periodic/daily),
+		// the first missing directory on the way is made instead, whose parent is there.
+		cmd, target := []string{"/usr/bin/touch"}, filepath.Join(d, probe)
 		if d == "/etc/fleetd" {
 			target = filepath.Join(d, "development-mode")
 		}
+		if _, err := os.Stat(d); err != nil {
+			for target = d; ; target = filepath.Dir(target) {
+				if _, err := os.Stat(filepath.Dir(target)); err == nil {
+					break
+				}
+			}
+			cmd = []string{"/bin/mkdir"}
+		}
+		undo := func() { sudo("/bin/rm", "-rf", target) }
 		for name, p := range map[string]string{"daemon": DaemonProfile, "service": ServiceProfile} {
-			out, err := sudo(SandboxExec, "-p", p, "/usr/bin/touch", target)
+			out, err := sudo(append([]string{SandboxExec, "-p", p}, append(cmd, target)...)...)
 			if err == nil || !strings.Contains(string(out), "Operation not permitted") {
-				sudo("/bin/rm", "-f", target)
+				undo()
 				t.Errorf("%s: wrote %s: %v %s", name, target, err, out)
 			}
 		}
-		if _, err := os.Stat(d); err != nil {
-			continue
-		}
 		// Without the profile root writes there, so the refusal is the profile's.
-		if out, err := sudo("/usr/bin/touch", target); err != nil {
-			t.Errorf("touch %s without the sandbox: %v %s", target, err, out)
+		if out, err := sudo(append(cmd, target)...); err != nil {
+			t.Errorf("%s without the sandbox: %v %s", target, err, out)
 		}
-		sudo("/bin/rm", "-f", target)
+		undo()
 	}
 	for _, p := range []string{DaemonProfile, ServiceProfile} {
 		if out, err := sudo(SandboxExec, "-p", p, "/bin/ls", "/private/etc/fleetd"); err != nil {
