@@ -337,7 +337,9 @@ func TestSandboxFromProc(t *testing.T) {
 		{"darwin", full, string(vm), nil, own, "", "unexpected"},
 		{"freebsd", full, string(vm), nil, own, "", ""},
 	} {
-		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.mountinfo, tc.err), listProcs: tc.procs, helperSnap: snap}
+		// The folders are not there to be refused, whichever system the test runs on.
+		absent := func(string) ([]fs.DirEntry, error) { return nil, fs.ErrNotExist }
+		e := &env{goos: tc.goos, readProc: proc(tc.status, tc.mountinfo, tc.err), listProcs: tc.procs, helperSnap: snap, readDir: absent}
 		if got, why := e.sandbox(context.Background()); got != tc.want || why != tc.why {
 			t.Errorf("%s %q %v: %q %q, want %q %q", tc.goos, tc.status, tc.err, got, why, tc.want, tc.why)
 		}
