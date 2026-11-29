@@ -224,6 +224,13 @@ func TestDaemonCannotWriteSchedules(t *testing.T) {
 		}
 		undo()
 	}
+	// /private/etc/defaults may not be there on the runner either; it is made, and removed after.
+	if _, err := os.Lstat("/private/etc/defaults"); os.IsNotExist(err) {
+		if out, err := sudo("/bin/mkdir", "-m", "755", "/private/etc/defaults"); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		t.Cleanup(func() { sudo("/bin/rmdir", "/private/etc/defaults") })
+	}
 	// The directories above them cannot be renamed, so no denied path can be moved to a name no
 	// rule matches. A rename that goes through is put back at once. /private, /private/etc and
 	// /private/var are not tried: if one did move, sudo could not read its rules to put it back
