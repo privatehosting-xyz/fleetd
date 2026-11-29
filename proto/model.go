@@ -1,6 +1,9 @@
 package proto
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 // Model actions load models into, and remove them from, the model server on the machine's
 // loopback. model.fetch takes an owner-signed model list and the name and tag of one of its
@@ -97,7 +100,7 @@ const (
 
 var (
 	modelListNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	modelListTagRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	modelListTagRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 )
 
 // ValidModelListName reports whether s may name a model in a model list: lower-case letters,
@@ -105,11 +108,23 @@ var (
 // has no '/' and no host part, so the model server can file it only under its own namespace.
 func ValidModelListName(s string) bool { return modelListNameRe.MatchString(s) && !hasDotDot(s) }
 
-// ValidModelListTag reports whether s may be a model's tag in a model list: lower-case letters,
-// digits, '.', '_' and '-', starting with a letter or digit, at most 64 bytes, with no "..". The
-// model server compares names and tags without case, so a list may not hold two refs that differ
-// only in case.
+// ValidModelListTag reports whether s may be a model's tag in a model list: ASCII letters of
+// either case, digits, '.', '_' and '-', starting with a letter or digit, at most 64 bytes, with
+// no "..". Upper case is allowed because registries publish tags such as 9b-q4_K_M; it can name
+// nothing outside the model server's own store, as the tag holds no '/' and never forms a path
+// on the daemon's side. The model server compares names and tags without case, so a list may not
+// hold two refs that differ only in case, and the daemon matches the refs the model server lists
+// to list entries without case too (see SameModelRef).
 func ValidModelListTag(s string) bool { return modelListTagRe.MatchString(s) && !hasDotDot(s) }
+
+// SameModelRef reports whether two name:tag refs name the same model to the model server, which
+// compares them without case (Unicode simple folding, as strings.EqualFold).
+func SameModelRef(a, b string) bool { return strings.EqualFold(a, b) }
+
+// ModelRefKey is the form two refs that passed ValidModelListName and ValidModelListTag share
+// exactly when SameModelRef holds: such refs are ASCII, so lower-casing them is all the folding
+// there is. Refs the model server reports are matched with SameModelRef instead.
+func ModelRefKey(ref string) string { return strings.ToLower(ref) }
 
 func hasDotDot(s string) bool {
 	for i := 0; i+1 < len(s); i++ {

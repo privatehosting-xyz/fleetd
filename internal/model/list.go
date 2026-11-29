@@ -30,24 +30,29 @@ const Namespace = "fleet-model-list"
 // Kind is the value of a model list's "kind", inside the signed bytes.
 const Kind = "fleet-model-list"
 
-// Media types of the layers a list entry may name. An entry has exactly one model layer, which is
-// uploaded to the model server; the others are small and passed to the create call as text.
+// Media types of the layers a list entry may name. An entry has exactly one model layer and at most
+// one projector and one draft layer: these are blobs, uploaded to the model server and named in
+// the create call by digest only, under file names that are constants (see blobFiles). The others
+// are small and passed to the create call as text. No other media type is loaded: an adapter, or
+// any type a newer registry adds, is refused.
 const (
-	MediaModel    = "application/vnd.ollama.image.model"
-	MediaTemplate = "application/vnd.ollama.image.template"
-	MediaSystem   = "application/vnd.ollama.image.system"
-	MediaParams   = "application/vnd.ollama.image.params"
-	MediaLicense  = "application/vnd.ollama.image.license"
+	MediaModel     = "application/vnd.ollama.image.model"
+	MediaProjector = "application/vnd.ollama.image.projector"
+	MediaDraft     = "application/vnd.ollama.image.draft"
+	MediaTemplate  = "application/vnd.ollama.image.template"
+	MediaSystem    = "application/vnd.ollama.image.system"
+	MediaParams    = "application/vnd.ollama.image.params"
+	MediaLicense   = "application/vnd.ollama.image.license"
 )
 
 // Limits of a model list. They are the daemon's, not the protocol's.
 const (
 	MaxEntries      = 64
-	MaxLayers       = 5 // the model and each of the four small kinds at most once
+	MaxLayers       = 7 // the model, a projector, a draft and each of the four small kinds at most once
 	MaxAllowedHosts = 16
 	// MaxSmallLayerBytes caps a template, system, params or license layer: each is read whole.
 	MaxSmallLayerBytes = 64 << 10
-	// MaxModelLayerBytes caps one model layer: 1 TiB.
+	// MaxModelLayerBytes caps one model, projector or draft layer: 1 TiB.
 	MaxModelLayerBytes = 1 << 40
 	maxSourceLen       = 512
 )
@@ -125,7 +130,23 @@ func (e *Entry) model() *Layer {
 	return nil
 }
 
-// find returns the entry named name:tag, or nil.
+// isBlob reports whether layers of media type m are uploaded to the model server as blobs, rather
+// than read as text.
+func isBlob(m string) bool { return m == MediaModel || m == MediaProjector || m == MediaDraft }
+
+// blobs returns e's blob layers, the model first.
+func (e *Entry) blobs() []*Layer {
+	out := []*Layer{e.model()}
+	for i := range e.Layers {
+		if l := &e.Layers[i]; isBlob(l.MediaType) && l.MediaType != MediaModel {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// find returns the entry named exactly name:tag, or nil. A list holds no two entries that differ
+// only in case, so at most one entry is the model the server knows as name:tag.
 func (l *List) find(name, tag string) *Entry {
 	for i := range l.Models {
 		if l.Models[i].Name == name && l.Models[i].Tag == tag {
@@ -184,10 +205,13 @@ func (l *List) check() error {
 		if err := e.check(hosts); err != nil {
 			return fmt.Errorf("entry %d: %w", i, err)
 		}
-		if seen[e.Ref()] {
+		// The model server compares refs without case: two entries that differ only in case
+		// would be one model.
+		key := proto.ModelRefKey(e.Ref())
+		if seen[key] {
 			return fmt.Errorf("entry %d: %s listed twice", i, e.Ref())
 		}
-		seen[e.Ref()] = true
+		seen[key] = true
 		if e.total() > l.MaxTotalBytes {
 			return fmt.Errorf("entry %d: larger than max_total_bytes", i)
 		}
@@ -223,9 +247,9 @@ func (e *Entry) check(hosts map[string]bool) error {
 		}
 		digests[h] = true
 		switch l.MediaType {
-		case MediaModel:
+		case MediaModel, MediaProjector, MediaDraft:
 			if l.Size < 1 || l.Size > MaxModelLayerBytes {
-				return errors.New("bad model layer size")
+				return fmt.Errorf("bad %s layer size", l.MediaType)
 			}
 		case MediaTemplate, MediaSystem, MediaParams, MediaLicense:
 			if l.Size < 0 || l.Size > MaxSmallLayerBytes {
