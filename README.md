@@ -24,9 +24,9 @@ server and answers a fixed set of versioned actions. It never listens on a port.
 - **Commands.** Every command is signed by the server identity, bound to this machine, this
   session and an expiry, and names an action and its version. Unknown fields, unknown actions and
   oversized messages are refused. There are two read-only actions, `daemon.ping@1` and
-  `facts.report@1`, three that change the machine, `recipe.apply@1`, `model.fetch@1` and
-  `model.remove@1`, and `inference.chat@1`, which streams a chat from the model server on the
-  machine's loopback.
+  `facts.report@1`, four that change the machine, `recipe.apply@1`, `model.fetch@1`,
+  `model.remove@1` and `daemon.update@1`, and `inference.chat@1`, which streams a chat from the
+  model server on the machine's loopback.
 - **Inference.** `inference.chat@1` sends one chat at a time to `127.0.0.1:11434/api/chat` (a
   constant; no redirects, no proxy) with a body built from a fixed set of fields, and streams the
   answer back as `inference.delta` messages ending in a machine-signed `inference.done` that
@@ -50,6 +50,15 @@ server and answers a fixed set of versioned actions. It never listens on a port.
   them, and uploads them only to `127.0.0.1:11434`; `model.remove@1` deletes one. Like recipes they
   need Linux with the full sandbox, or macOS with its much weaker one. See [docs/models.md](docs/models.md), and
   [docs/examples/models/example-list.json](docs/examples/models/example-list.json) for an example list.
+- **Updates.** `daemon.update@1` replaces the daemon with another build. Its arguments are only
+  the build's platform, size, SHA-256, sequence and commit, and a one-time download token. The
+  daemon downloads the build from the server it is enrolled with (no other URL, no redirects),
+  checks the size and hash as it stages it, and hands it to the update job, which restarts the
+  daemon on it and rolls back a build that does not come up. It is refused for another platform,
+  a sequence not above the last committed, a second update, too little space, and while a recipe
+  applies or a model action runs. How the update ends is reported by the daemon running after
+  the restart, in every session until the server has read it. It is offered only as root, with
+  the update job in place, and in development mode. See [docs/updates.md](docs/updates.md).
 - **Facts.** Hostname, OS and version, distribution (from os-release), CPU architecture, package
   manager, init system, virtualization (`none`, `lxc`, `vm`, `other` or `unknown`, with detail
   and whether a container is unprivileged), whether the daemon runs as root (`privileged`), which
@@ -293,7 +302,7 @@ writing anything in:
 - the disk devices, `/dev/disk*` and `/dev/rdisk*`.
 
 The same directories are named again under `/System/Volumes/Data`, where the data volume's
-firmlinks may name them:
+firmlinks may name them.
 
 It also denies writing, though not reading:
 
@@ -303,18 +312,37 @@ It also denies writing, though not reading:
 - what cron, at and periodic run as root on a schedule: the cron and at queues in
   `/private/var/at` (`/usr/lib/cron` is a link there), `/private/etc/crontab`, the periodic
   scripts in `/private/etc/periodic` and their configuration, `/private/etc/periodic.conf` and
-  `/private/etc/defaults/periodic.conf`.
+  `/private/etc/defaults/periodic.conf`;
+- what takes effect the next time a person or a root process signs in or starts a shell: the
+  SSH server's configuration, `/private/etc/ssh`; PAM's, `/private/etc/pam.d`; the shells'
+  system startup files, `/private/etc/zshrc`, `zprofile`, `zshenv`, `zlogin`, `zlogout`,
+  `profile` and `bashrc`; sudo's rules, `/private/etc/sudoers` and `/private/etc/sudoers.d`; and
+  the authorization plugins, `/Library/Security/SecurityAgentPlugins`.
+
+Each of these is named again under `/System/Volumes/Data`. A rule on a path holds only while the
+path keeps its name, so the directories above them, `/private`, `/private/etc`,
+`/private/etc/defaults`, `/private/var`, `/Library` and `/Library/Security` (and their
+`/System/Volumes/Data` twins), may not themselves be written: not renamed, removed or replaced,
+though files may still be made in them.
 
 ```
 (version 1)(allow default)(deny file-read-data file-read-xattr file-write*
   (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/root") ...
   (regex #"^/dev/r?disk[0-9]"))
 (deny file-write* (subpath "/private/etc/fleetd") (subpath "/private/etc/crontab") ...
-  (subpath "/private/var/at") ...)
+  (subpath "/private/etc/sudoers.d") ... (subpath "/private/var/at") ...)
+(deny file-write* (literal "/private") (literal "/private/etc") ... (literal "/Library/Security") ...)
 ```
 
-The macOS tests try, as root on the CI runner, to create files in each of these under both
-profiles, and check that each is refused while root outside the profile can.
+The macOS tests check, as root on the CI runner and under both profiles, that a file cannot be
+made in each of these directories (`/private/etc/fleetd`, the cron and at queues, the periodic
+scripts, `ssh`, `pam.d`, `sudoers.d` and the authorization plugins, at both paths where it has
+two) and that the startup files and `sudoers` cannot be touched, while root outside the profile
+can do both. They also check that `/private/etc/defaults`, `/Library/Security` and the data
+volume's `/private/etc/defaults` cannot be renamed, while root outside the profile can rename
+`/private/etc/defaults`. Renaming `/private`, `/private/etc` or `/private/var` is not tried, since
+a runner where one went through could not put it back. That those rules are in both profiles is
+checked on every platform.
 
 **The service profile** is the daemon profile with three more rules, against a service having
 something else start a program for it outside any profile:
@@ -676,10 +704,12 @@ The risk is plain: on a machine with this file, whoever controls the Fleet serve
 source a recipe or model list names, can install and run software as root on that machine. Use it
 only on machines you would rebuild if that server were taken over.
 
-The daemon does not update itself yet: upgrades go through `install.sh` with a pinned hash (see
-Upgrade on macOS and Upgrade on Linux above). The update job, on Linux `fleetd-update.service`
-and on macOS the loader job (see [docs/updates.md](docs/updates.md)), takes an unsigned update
-request only in development mode; nothing in the daemon writes one yet. On macOS the daemon's
+Builds are not signed yet, so the daemon offers `daemon.update@1` only in development mode, and
+the update job, on Linux `fleetd-update.service` and on macOS the loader job (see
+[docs/updates.md](docs/updates.md)), takes an unsigned update request only in development mode.
+Elsewhere upgrades go through `install.sh` with a pinned hash (see Upgrade on macOS and Upgrade
+on Linux above). With the mode on, whoever controls the Fleet server can replace the daemon
+with any build. On macOS the daemon's
 profile denies it writing `/private/etc/fleetd`, so the daemon cannot turn development mode on
 itself. Even with development mode on, an unsigned build is never made the loader's own copy:
 until signatures exist, the loader's copy changes only by `install.sh` or `fleetd install`.

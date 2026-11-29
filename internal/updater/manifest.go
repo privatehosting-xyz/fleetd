@@ -27,7 +27,8 @@ import (
 )
 
 // Manifest names one build of fleetd for one platform. A signature over it will be checked once
-// signed builds exist; until then only development mode takes a manifest (see Verify).
+// signed builds exist; until then only development mode takes a manifest (see Verify and
+// verifySignature).
 type Manifest struct {
 	Platform  string `json:"platform"` // GOOS/GOARCH, such as "linux/amd64"
 	SHA256    string `json:"sha256"`   // of the binary, 64 lower-case hex digits
@@ -120,11 +121,11 @@ func (m Manifest) check() error {
 	return nil
 }
 
-// Verify is the one check of a manifest before it is installed: it is for this platform, not
-// expired, not the reserved rollback, and signed. Signatures are not checked yet, so only
-// development, which the updater reads itself from root's development mode file and never from
-// the request, lets an unsigned manifest through; outside it every manifest is refused.
-func Verify(m Manifest, platform string, now time.Time, development bool) error {
+// Verify checks what a manifest says, all but its signature: it is for this platform, not expired
+// and not the reserved rollback. The signature is checked after it, on its own (verifySignature),
+// and only development mode, which the updater reads itself from root's development mode file and
+// never from the request, lets a manifest through without one.
+func Verify(m Manifest, platform string, now time.Time) error {
 	if err := m.check(); err != nil {
 		return err
 	}
@@ -137,9 +138,6 @@ func Verify(m Manifest, platform string, now time.Time, development bool) error 
 	}
 	if m.Rollback {
 		return RollbackUnsupported
-	}
-	if !development {
-		return verifySignature(m)
 	}
 	return nil
 }

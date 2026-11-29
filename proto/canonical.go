@@ -192,6 +192,7 @@ const (
 	PurposeGoodbye         = "goodbye"
 	PurposeRecipeStep      = "recipe-step"
 	PurposeInferenceDone   = "inference-done"
+	PurposeDaemonUpdate    = "daemon-update"
 )
 
 // SigningInput returns the bytes that are signed for purpose over v: the prefix, the purpose, a NUL

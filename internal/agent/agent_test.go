@@ -68,12 +68,14 @@ func (r *rig) start() {
 	r.agent = a
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
-	r.done = make(chan error, 1)
-	go func() { r.done <- a.Run(ctx) }()
+	done := make(chan error, 1)
+	r.done = done
+	go func() { done <- a.Run(ctx) }()
 	r.t.Cleanup(func() {
 		cancel()
 		select {
-		case <-r.done:
+		case err := <-done:
+			done <- err
 		case <-time.After(5 * time.Second):
 			r.t.Error("agent did not stop")
 		}

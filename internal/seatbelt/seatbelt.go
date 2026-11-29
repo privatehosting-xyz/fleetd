@@ -66,24 +66,56 @@ var Queues = []string{
 
 // WriteDenied are paths both profiles may read but not write: fleetd's policy directory, whose
 // development mode file the macOS update job trusts as root's (the daemon only reads it; install,
-// outside the sandbox, writes it), and what cron, at and periodic run as root on a schedule: the
-// cron and at queues, /etc/crontab, and the periodic scripts and their configuration.
-var WriteDenied = []string{
+// outside the sandbox, writes it); what cron, at and periodic run as root on a schedule: the cron
+// and at queues, /etc/crontab, and the periodic scripts and their configuration; and what has
+// code or a rule take effect as soon as a person or a root process next signs in or starts a
+// shell: the SSH server's configuration, PAM's, the shells' system startup files, sudo's rules,
+// and the authorization and security agent plugins.
+var WriteDenied = twins(
 	"/private/etc/fleetd",
 	"/private/etc/crontab",
 	"/private/etc/periodic",
 	"/private/etc/periodic.conf",
 	"/private/etc/defaults/periodic.conf",
-	"/System/Volumes/Data/private/etc/fleetd",
-	"/System/Volumes/Data/private/etc/crontab",
-	"/System/Volumes/Data/private/etc/periodic",
-	"/System/Volumes/Data/private/etc/periodic.conf",
-	"/System/Volumes/Data/private/etc/defaults/periodic.conf",
+	"/private/etc/ssh",
+	"/private/etc/pam.d",
+	"/private/etc/zshrc",
+	"/private/etc/zprofile",
+	"/private/etc/zshenv",
+	"/private/etc/zlogin",
+	"/private/etc/zlogout",
+	"/private/etc/profile",
+	"/private/etc/bashrc",
+	"/private/etc/sudoers",
+	"/private/etc/sudoers.d",
+	"/Library/Security/SecurityAgentPlugins",
+)
+
+// Ancestors are the directories above the WriteDenied paths and the Queues. Both profiles deny
+// writing each one itself (not what is in it): renaming it, or removing it and making another in
+// its place, would move a denied path to a name no rule matches.
+var Ancestors = twins(
+	"/private",
+	"/private/etc",
+	"/private/etc/defaults",
+	"/private/var",
+	"/Library",
+	"/Library/Security",
+)
+
+// twins names each path under / and again under /System/Volumes/Data, the data volume's own
+// path for what the firmlinks join.
+func twins(paths ...string) []string {
+	out := append([]string{}, paths...)
+	for _, p := range paths {
+		out = append(out, "/System/Volumes/Data"+p)
+	}
+	return out
 }
 
 // DaemonProfile allows everything but reading the contents of, or the extended attributes of,
-// and writing anything in, the Denied directories and the raw disks, and writing the WriteDenied
-// paths and the cron and at Queues. Metadata (file-read-metadata: names in a listing of a parent,
+// and writing anything in, the Denied directories and the raw disks, writing the WriteDenied
+// paths and the cron and at Queues, and writing (renaming, removing) the Ancestors themselves. Metadata (file-read-metadata: names in a listing of a parent,
 // sizes, times) is not denied. Every process started under it inherits it, children too. The
 // daemon itself needs launchctl, so it is not kept from it.
 var DaemonProfile = daemonProfile()
@@ -103,6 +135,10 @@ func daemonProfile() string {
 	s += ` (regex #"` + RawDisks + `"))(deny file-write*`
 	for _, p := range append(append([]string{}, WriteDenied...), Queues...) {
 		s += ` (subpath "` + p + `")`
+	}
+	s += ")(deny file-write*"
+	for _, p := range Ancestors {
+		s += ` (literal "` + p + `")`
 	}
 	return s + ")"
 }
