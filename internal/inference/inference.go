@@ -163,13 +163,14 @@ func refuse(code, word string) *proto.ResultError {
 	return &proto.ResultError{Code: code, Message: word}
 }
 
-// Decode decodes and checks the args of an inference.chat command, without any I/O.
-func Decode(raw json.RawMessage) (proto.InferenceChatArgs, *proto.ResultError) {
+// Decode decodes and checks the args of an inference.chat command of the given version, without
+// any I/O. Version 1 does not have think, so a command of version 1 that sets it is bad_args.
+func Decode(raw json.RawMessage, version int) (proto.InferenceChatArgs, *proto.ResultError) {
 	var a proto.InferenceChatArgs
 	if t := bytes.TrimSpace(raw); len(t) == 0 || string(t) == "null" {
 		return a, refuse(proto.ErrCodeBadArgs, proto.InferenceMissingArgs)
 	}
-	if proto.UnmarshalStrict(raw, &a) != nil {
+	if proto.UnmarshalStrict(raw, &a) != nil || (version < 2 && a.Think) {
 		return a, refuse(proto.ErrCodeBadArgs, proto.InferenceBadArgs)
 	}
 	if w := a.Check(); w != "" {
@@ -544,35 +545,45 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 	sc.Buffer(make([]byte, 0, 4096), MaxLineBytes)
 	var total int
 	thought, answered, open := false, false, false
+	// failed is set when emit refused text; the chat is then over and nothing more is sent.
+	failed := false
+	put := func(text string) bool {
+		if err := emit(text); err != nil {
+			j.cancel(err)
+			failed = true
+			return false
+		}
+		total += len(text)
+		return true
+	}
 	// send passes text on, up to limit bytes of the reply in all; capped is true when text was cut.
-	send := func(text string, limit int) (capped bool, err error) {
+	send := func(text string, limit int) (capped, ok bool) {
 		if total+len(text) > limit {
 			text = cutUTF8(text, limit-total)
 			capped = true
 		}
-		if text != "" {
-			if err := emit(text); err != nil {
-				j.cancel(err)
-				return false, err
-			}
-			total += len(text)
+		if text != "" && !put(text) {
+			return false, false
 		}
-		return capped, nil
+		return capped, true
 	}
 	// closeThink ends the reasoning block, if one is open. Its room is kept back from the
 	// reasoning text, so the block always closes within the limit.
-	closeThink := func() error {
+	closeThink := func() bool {
 		if !open {
-			return nil
+			return true
 		}
 		open = false
-		if err := emit(thinkClose); err != nil {
-			j.cancel(err)
-			return err
-		}
-		total += len(thinkClose)
-		return nil
+		return put(thinkClose)
 	}
+	// However the stream ends (a read error, a line too long, no final line, a cancellation or
+	// any other failure), an open block is closed, so the reply never ends inside one. If the
+	// chat is already over for the connection this send fails and is not reported.
+	defer func() {
+		if !failed {
+			closeThink()
+		}
+	}()
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -588,24 +599,21 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 		if c.Message != nil && c.Message.Thinking != "" {
 			thought = true
 			if mode == thinkOn {
-				piece := c.Message.Thinking
 				if !open {
 					if total+len(thinkOpen)+len(thinkClose) >= proto.MaxChatOutputBytes {
 						return proto.InferenceStopOutputCap, ""
 					}
-					if err := emit(thinkOpen); err != nil {
-						j.cancel(err)
+					if !put(thinkOpen) {
 						return "", proto.InferenceErrFailed
 					}
-					total += len(thinkOpen)
 					open = true
 				}
-				capped, err := send(piece, proto.MaxChatOutputBytes-len(thinkClose))
-				if err != nil {
+				capped, ok := send(c.Message.Thinking, proto.MaxChatOutputBytes-len(thinkClose))
+				if !ok {
 					return "", proto.InferenceErrFailed
 				}
 				if capped {
-					if closeThink() != nil {
+					if !closeThink() {
 						return "", proto.InferenceErrFailed
 					}
 					return proto.InferenceStopOutputCap, ""
@@ -614,14 +622,18 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 		}
 		if c.Message != nil && c.Message.Content != "" {
 			piece := c.Message.Content
+			limit := proto.MaxChatOutputBytes
 			if strings.TrimSpace(piece) != "" {
 				answered = true
+				if !closeThink() {
+					return "", proto.InferenceErrFailed
+				}
+			} else if open {
+				// Whitespace between reasoning pieces does not end the block.
+				limit -= len(thinkClose)
 			}
-			if closeThink() != nil {
-				return "", proto.InferenceErrFailed
-			}
-			capped, err := send(piece, proto.MaxChatOutputBytes)
-			if err != nil {
+			capped, ok := send(piece, limit)
+			if !ok {
 				return "", proto.InferenceErrFailed
 			}
 			if capped {
@@ -635,7 +647,7 @@ func (j *Job) stream(ctx context.Context, emit func(string) error, out *Outcome,
 			}
 			out.PromptTokens, out.OutputTokens = c.PromptEvalCount, c.EvalCount
 			out.LoadNS, out.PromptNS, out.GenerateNS, out.TotalNS = c.LoadDuration, c.PromptEvalDuration, c.EvalDuration, c.TotalDuration
-			if closeThink() != nil {
+			if !closeThink() {
 				return "", proto.InferenceErrFailed
 			}
 			if !answered && thought && mode != thinkOn && (c.DoneReason == "stop" || c.DoneReason == "length" || c.DoneReason == "") {

@@ -152,7 +152,7 @@ func TestChat(t *testing.T) {
 	r, m := chatRig(t)
 	r.start()
 	s := r.session()
-	if !slices.Contains(s.Hello.Actions, "inference.chat@1") {
+	if !slices.Contains(s.Hello.Actions, "inference.chat@1") || !slices.Contains(s.Hello.Actions, "inference.chat@2") {
 		t.Fatalf("hello actions %v", s.Hello.Actions)
 	}
 	cmd := s.NewCommand(proto.ActionInferenceChat, 1, chatArgs("llama3"))
@@ -533,4 +533,17 @@ func TestChatModelRefusalNotRemembered(t *testing.T) {
 	if seen {
 		t.Fatal("the refusal was remembered")
 	}
+}
+
+func TestChatThinkOnlyOnVersion2(t *testing.T) {
+	r, _ := chatRig(t)
+	r.start()
+	s := r.session()
+	args, _ := json.Marshal(proto.InferenceChatArgs{Model: "llama3", Think: true, Messages: []proto.ChatMessage{{Role: proto.ChatRoleUser, Content: "hi"}}})
+	if got := refusal(do(t, s, s.NewCommand(proto.ActionInferenceChat, 1, args))); got != proto.ErrCodeBadArgs+" "+proto.InferenceBadArgs {
+		t.Fatalf("v1: %q", got)
+	}
+	cmd := s.NewCommand(proto.ActionInferenceChat, 2, args)
+	accepted(t, do(t, s, cmd))
+	waitChat(t, s, cmd.Command.ID)
 }

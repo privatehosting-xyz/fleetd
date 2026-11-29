@@ -1,11 +1,10 @@
 # Inference chats
 
-`inference.chat@1` asks the daemon to send one chat to the model server on the machine's own
+`inference.chat` (version 1, and version 2 with `think`) asks the daemon to send one chat to the model server on the machine's own
 loopback and stream the answer back over the session. It does not change the machine, so it is a
 read-only command (Seq 0), bound like every command to its machine, session and expiry.
 
-The daemon lists `inference.chat@1` in its hello only when it runs the action. A server sends it
-only to a daemon whose hello lists it. A daemon that does not run it answers `unknown_action`;
+The daemon lists `inference.chat@1` and `inference.chat@2` in its hello only when it runs the action. Version 2 is version 1 plus the optional `think` argument; version 1 refuses `think` as `bad_args`, so a server sends `think` only in a version 2 command, and only to a daemon whose hello lists it. A daemon that does not run it answers `unknown_action`;
 releases before this one answer `bad_args` (`takes no arguments`) instead.
 
 ## Where the request goes
@@ -58,7 +57,7 @@ Unknown fields, duplicate keys and invalid UTF-8 are refused.
 | `max_tokens` | 0 (default 1024) to 4096 |
 | `context_tokens` | 0 (default 4096) or 256 to 8192 |
 | `temperature_milli` | 0 to 2000, in thousandths; omitted means the model's own |
-| `think` | optional boolean, default `false`: let a reasoning model reason and pass its reasoning on (see Reasoning models). A daemon older than this field refuses a chat that has it as `bad_args`. |
+| `think` | version 2 only; optional boolean, default `false`: let a reasoning model reason and pass its reasoning on (see Reasoning models). A version 1 command that has it is `bad_args`. |
 | `timeout_ms` | 0 (default 120000) or 1000 to 300000: a duration counted from when the daemon accepts the chat, not a time of day, so the two clocks need not agree |
 
 ## The exchange
@@ -194,7 +193,12 @@ rejects such a done, so update it before the daemon.
 With `think: true` the daemon sends `"think": true`, and passes the model's reasoning on as
 text in the same delta stream, hashed and counted like the rest: `<think>`, the reasoning, then
 `</think>`, then the answer. The block opens at the first reasoning text and closes before the
-first answer text, or at the end of the chat if no answer came. A model that does not reason
+first answer text that is not only whitespace (whitespace between reasoning pieces stays inside
+the block). Reasoning that arrives after answer text opens a second block. An open block is also
+closed when the chat ends any other way: at the end of the chat if no answer came, and on a read
+error, a line over the limit, a stream with no final line, an error from the model server, or a
+cancellation or time-out, as long as the connection still takes the text. The one case that
+leaves it open is the connection refusing text (`backpressure`). A model that does not reason
 sends plain text with no block. Reasoning bytes count against the 256 KiB reply limit; when the
 limit is reached inside reasoning the block is closed (room for the closing tag is kept back)
 and the chat ends `output_cap`. A chat that asked to think and got only reasoning is not
