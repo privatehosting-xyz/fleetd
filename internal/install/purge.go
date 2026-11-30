@@ -647,8 +647,17 @@ func (pl *purgePlanner) linuxRecipeUnits() (units, links []string) {
 		}
 		units = append(units, name)
 		links = append(links, p)
+		known[name] = true
 	}
+	// The links in the system directory first: a unit whose own link is accepted is then known
+	// to its .wants links, though its unit file is gone and the ledger does not name it.
 	des, _ := os.ReadDir(o.path(sys))
+	for _, de := range des {
+		n := de.Name()
+		if !strings.HasSuffix(n, ".wants") && !strings.HasSuffix(n, ".requires") {
+			ours(sys, n)
+		}
+	}
 	for _, de := range des {
 		n := de.Name()
 		if strings.HasSuffix(n, ".wants") || strings.HasSuffix(n, ".requires") {
@@ -656,9 +665,7 @@ func (pl *purgePlanner) linuxRecipeUnits() (units, links []string) {
 			for _, s := range sub {
 				ours(sys+"/"+n, s.Name())
 			}
-			continue
 		}
-		ours(sys, n)
 	}
 	slices.Sort(units)
 	// The wants links first: they point at the unit's own link.

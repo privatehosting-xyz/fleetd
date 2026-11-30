@@ -178,7 +178,11 @@ func (c *Client) sweep(q *os.Root, keepPurge bool) {
 		f.Close()
 		for _, de := range des {
 			if keepPurge && d == reqDir && queuedPurge(q, d+"/"+de.Name()) {
-				continue
+				// One whose answer is written ran already (the loader was killed before it
+				// removed the request): running it again would repeat a failed purge.
+				if _, err := q.Lstat(resDir + "/" + de.Name()); err != nil {
+					continue
+				}
 			}
 			q.Remove(d + "/" + de.Name())
 		}

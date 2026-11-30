@@ -130,3 +130,28 @@ func TestClientDoKeepsQueuedPurge(t *testing.T) {
 		t.Fatalf("%v", keep)
 	}
 }
+
+// TestClientDoDropsAnsweredPurge: a purge request whose answer is already written was run, so the
+// sweep drops it with its answer instead of leaving it to run again.
+func TestClientDoDropsAnsweredPurge(t *testing.T) {
+	r := newRig(t)
+	plist := filepath.Join(r.dir, "loader.plist")
+	if err := os.WriteFile(plist, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{Queue: r.srv.Queue, Plist: plist, Timeout: time.Millisecond, Sleep: func(time.Duration) {}}
+	if err := c.Post(OpPurge, ""); err != nil {
+		t.Fatal(err)
+	}
+	des, _ := os.ReadDir(filepath.Join(r.srv.Queue, reqDir))
+	if len(des) != 1 {
+		t.Fatalf("%d requests", len(des))
+	}
+	if err := os.WriteFile(filepath.Join(r.srv.Queue, resDir, des[0].Name()), []byte(`{"error":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.Do(context.Background(), "load", "fleet-web.service")
+	if des, _ = os.ReadDir(filepath.Join(r.srv.Queue, reqDir)); len(des) != 0 {
+		t.Fatalf("%d requests left", len(des))
+	}
+}
