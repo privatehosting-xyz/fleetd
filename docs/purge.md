@@ -12,6 +12,9 @@ sudo fleetd purge --yes              # do not ask
 sudo fleetd purge --keep-models      # keep each recipe's model files
 ```
 
+Files kept with `--keep-models` keep the uids and gids of the accounts purge deleted, so they
+belong to a number no account has until something reuses it.
+
 The binary is at `/usr/lib/fleetd/current/fleetd` on Linux and
 `/usr/local/libexec/fleetd/current/fleetd` on macOS. Fleet can also ask for a purge with the
 `daemon.purge@1` action ([below](#daemonpurge1)).
@@ -56,8 +59,10 @@ The steps run in this order.
      `.wants` and `.requires` directories
 
    A link is removed only if it is named `fleet-*.service` and points to
-   `/etc/fleet/<recipe>/units/<name>`. A `fleet-*` file that is not such a link is left. The
-   `.wants` directories are systemd's, and stay.
+   `/etc/fleet/<recipe>/units/<name>`, or to the unit's own link when fleetd installed that unit
+   (its unit file is under `/etc/fleet/<recipe>/units/`, or the ledger names it). A `fleet-*`
+   file that is not such a link is left, and so is a link to a unit nothing recorded: purge does
+   not stop that unit either. The `.wants` directories are systemd's, and stay.
 3. **Reload and check.** It runs `systemctl daemon-reload`, then checks that none of those units
    still runs. One that does is a failure.
 4. **Recipe files.** For each root `/etc/fleet`, `/opt/fleet` and `/var/lib/fleet`, it removes
@@ -188,7 +193,9 @@ On Linux the binary is removed before the policy directory. If a purge is cut of
 went, the binary is gone, so finish the purge from another copy of fleetd.
 
 A purge Fleet started on macOS is a request in the loader's queue. If the loader is killed, launchd
-starts it again for that request. A purge Fleet started on Linux runs in the transient unit
+starts it again for that request. A queued purge also survives a restart of the daemon: the
+daemon's sweep of the queue leaves a purge request alone, and only a newer purge request replaces
+it. A purge Fleet started on Linux runs in the transient unit
 `fleetd-purge.service`, and nothing restarts it after a reboot. Run `fleetd purge` by hand to
 finish it.
 

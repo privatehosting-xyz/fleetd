@@ -611,8 +611,13 @@ func (pl *purgePlanner) linuxRecipeUnits() (units, links []string) {
 			}
 		}
 	}
+	known := map[string]bool{}
+	for _, u := range units {
+		known[u] = true
+	}
 	for _, u := range pl.ledgerUnits {
 		units = append(units, u)
+		known[u] = true
 	}
 	sys := filepath.Dir(o.Layout.Service)
 	ours := func(dir, name string) {
@@ -634,10 +639,25 @@ func (pl *purgePlanner) linuxRecipeUnits() (units, links []string) {
 			pl.add(PurgeStep{Kind: StepLeave, Name: p, Note: "a link to somewhere else"})
 			return
 		}
+		// Only a unit fleetd installed, as its unit file or the ledger records, is stopped
+		// through a link; a link to a unit of that name nothing recorded is left alone.
+		if to != "/etc/fleet/"+r+"/units/"+name && !known[name] {
+			pl.add(PurgeStep{Kind: StepLeave, Name: p, Note: "not a unit fleetd installed"})
+			return
+		}
 		units = append(units, name)
 		links = append(links, p)
+		known[name] = true
 	}
+	// The links in the system directory first: a unit whose own link is accepted is then known
+	// to its .wants links, though its unit file is gone and the ledger does not name it.
 	des, _ := os.ReadDir(o.path(sys))
+	for _, de := range des {
+		n := de.Name()
+		if !strings.HasSuffix(n, ".wants") && !strings.HasSuffix(n, ".requires") {
+			ours(sys, n)
+		}
+	}
 	for _, de := range des {
 		n := de.Name()
 		if strings.HasSuffix(n, ".wants") || strings.HasSuffix(n, ".requires") {
@@ -645,9 +665,7 @@ func (pl *purgePlanner) linuxRecipeUnits() (units, links []string) {
 			for _, s := range sub {
 				ours(sys+"/"+n, s.Name())
 			}
-			continue
 		}
-		ours(sys, n)
 	}
 	slices.Sort(units)
 	// The wants links first: they point at the unit's own link.

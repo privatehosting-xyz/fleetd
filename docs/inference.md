@@ -57,7 +57,7 @@ Unknown fields, duplicate keys and invalid UTF-8 are refused.
 | `max_tokens` | 0 (default 1024) to 4096 |
 | `context_tokens` | 0 (default 4096) or 256 to 8192 |
 | `temperature_milli` | 0 to 2000, in thousandths; omitted means the model's own |
-| `think` | version 2 only; optional boolean, default `false`: let a reasoning model reason and pass its reasoning on (see Reasoning models). A version 1 command that has it is `bad_args`. |
+| `think` | version 2 only; optional boolean, default `false`: let a reasoning model reason and pass its reasoning on (see Reasoning models). A version 1 command that sets `think` true is `bad_args`; `think: false` is accepted. |
 | `timeout_ms` | 0 (default 120000) or 1000 to 300000: a duration counted from when the daemon accepts the chat, not a time of day, so the two clocks need not agree |
 
 ## The exchange

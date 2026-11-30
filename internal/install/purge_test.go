@@ -634,3 +634,49 @@ func TestPurgeLedgerKnown(t *testing.T) {
 		t.Error("darwin known")
 	}
 }
+
+// TestPurgeLeavesUnrecordedWantsLink: a fleet-*.service link in a .wants directory to a unit no
+// recipe installed (no unit file, not in the ledger) is left alone and its unit is not stopped.
+func TestPurgeLeavesUnrecordedWantsLink(t *testing.T) {
+	o, h := linuxMachine(t)
+	link(t, o.Root, "../fleet-stranger.service", "/etc/systemd/system/multi-user.target.wants/fleet-stranger.service")
+	r := purgeOnce(t, o)
+	if !r.OK() {
+		t.Fatalf("failed: %v", r.Failed)
+	}
+	for _, c := range h.changed() {
+		if strings.Contains(c, "fleet-stranger") {
+			t.Errorf("ran %q", c)
+		}
+	}
+	got := tree(t, o.Root)
+	if !slices.Contains(got, "/etc/systemd/system/multi-user.target.wants/fleet-stranger.service -> ../fleet-stranger.service") {
+		t.Errorf("link removed: %v", got)
+	}
+}
+
+// TestPurgeRemovesRecordedWantsLinks: the .wants link of a unit the ledger names, or whose own
+// link is accepted, goes with it though the unit file is gone.
+func TestPurgeRemovesRecordedWantsLinks(t *testing.T) {
+	o, h := linuxMachine(t)
+	// In the ledger only: no unit file, no own link.
+	link(t, o.Root, "../fleet-gone.service", "/etc/systemd/system/multi-user.target.wants/fleet-gone.service")
+	// Own link accepted, unit file gone, not in the ledger.
+	link(t, o.Root, "/etc/fleet/lost/units/fleet-lost.service", "/etc/systemd/system/fleet-lost.service")
+	link(t, o.Root, "../fleet-lost.service", "/etc/systemd/system/multi-user.target.wants/fleet-lost.service")
+	r := purgeOnce(t, o)
+	if !r.OK() {
+		t.Fatalf("failed: %v", r.Failed)
+	}
+	for _, e := range tree(t, o.Root) {
+		if strings.Contains(e, "fleet-gone") || strings.Contains(e, "fleet-lost") {
+			t.Errorf("left %s", e)
+		}
+	}
+	ch := h.changed()
+	for _, u := range []string{"fleet-gone.service", "fleet-lost.service"} {
+		if !slices.ContainsFunc(ch, func(c string) bool { return strings.Contains(c, "disable --now -- "+u) }) {
+			t.Errorf("%s not stopped: %v", u, ch)
+		}
+	}
+}
