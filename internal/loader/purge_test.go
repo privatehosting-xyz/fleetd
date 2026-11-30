@@ -95,3 +95,38 @@ func TestClientPost(t *testing.T) {
 		t.Fatalf("%v", keep)
 	}
 }
+
+// TestClientDoKeepsQueuedPurge: a purge Post left in the queue survives the sweep of a later Do
+// (as after a daemon restart), while a stale request of another kind is swept; a second Post
+// replaces the queued purge.
+func TestClientDoKeepsQueuedPurge(t *testing.T) {
+	r := newRig(t)
+	plist := filepath.Join(r.dir, "loader.plist")
+	if err := os.WriteFile(plist, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{Queue: r.srv.Queue, Plist: plist, Timeout: time.Millisecond, Sleep: func(time.Duration) {}}
+	if err := c.Post(OpPurge, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.put(t, []byte(`{"op":"load","unit":"fleet-web.service"}`))
+	c.Do(context.Background(), "load", "fleet-web.service") // times out: no loader is serving
+	des, _ := os.ReadDir(filepath.Join(r.srv.Queue, reqDir))
+	if len(des) != 1 {
+		t.Fatalf("%d requests after Do, want the purge only", len(des))
+	}
+	if err := c.Post(OpPurgeKeepModels, ""); err != nil {
+		t.Fatal(err)
+	}
+	if des, _ = os.ReadDir(filepath.Join(r.srv.Queue, reqDir)); len(des) != 1 {
+		t.Fatalf("%d requests after a second Post, want 1", len(des))
+	}
+	var keep []bool
+	r.srv.Purge = func(_ context.Context, k bool) error { keep = append(keep, k); return nil }
+	if err := r.srv.Serve(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(keep) != 1 || !keep[0] {
+		t.Fatalf("%v", keep)
+	}
+}

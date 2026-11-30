@@ -71,7 +71,7 @@ func (c *Client) Do(ctx context.Context, op, unit string) error {
 		return err
 	}
 	defer q.Close()
-	c.sweep(q)
+	c.sweep(q, true)
 	timeout := c.Timeout
 	if timeout == 0 {
 		timeout = clientTimeout
@@ -131,7 +131,7 @@ func (c *Client) Post(op, unit string) error {
 		return err
 	}
 	defer q.Close()
-	c.sweep(q)
+	c.sweep(q, false) // a purge already queued is replaced by this one
 	b, err := json.Marshal(Request{Op: op, Unit: unit})
 	if err != nil {
 		return err
@@ -164,7 +164,11 @@ func readResponse(q *os.Root, p string) (Response, error) {
 // is this daemon's, so each is left by a daemon that was killed, or that gave up on an answer.
 // A request the loader is on already it finishes; its answer goes at the next sweep. Each goes
 // with one unlink or rmdir that follows no link, resolved in the queue.
-func (c *Client) sweep(q *os.Root) {
+//
+// With keepPurge, a queued purge request stays: Post leaves it for the loader and returns, so a
+// daemon restarted before the loader has run it must not sweep it away. Post itself sweeps
+// without keepPurge, so a new purge replaces one still queued.
+func (c *Client) sweep(q *os.Root, keepPurge bool) {
 	for _, d := range []string{reqDir, resDir, tmpDir} {
 		f, err := q.Open(d)
 		if err != nil {
@@ -173,7 +177,25 @@ func (c *Client) sweep(q *os.Root) {
 		des, _ := f.ReadDir(-1)
 		f.Close()
 		for _, de := range des {
+			if keepPurge && d == reqDir && queuedPurge(q, d+"/"+de.Name()) {
+				continue
+			}
 			q.Remove(d + "/" + de.Name())
 		}
 	}
+}
+
+// queuedPurge reports whether the request file is a purge.
+func queuedPurge(q *os.Root, name string) bool {
+	f, err := q.Open(name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxRequest+1))
+	if err != nil {
+		return false
+	}
+	r, _, word := parseRequest(b)
+	return word == "" && (r.Op == OpPurge || r.Op == OpPurgeKeepModels)
 }

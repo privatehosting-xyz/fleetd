@@ -634,3 +634,23 @@ func TestPurgeLedgerKnown(t *testing.T) {
 		t.Error("darwin known")
 	}
 }
+
+// TestPurgeLeavesUnrecordedWantsLink: a fleet-*.service link in a .wants directory to a unit no
+// recipe installed (no unit file, not in the ledger) is left alone and its unit is not stopped.
+func TestPurgeLeavesUnrecordedWantsLink(t *testing.T) {
+	o, h := linuxMachine(t)
+	link(t, o.Root, "../fleet-stranger.service", "/etc/systemd/system/multi-user.target.wants/fleet-stranger.service")
+	r := purgeOnce(t, o)
+	if !r.OK() {
+		t.Fatalf("failed: %v", r.Failed)
+	}
+	for _, c := range h.changed() {
+		if strings.Contains(c, "fleet-stranger") {
+			t.Errorf("ran %q", c)
+		}
+	}
+	got := tree(t, o.Root)
+	if !slices.Contains(got, "/etc/systemd/system/multi-user.target.wants/fleet-stranger.service -> ../fleet-stranger.service") {
+		t.Errorf("link removed: %v", got)
+	}
+}

@@ -611,8 +611,13 @@ func (pl *purgePlanner) linuxRecipeUnits() (units, links []string) {
 			}
 		}
 	}
+	known := map[string]bool{}
+	for _, u := range units {
+		known[u] = true
+	}
 	for _, u := range pl.ledgerUnits {
 		units = append(units, u)
+		known[u] = true
 	}
 	sys := filepath.Dir(o.Layout.Service)
 	ours := func(dir, name string) {
@@ -632,6 +637,12 @@ func (pl *purgePlanner) linuxRecipeUnits() (units, links []string) {
 		to, err := os.Readlink(o.path(p))
 		if err != nil || (to != "/etc/fleet/"+r+"/units/"+name && to != sys+"/"+name && to != "../"+name) {
 			pl.add(PurgeStep{Kind: StepLeave, Name: p, Note: "a link to somewhere else"})
+			return
+		}
+		// Only a unit fleetd installed, as its unit file or the ledger records, is stopped
+		// through a link; a link to a unit of that name nothing recorded is left alone.
+		if to != "/etc/fleet/"+r+"/units/"+name && !known[name] {
+			pl.add(PurgeStep{Kind: StepLeave, Name: p, Note: "not a unit fleetd installed"})
 			return
 		}
 		units = append(units, name)
